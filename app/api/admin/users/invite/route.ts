@@ -1,0 +1,8 @@
+import { currentUser, requireRole, requireUser } from '../../../../lib/auth';
+import { hashToken, randomToken } from '../../../../lib/crypto';
+import { now, one, run, transaction } from '../../../../lib/db';
+import { body, errorResponse } from '../../../../lib/http';
+import { enqueue } from '../../../../lib/jobs';
+import { id } from '../../../../lib/ids';
+import { email, required, oneOf } from '../../../../lib/validation';
+export async function POST(request:Request){try{const user=requireRole(requireUser(await currentUser()),['admin']);const input=await body(request);const address=email(required(input.email,'Email'));const name=required(input.name,'Name');const role=oneOf(String(input.role||'employee'),['admin','finance','manager','employee'] as const,'Role');if(one(`SELECT id FROM users WHERE company_id=? AND lower(email)=?`,[user.company_id,address]))throw new Error('A user with that email already exists');const userId=id('user');const token=randomToken();transaction(()=>{run(`INSERT INTO users(id,company_id,team_id,email,name,password_hash,role,active,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,[userId,user.company_id,input.teamId||null,address,name,hashToken(randomToken()),role,0,now()]);run(`INSERT INTO invitation_tokens(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)`,[id('invite'),userId,hashToken(token),new Date(Date.now()+72*60*60*1000).toISOString(),now()]);});const jobId=enqueue(user.company_id,'invitation_email',{to:address,subject:'You are invited to Claim',text:`Set your Claim password with this one-use invitation token: ${token}`});return Response.json({userId,email:address,role,jobId,status:'invitation_queued'},{status:201});}catch(error){return errorResponse(error);}}

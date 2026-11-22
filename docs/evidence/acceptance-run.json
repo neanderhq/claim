@@ -1,0 +1,29 @@
+{
+  "generatedAt": "2026-11-22T17:45:07.544Z",
+  "dataset": {
+    "companies": 2,
+    "users": 400,
+    "claims": 400,
+    "rowsA": 200,
+    "rowsB": 200
+  },
+  "timingMs": {
+    "insertMs": 9.68,
+    "scopedReadMs": 0.07
+  },
+  "isolation": {
+    "companyARows": 200,
+    "companyBRows": 200,
+    "queryScopesExplicit": true
+  },
+  "backupRestore": {
+    "receiptBytes": 22,
+    "sha256": "a880afedf7a42ea36897aa15a947f9abdf88b285371f9657f74fa2789d6f11d3",
+    "matchingBytes": true
+  },
+  "concurrency": {
+    "firstUpdateChanges": 1,
+    "replayUpdateChanges": 0,
+    "staleReplayRejected": true
+  }
+}

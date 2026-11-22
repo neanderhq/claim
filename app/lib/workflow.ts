@@ -9,6 +9,8 @@ const transitions: Record<string, ReportStatus> = {
   'finance_review:finance_approve': 'approved',
   'approved:export': 'exported',
   'exported:archive': 'archived',
+  'approved:revise': 'changes_requested',
+  'exported:revise': 'changes_requested',
   'submitted:request_changes': 'changes_requested',
   'manager_review:request_changes': 'changes_requested',
   'finance_review:request_changes': 'changes_requested',

@@ -8,9 +8,10 @@ import type { User } from './auth';
 function json(value: unknown) { return JSON.stringify(value); }
 function parseJson<T>(value: string | null | undefined, fallback: T): T { try { return value ? JSON.parse(value) as T : fallback; } catch { return fallback; } }
 
-export function listClaims(user: User, search = '') {
+export function listClaims(user: User, search = '', includeArchived = false) {
   const term = `%${search.trim()}%`;
-  return all(`SELECT c.id,c.title,c.status,c.currency,c.total_minor,c.company_total_minor,c.has_receipt,c.exception_json,c.updated_at,u.name owner_name FROM claims c JOIN users u ON u.id=c.user_id WHERE c.company_id=? AND c.archived_at IS NULL AND (c.title LIKE ? OR u.name LIKE ?) ORDER BY c.updated_at DESC`, [user.company_id, term, term]).map((row: any) => ({ ...row, exceptions: parseJson(row.exception_json, []) }));
+  const archiveClause = includeArchived ? '' : 'AND c.archived_at IS NULL';
+  return all(`SELECT c.id,c.title,c.status,c.currency,c.total_minor,c.company_total_minor,c.has_receipt,c.exception_json,c.updated_at,u.name owner_name FROM claims c JOIN users u ON u.id=c.user_id WHERE c.company_id=? ${archiveClause} AND (c.title LIKE ? OR u.name LIKE ?) ORDER BY c.updated_at DESC`, [user.company_id, term, term]).map((row: any) => ({ ...row, exceptions: parseJson(row.exception_json, []) }));
 }
 export function getClaim(user: User, claimId: string) {
   const claim = one<any>(`SELECT c.*,u.name owner_name FROM claims c JOIN users u ON u.id=c.user_id WHERE c.id=? AND c.company_id=? AND c.archived_at IS NULL`, [claimId, user.company_id]);
@@ -30,6 +31,9 @@ export function createClaim(user: User, input: { title: string; currency?: strin
   if (!input.merchant?.trim()) exceptions.push('merchant_missing');
   if (!input.expenseDate) exceptions.push('date_missing');
   if (currency !== user.company_currency && !input.conversionDate) exceptions.push('conversion_date_missing');
+  const policy = one<{receipt_threshold_minor:number}>(`SELECT receipt_threshold_minor FROM policies WHERE company_id=?`, [user.company_id]);
+  if ((policy?.receipt_threshold_minor ?? 0) > 0 && amountMinor >= (policy?.receipt_threshold_minor ?? 0)) exceptions.push('receipt_required');
+  if (input.merchant?.trim() && input.expenseDate) { const duplicate = one(`SELECT c.id FROM claims c JOIN claim_line_items li ON li.claim_id=c.id WHERE c.company_id=? AND c.user_id=? AND c.archived_at IS NULL AND li.merchant=? AND li.expense_date=? AND li.amount_minor=? AND li.currency=?`, [user.company_id,user.id,input.merchant.trim(),input.expenseDate,amountMinor,currency]); if (duplicate) exceptions.push('potential_duplicate'); }
   transaction(() => {
     run(`INSERT INTO claims(id,company_id,user_id,title,status,currency,total_minor,company_total_minor,conversion_rate,conversion_date,exception_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, [claimId,user.company_id,user.id,input.title.trim(),'draft',currency,amountMinor,companyTotal,input.conversionRate || null,input.conversionDate || null,json(exceptions),timestamp,timestamp]);
     run(`INSERT INTO claim_line_items(id,claim_id,description,merchant,expense_date,amount_minor,currency,category_id,cost_center_id,business_purpose,billable) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, [lineId,claimId,input.description?.trim() || input.title.trim(),input.merchant?.trim() || null,input.expenseDate || null,amountMinor,currency,input.categoryId || null,input.costCenterId || null,input.businessPurpose?.trim() || null,input.billable ? 1 : 0]);
@@ -47,7 +51,9 @@ export function submitClaim(user: User, claimId: string) {
 export function addReceipt(user: User, claimId: string, receipt: { receiptId: string; storagePath: string; digest: string; size: number; name: string; mime: string }) {
   const claim = getClaim(user, claimId); if (!claim || claim.user_id !== user.id || claim.status !== 'draft') throw new Error('Only your draft claims can receive uploads');
   run(`INSERT INTO receipts(id,company_id,claim_id,original_name,mime_type,size_bytes,sha256,storage_path,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, [receipt.receiptId,user.company_id,claimId,receipt.name,receipt.mime,receipt.size,receipt.digest,receipt.storagePath,now()]);
-  run(`UPDATE claims SET has_receipt=1,updated_at=? WHERE id=?`, [now(),claimId]);
+  const remaining = claim.exceptions.filter((exception: string) => exception !== 'receipt_required');
+  run(`UPDATE claim_line_items SET receipt_id=? WHERE claim_id=? AND receipt_id IS NULL`, [receipt.receiptId,claimId]);
+  run(`UPDATE claims SET has_receipt=1,exception_json=?,updated_at=? WHERE id=?`, [JSON.stringify(remaining),now(),claimId]);
   enqueue(user.company_id, 'ocr', { receiptId: receipt.receiptId, storagePath: receipt.storagePath, mime: receipt.mime });
   return getClaim(user, claimId)!;
 }
@@ -64,13 +70,13 @@ export function getReport(user: User, reportId: string) {
   const comments = all(`SELECT c.*,u.name author_name FROM comments c JOIN users u ON u.id=c.author_id WHERE c.report_id=? ORDER BY c.created_at`, [reportId]);
   return { ...report, claims, revisions, approvals, comments };
 }
-export function createReport(user: User, title: string, claimIds: string[], dueDate?: string) {
+export function createReport(user: User, title: string, claimIds: string[], dueDate?: string, managerId?: string) {
   if (!['admin','finance','manager','employee'].includes(user.role)) throw new Error('Invalid role');
   if (!title?.trim() || !claimIds.length) throw new Error('Report title and at least one claim are required');
   const reportId = id('report'); const timestamp = now();
   const claims = all<any>(`SELECT * FROM claims WHERE company_id=? AND id IN (${claimIds.map(() => '?').join(',')})`, [user.company_id, ...claimIds]);
   if (claims.length !== claimIds.length || claims.some((c) => c.user_id !== user.id && user.role === 'employee')) throw new Error('Report contains claims you cannot access');
-  transaction(() => { run(`INSERT INTO reports(id,company_id,owner_id,title,status,due_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, [reportId,user.company_id,user.id,title.trim(),'draft',dueDate || null,timestamp,timestamp]); for (const claimId of claimIds) run(`INSERT INTO report_claims(report_id,claim_id) VALUES(?,?)`, [reportId,claimId]); });
+  transaction(() => { run(`INSERT INTO reports(id,company_id,owner_id,manager_id,title,status,due_date,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`, [reportId,user.company_id,user.id,managerId || null,title.trim(),'draft',dueDate || null,timestamp,timestamp]); for (const claimId of claimIds) run(`INSERT INTO report_claims(report_id,claim_id) VALUES(?,?)`, [reportId,claimId]); });
   return getReport(user, reportId)!;
 }
 function snapshotReport(reportId: string) {
@@ -82,6 +88,9 @@ export function submitReport(user: User, reportId: string) {
   if (!['draft','changes_requested'].includes(report.status)) throw new Error('Only draft or returned reports can be submitted');
   const revisionId = id('revision'); const timestamp = now(); const snapshot = snapshotReport(reportId);
   transaction(() => { run(`INSERT INTO report_revisions(id,report_id,revision_no,snapshot_json,submitted_at,created_at) VALUES(?,?,?,?,?,?)`, [revisionId,reportId,(report.revisions[0]?.revision_no || 0) + 1,json(snapshot),timestamp,timestamp]); run(`UPDATE reports SET status='submitted',current_revision_id=?,version=version+1,updated_at=? WHERE id=? AND version=?`, [revisionId,timestamp,reportId,report.version]); for (const claim of report.claims) run(`UPDATE claims SET status='in_report',updated_at=? WHERE id=? AND status='submitted'`, [timestamp,claim.id]); });
+  const recipientRows = report.manager_id ? all<{email:string}>(`SELECT email FROM users WHERE id=? AND active=1`, [report.manager_id]) : all<{email:string}>(`SELECT email FROM users WHERE company_id=? AND role IN ('manager','finance') AND active=1`, [user.company_id]);
+  for (const recipient of recipientRows) { enqueue(user.company_id,'approval_email',{to:recipient.email,subject:`Claim report submitted: ${report.title}`,text:`Report ${report.title} is ready for review.`}); const recipientUser = one<{id:string}>(`SELECT id FROM users WHERE email=?`, [recipient.email]); if (recipientUser) run(`INSERT INTO notifications(id,company_id,user_id,type,status,message,created_at) VALUES(?,?,?,?,?,?,?)`, [id('notification'),user.company_id,recipientUser.id,'report_submitted','unread',`Report ${report.title} is ready for review.`,now()]); }
+  if (report.due_date) enqueue(user.company_id,'reminder_email',{to:user.email,subject:`Claim report due: ${report.title}`,text:`Report ${report.title} is due ${report.due_date}.`}, new Date(`${report.due_date}T09:00:00Z`).toISOString());
   return getReport(user, reportId)!;
 }
 export function approveReport(user: User, reportId: string, action: 'manager_approve'|'finance_approve'|'request_changes', comment?: string, expectedVersion?: number) {
@@ -94,6 +103,15 @@ export function approveReport(user: User, reportId: string, action: 'manager_app
   if (action === 'manager_approve' && !['manager','admin'].includes(user.role)) throw new Error('Manager approval requires manager role');
   if (action === 'finance_approve' && !['finance','admin'].includes(user.role)) throw new Error('Finance approval requires finance role');
   transaction(() => { run(`INSERT INTO approvals(id,revision_id,actor_user_id,role,status,comment,created_at) VALUES(?,?,?,?,?,?,?)`, [id('approval'),revision.id,user.id,user.role,action === 'request_changes' ? 'changes_requested' : 'approved',comment || null,now()]); run(`UPDATE reports SET status=?,version=version+1,updated_at=? WHERE id=? AND version=?`, [next,now(),reportId,expected]); });
+  const owner = one<{email:string}>(`SELECT email FROM users WHERE id=?`, [report.owner_id]);
+  if (owner) { enqueue(user.company_id,'approval_email',{to:owner.email,subject:`Claim report ${next.replaceAll('_',' ')}`,text:`Report ${report.title} moved to ${next.replaceAll('_',' ')} by ${user.name}.`}); run(`INSERT INTO notifications(id,company_id,user_id,type,status,message,created_at) VALUES(?,?,?,?,?,?,?)`, [id('notification'),user.company_id,report.owner_id,'report_status','unread',`Report ${report.title} moved to ${next.replaceAll('_',' ')}.`,now()]); }
   return getReport(user, reportId)!;
 }
-export function addComment(user: User, reportId: string, body: string) { const report = getReport(user, reportId); if (!report) throw new Error('Report not found'); if (!body?.trim()) throw new Error('Comment is required'); run(`INSERT INTO comments(id,company_id,report_id,author_id,body,created_at) VALUES(?,?,?,?,?,?)`, [id('comment'),user.company_id,reportId,user.id,body.trim(),now()]); return getReport(user, reportId)!; }
+export function requestReportRevision(user: User, reportId: string, reason: string) {
+  const report = getReport(user, reportId); if (!report || report.owner_id !== user.id) throw new Error('Report not found');
+  if (!['approved','exported'].includes(report.status)) throw new Error('Only approved or exported reports can be revised');
+  const revision = report.revisions[0];
+  transaction(() => { run(`UPDATE report_revisions SET withdrawn_at=? WHERE id=?`, [now(), revision.id]); run(`UPDATE reports SET status='changes_requested',version=version+1,updated_at=? WHERE id=? AND version=?`, [now(), reportId, report.version]); run(`INSERT INTO approvals(id,revision_id,actor_user_id,role,status,comment,created_at) VALUES(?,?,?,?,?,?,?)`, [id('approval'),revision.id,user.id,user.role,'revision_requested',reason || 'Material correction requested',now()]); });
+  return getReport(user, reportId)!;
+}
+export function addComment(user: User, reportId: string, body: string) { const report = getReport(user, reportId); if (!report) throw new Error('Report not found'); if (!body?.trim()) throw new Error('Comment is required'); run(`INSERT INTO comments(id,company_id,report_id,author_id,body,created_at) VALUES(?,?,?,?,?,?)`, [id('comment'),user.company_id,reportId,user.id,body.trim(),now()]); if (report.owner_id !== user.id) run(`INSERT INTO notifications(id,company_id,user_id,type,status,message,created_at) VALUES(?,?,?,?,?,?,?)`, [id('notification'),user.company_id,report.owner_id,'comment','unread',`New comment on ${report.title}.`,now()]); return getReport(user, reportId)!; }

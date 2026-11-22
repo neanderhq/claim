@@ -17,7 +17,10 @@
     "verify": "pnpm check && pnpm lint && pnpm test && pnpm test:policy && pnpm build",
     "test:production": "node scripts/verify-production.mjs",
     "seed": "node scripts/seed.mjs",
-    "migrate": "node scripts/migrate.mjs"
+    "migrate": "node scripts/migrate.mjs",
+    "evidence": "node scripts/evidence.mjs",
+    "backup": "node scripts/backup.mjs",
+    "restore": "node scripts/restore.mjs"
   },
   "dependencies": {
     "next": "16.4.6",

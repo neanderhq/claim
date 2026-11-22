@@ -1,0 +1,4 @@
+import { currentUser, requireUser } from '../../../../lib/auth';
+import { now, one, run } from '../../../../lib/db';
+import { errorResponse } from '../../../../lib/http';
+export async function POST(request:Request, context:{params:Promise<{id:string}>}){try{const user=requireUser(await currentUser());const claimId=(await context.params).id;const input=await request.json().catch(()=>({}));const archived=!input.restore;const claim=one<any>(`SELECT id FROM claims WHERE id=? AND company_id=? AND (user_id=? OR ? IN ('admin','finance'))`,[claimId,user.company_id,user.id,user.role]);if(!claim)throw new Error('Claim not found');run(`UPDATE claims SET archived_at=?,updated_at=? WHERE id=?`,[archived?now():null,now(),claimId]);return Response.json({ok:true,archived});}catch(error){return errorResponse(error);}}

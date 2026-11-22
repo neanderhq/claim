@@ -1,0 +1,22 @@
+2026-11-22 local Node 24.22.3 / pnpm 11.18.0
+
+PASS POST /api/auth/login -> {"ok":true}
+PASS POST /api/claims -> draft persisted with exact total_minor=1234
+PASS POST /api/uploads -> receipt persisted with SHA-256 and OCR job queued
+PASS POST /api/jobs -> {"status":"blocked","error":"OCR provider is not configured; manual review is required."}
+PASS POST /api/claims/:id/submit -> submitted
+PASS POST /api/reports -> draft persisted
+PASS POST /api/reports/:id -> submitted revision snapshot persisted
+PASS POST /api/reports/:id/approve manager_approve -> finance_review
+PASS POST /api/reports/:id/approve finance_approve -> approved
+PASS POST /api/reports/:id/export?format=csv -> versioned export with batch key and SHA-256
+PASS POST /api/reports/:id/revise -> changes_requested with withdrawn prior revision
+PASS POST /api/reports/:id/archive then restore -> archived=true then archived=false
+PASS POST /api/admin/users/invite -> invitation token persisted and invitation_email job queued
+PASS POST /api/jobs invitation_email -> {"status":"blocked","error":"SMTP provider is not configured; no email was sent."}
+PASS POST /api/imports commit -> validated CSV row created as a draft claim
+PASS GET /api/admin/catalog -> category persisted and company scoped
+
+No external email or OCR provider was contacted because credentials were absent.
+PASS final production smoke: high-value claim created with receipt_required, submission without receipt returned HTTP 400, receipt upload cleared the exception, and submission succeeded.
+PASS final production smoke: report a7c1a5ba-6bc2-4822-922c-8192ed224ca0 submitted; durable job types included approval_email, invitation_email, ocr, and reminder_email.
