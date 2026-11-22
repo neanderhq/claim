@@ -5,8 +5,11 @@ services:
       dockerfile: .neander/Dockerfile
     ports: ["8080:8080"]
     secrets: [neander_environment]
+    volumes: [claim_data:/app/.data]
     x-google-cloudrun:
       ingress-container: true
+volumes:
+  claim_data:
 secrets:
   neander_environment:
     file: /run/neander/secrets/neander_environment

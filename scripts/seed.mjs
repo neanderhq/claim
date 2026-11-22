@@ -1,0 +1,17 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID, scryptSync } from 'node:crypto';
+const dbPath = process.env.CLAIM_DB_PATH || path.join(process.cwd(), '.data', 'claim.db');
+fs.mkdirSync(path.dirname(dbPath), {recursive:true});
+const db = new DatabaseSync(dbPath);
+const now = new Date().toISOString();
+const id = prefix => `${prefix}_${randomUUID()}`;
+const hash = value => scryptSync(value, 'claim-password-v1', 32).toString('hex');
+db.exec(`PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS companies (id TEXT PRIMARY KEY,name TEXT NOT NULL,currency TEXT NOT NULL DEFAULT 'USD',created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS policies (company_id TEXT PRIMARY KEY REFERENCES companies(id),receipt_threshold_minor INTEGER NOT NULL DEFAULT 2500,currency TEXT NOT NULL DEFAULT 'USD',updated_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY,company_id TEXT NOT NULL REFERENCES companies(id),team_id TEXT,email TEXT NOT NULL,name TEXT NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,UNIQUE(company_id,email));`);
+const companyId=process.env.CLAIM_SEED_COMPANY_ID||'company_local', companyName=process.env.CLAIM_SEED_COMPANY||'Claim Local Test Company', password=process.env.CLAIM_SEED_PASSWORD||'ChangeMe-LocalOnly!';
+db.prepare(`INSERT OR IGNORE INTO companies(id,name,currency,created_at) VALUES(?,?,?,?)`).run(companyId,companyName,'USD',now);
+db.prepare(`INSERT OR IGNORE INTO policies(company_id,receipt_threshold_minor,currency,updated_at) VALUES(?,?,?,?)`).run(companyId,2500,'USD',now);
+const users=[['admin@claim.local','Admin User','admin'],['finance@claim.local','Finance User','finance'],['manager@claim.local','Manager User','manager'],['employee@claim.local','Employee User','employee']];
+for(const [email,name,role] of users) db.prepare(`INSERT OR IGNORE INTO users(id,company_id,email,name,password_hash,role,created_at) VALUES(?,?,?,?,?,?,?)`).run(id('user'),companyId,email,name,hash(password),role,now);
+console.log(JSON.stringify({companyId,users:users.map(([email,name,role])=>({email,name,role})),password}));

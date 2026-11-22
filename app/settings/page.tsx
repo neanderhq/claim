@@ -1,0 +1,3 @@
+import { redirect } from 'next/navigation';
+import { currentUser } from '../lib/auth';
+export default async function SettingsPage(){const user=await currentUser();if(!user) redirect('/login');return <main className="page"><a href="/">← Dashboard</a><h1>Workspace settings</h1><section className="card"><h2>Provider status</h2><p className="muted">OCR and email integrations are configured by environment variables. Missing providers create visible blocked jobs and never report success.</p><dl className="details"><div><dt>Company</dt><dd>{user.company_name}</dd></div><div><dt>Currency</dt><dd>{user.company_currency}</dd></div><div><dt>Role</dt><dd>{user.role}</dd></div></dl></section></main>}

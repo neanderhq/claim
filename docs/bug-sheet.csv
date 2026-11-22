@@ -1,0 +1,4 @@
+area,status,reproduction,expected,actual,environment,workaround,retest
+Neander import,Blocked,"Open connected Neander project flow","Repository import and preview available","No Neander connector or browser session is available in this chat","Codex desktop task","Client must connect/authorize Neander workspace","Not run"
+OCR provider,Partial,"Upload a valid receipt with CLAIM_OCR_URL unset","OCR fields populated by a configured provider","Job is durably marked blocked and receipt remains reviewable","Local Node 24 / Claim branch","Enter fields manually or configure an approved provider","Verified blocked state"
+Email provider,Partial,"Request password reset with CLAIM_SMTP_URL unset","Reset email delivered","Email job is durably blocked; no false success","Local Node 24 / Claim branch","Configure approved sender provider","Verified blocked state"

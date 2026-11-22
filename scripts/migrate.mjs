@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+const dbPath = process.env.CLAIM_DB_PATH || path.join(process.cwd(), '.data', 'claim.db');
+fs.mkdirSync(path.dirname(dbPath), {recursive:true});
+const source = fs.readFileSync(new URL('../app/lib/migrations.ts', import.meta.url), 'utf8');
+const match = source.match(/export const schema = `([\s\S]*?)`;/);
+if (!match) throw new Error('Could not load migration schema');
+const db = new DatabaseSync(dbPath); db.exec(match[1]);
+console.log(`Claim schema ready: ${dbPath}`);

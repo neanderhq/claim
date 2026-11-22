@@ -1,0 +1,5 @@
+import { currentUser, requireUser } from '../../../lib/auth';
+import { body, errorResponse } from '../../../lib/http';
+import { addComment, getReport, submitReport } from '../../../lib/domain';
+export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) { try { const user = requireUser(await currentUser()); const report = getReport(user,(await context.params).id); if (!report) return Response.json({ error: 'Report not found' }, { status: 404 }); return Response.json({ report }); } catch (error) { return errorResponse(error); } }
+export async function POST(request: Request, context: { params: Promise<{ id: string }> }) { try { const user = requireUser(await currentUser()); const input = await body(request); const reportId = (await context.params).id; if (input.action === 'submit') return Response.json({ report: submitReport(user,reportId) }); if (input.action === 'comment') return Response.json({ report: addComment(user,reportId,String(input.body || '')) }); throw new Error('Unknown report action'); } catch (error) { return errorResponse(error); } }
