@@ -13,8 +13,15 @@ pnpm dev
 ```
 
 Open http://localhost:3000. Application source is in `app/`; the display name is in
-`project.json`. No credentials or external services are needed for the shell.
-Put real local environment values in ignored `.env.local`.
+`project.json`. With no `DATABASE_URL`, Claim shows a deterministic, read-only preview.
+Set `DATABASE_URL` in ignored `.env.local` for PostgreSQL mode, then apply the schema with:
+
+```sh
+pnpm db:migrate
+```
+
+Provider-backed OCR, authentication, email, storage and scheduler features are intentionally
+not enabled; see [the Claim scope and evidence](docs/claim-spec.md).
 
 ## Checks
 

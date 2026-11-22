@@ -15,7 +15,9 @@ x-neander:
     service: web
     port: 8080
     root_probe: /
-  environment: []
+  environment:
+    - DATABASE_URL
+    - DATABASE_SSL
   probes:
     - path: /api/health
       success_status_range: 2xx
