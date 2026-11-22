@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-22T17:45:07.544Z",
+  "generatedAt": "2026-11-22T17:47:57.637Z",
   "dataset": {
     "companies": 2,
     "users": 400,
@@ -8,8 +8,8 @@
     "rowsB": 200
   },
   "timingMs": {
-    "insertMs": 9.68,
-    "scopedReadMs": 0.07
+    "insertMs": 7.4,
+    "scopedReadMs": 0.05
   },
   "isolation": {
     "companyARows": 200,
