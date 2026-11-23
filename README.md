@@ -12,26 +12,61 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open http://localhost:3000. Application source is in `app/`; the display name is in
-`project.json`. With no `DATABASE_URL`, Claim shows a deterministic, read-only preview.
-Set `DATABASE_URL` in ignored `.env.local` for PostgreSQL mode, then apply the schema with:
+Open http://127.0.0.1:3000. Application source is in `app/`; the display name is in
+`project.json`. The public shell builds without a database; account and company operations
+require PostgreSQL and return an explicit service error when unconfigured (no demo records).
 
-```sh
-pnpm db:migrate
-```
+Copy `.env.example` to ignored `.env.local` and configure `DATABASE_URL`, `BETTER_AUTH_URL`,
+`BETTER_AUTH_SECRET` (32+ random characters), `COMPANY_SETUP_KEY` (32+ random characters),
+and `EMAIL_OUTBOX_KEY` (64 random hex characters). Next loads `.env.local` for the web app.
+CLI commands read process environment; load your ignored environment locally without printing it.
+Apply committed migrations using `pnpm db:migrate`, then create an account and use
+`/setup` with the setup key to create the company and first administrator atomically.
+The key deliberately permits further separate company bootstraps: restrict its distribution
+and remove it from runtime configuration when setup is complete. No existing company can be
+joined with the setup key.
 
-Provider-backed OCR, authentication, email, storage and scheduler features are intentionally
-not enabled; see [the Claim scope and evidence](docs/claim-spec.md).
+Email verification, password resets and invitations persist encrypted messages before returning.
+Configure `RESEND_API_KEY` and `EMAIL_FROM`; dispatch stays off unless
+`EMAIL_DISPATCH_ENABLED=1` in production. `.test` recipients are always blocked.
+Schedule `pnpm email:deliver` every minute or call `POST /api/jobs/tick` with a
+Bearer `JOB_TICK_SECRET` of at least 32 characters. Optionally set
+`IN_PROCESS_SCHEDULER=1` in production. Keep `EMAIL_OUTBOX_KEY` stable and backed up.
+Jobs are deduplicated by event key and claimed before network access. Resend uses
+a 10-second timeout and an idempotency key. Acceptance by the provider does not
+prove inbox delivery. Uncertain or interrupted sends require reconciliation and
+cannot automatically retry. Failed/not-configured jobs are the only manual retry
+candidates; automatic retry is bounded to five provider attempts with backoff.
+No real mail is sent by acceptance tests.
+
+In the standalone production image, use `node db/migrate.mjs` before rollout and schedule
+`node scripts/email-worker.mjs` every minute. Both are included by the build. Do not run
+migrations at build time. Configure the database and worker in Neander separately; this checkout
+does not provision or publish them. See `.neander/compose.yaml` for environment requirements.
+
+Company settings support four roles, teams and managers, categories, cost centers, receipt
+thresholds and currency. Invitations require a matching verified email. Account settings show
+sessions and support revocation. Password changes revoke all other sessions; resets revoke all
+sessions. Administrative changes serialize per company and retain an audit trail. At least one
+active administrator must remain. Company selection only selects among validated memberships.
+Auth rate limits are durable and use a shared server bucket rather than trusting forwarded IP
+headers; size limits for a larger deployment should be reviewed with its trusted ingress.
+
+Claims and export endpoints require a real session and company membership, then return an
+explicit unavailable response until Step 3 implements complete reports and immutable revisions.
+They never trust role headers, caller identities or supplied export rows.
 
 ## Checks
 
 ```sh
-pnpm verify
-pnpm audit --prod --audit-level high
-pnpm exec playwright install chromium
-docker build -f .neander/Dockerfile -t neander-app-starter:ci .
-python3 scripts/test_entrypoint.py
-pnpm test:production
+timeout 900 pnpm verify
+# Explicitly disposable LOCAL database only; drops/recreates it and migrates from zero:
+TEST_DATABASE_URL=postgresql://127.0.0.1/claim_test_local timeout 900 pnpm test:database
+timeout 900 pnpm audit --prod --audit-level high
+timeout 900 pnpm exec playwright install chromium
+timeout 900 docker build -f .neander/Dockerfile -t neander-app-starter:ci .
+timeout 900 python3 scripts/test_entrypoint.py
+timeout 900 pnpm test:production
 ```
 
 CI runs `policy`, `app` and `production` on pull requests and main pushes. These
@@ -77,3 +112,8 @@ The tool creates a private repository, initializes its name/provenance and appli
 required CI/review settings. It does not invite collaborators. Verify green CI and
 the intended account's Neander repository access before handoff. See
 [technical kickoff](docs/kickoff.md). The reusable starter itself stays private.
+
+Foundation migrations retain checksummed legacy `001` and generated `002`, then
+baseline the matching Drizzle foundation snapshot and apply subsequent Drizzle
+migrations in the same locked transaction. Legacy pending outbox contents are
+migrated explicitly; interrupted legacy deliveries are marked uncertain.

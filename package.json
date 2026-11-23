@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1",
-    "build": "next build && node .neander/prepare-standalone.mjs",
+    "build": "next build && node .neander/prepare-standalone.mjs && node scripts/build-runtime.mjs",
     "start": "node .next/standalone/server.js",
     "check": "tsc --noEmit",
     "lint": "eslint .",
@@ -16,10 +16,15 @@
     "test:policy": "python3 -m unittest discover -s tests -p \"test_*.py\"",
     "verify": "pnpm check && pnpm lint && pnpm test && pnpm test:policy && pnpm build",
     "test:production": "node scripts/verify-production.mjs",
-    "db:migrate": "node --experimental-strip-types db/migrate.ts"
+    "db:migrate": "tsx db/migrate.ts",
+    "test:database": "tsx scripts/test-database.ts",
+    "email:deliver": "tsx scripts/email-worker.ts"
   },
   "dependencies": {
+    "better-auth": "1.7.27",
+    "drizzle-orm": "0.45.4",
     "next": "16.4.6",
+    "nodemailer": "10.6.1",
     "pg": "8.16.3",
     "react": "19.3.1",
     "react-dom": "19.3.1"
@@ -27,11 +32,15 @@
   "devDependencies": {
     "@playwright/test": "1.65.1",
     "@types/node": "24.13.3",
+    "@types/nodemailer": "8.0.2",
     "@types/pg": "8.15.5",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.7",
+    "drizzle-kit": "0.31.11",
+    "esbuild": "0.28.2",
     "eslint": "10.15.0",
     "eslint-config-next": "16.4.6",
+    "tsx": "4.23.15",
     "typescript": "6.0.3"
   },
   "type": "module"

@@ -18,6 +18,18 @@ x-neander:
   environment:
     - DATABASE_URL
     - DATABASE_SSL
+    - BETTER_AUTH_URL
+    - BETTER_AUTH_SECRET
+    - COMPANY_SETUP_KEY
+    - EMAIL_OUTBOX_KEY
+    - RESEND_API_KEY
+    - EMAIL_FROM
+    - EMAIL_DISPATCH_ENABLED
+    - JOB_TICK_SECRET
+    - IN_PROCESS_SCHEDULER
+# PostgreSQL is an external runtime dependency. Apply node db/migrate.mjs before rollout.
+# Schedule node scripts/email-worker.mjs from this image every minute with the same secrets.
+# The worker is a finite batch command, not part of the web request lifecycle.
   probes:
     - path: /api/health
       success_status_range: 2xx

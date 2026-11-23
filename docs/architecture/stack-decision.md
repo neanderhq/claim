@@ -1,6 +1,7 @@
 # Stack
 
-Next.js App Router, React and TypeScript, with standalone Linux production output.
-No database, authentication, sample records or business features are installed.
-Add those from the agreed project scope and test each boundary explicitly.
-Runtime and package versions are pinned in mise.toml and the lockfile.
+User-directed foundation: preserve Next.js App Router, React, TypeScript, pinned Node 24.22.3 and pnpm 11.18.0, and standalone Linux production output. PostgreSQL is the durable store; Drizzle defines the new foundation schema and backs Better Auth's adapter. Better Auth owns email/password hashing, sessions and verification. Resend is the prescribed email transport, called with native fetch, a 10-second timeout, redirect rejection and a stable idempotency key. Encrypted PostgreSQL delivery jobs remain disabled by default; no provider configuration or external messages are part of acceptance.
+
+`migrations/001_claim.sql` remains unchanged for existing installs. `002_foundation.sql` adds separate Better Auth and membership tables, company policy/teams/configuration/invitations/outbox/audit/rate state. Legacy `users` and claims tables remain for an explicit Step 3 migration; no legacy identity is silently treated as an authenticated member. The migration runner serializes with an advisory lock, records checksums and fails on changed applied migrations. The Drizzle generated snapshot is explicitly baselined after checksummed legacy installation; subsequent generated migrations are applied through Drizzle in the same advisory-locked transaction. Pending legacy mail is migrated to delivery_jobs and interrupted mail becomes uncertain; the manually ordered 002 SQL reuses `companies` from 001 and creates composite unique indexes before dependent foreign keys.
+
+Authentication/configuration is initialized lazily at request time. The public shell can build without a database or secret. Protected operations fail explicitly when configuration or persistence is unavailable. Both migration and finite-batch email executables are bundled into the standalone image so runtime commands do not depend on development packages.
