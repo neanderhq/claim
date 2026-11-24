@@ -99,7 +99,7 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await claims(request('/api/claims',undefined,employeeCookie,companyB))).status,403);
   assert.equal((await createClaim(request('/api/claims',report,employeeCookie,companyA))).status,400);
   assert.equal((await exportClaims(request('/api/export',report,employeeCookie,companyA,{'x-claim-role':'finance'}))).status,403);
-  assert.equal((await exportClaims(request('/api/export',report,adminCookie,companyA))).status,501);
+  const noAdminExports=await exportClaims(request('/api/export',report,adminCookie,companyA));assert.equal(noAdminExports.status,409);assert.equal((await noAdminExports.json()).error,'There are no approved, unexported reports to export.');
   assert.equal((await update(request('/api/settings',{action:'category',name:'Bad'},adminCookie,companyA,{Origin:'https://evil.test'}))).status,403);
   // A second administrator allows changes, but simultaneous demotions retain one.
   const employeeId=(await snapshot(adminCookie,companyA)).people.find((p:{email:string})=>p.email===employeeEmail).id;
@@ -108,7 +108,7 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await exportClaims(request('/api/export',{},employeeCookie,companyA))).status,403);
   await mutate(adminCookie,companyA,{action:'assignment',teamId:first.teams[0].id,memberId:employeeId,manager:true});
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'finance',active:true,version:2});
-  assert.equal((await exportClaims(request('/api/export',{},employeeCookie,companyA))).status,501);
+  const noFinanceExports=await exportClaims(request('/api/export',{},employeeCookie,companyA));assert.equal(noFinanceExports.status,409);assert.equal((await noFinanceExports.json()).error,'There are no approved, unexported reports to export.');
   await mutate(employeeCookie,companyA,{action:'category',name:'Not allowed'},403);
   assert.equal((await snapshot(employeeCookie,companyA)).people,undefined);
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'employee',active:false,version:3});
