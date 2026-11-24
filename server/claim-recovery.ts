@@ -96,7 +96,7 @@ export async function restoreCompany(request:Request){
   for(const row of data.receipts){const restored=(await c.query('SELECT original,sha256,size FROM receipts WHERE company_id=$1 AND id=$2',[companyId,m.receipts.get(String(row.id))])).rows[0],bytes=Buffer.from(restored.original);if(digestBytes(bytes)!==restored.sha256||bytes.length!==Number(restored.size))throw new HttpError(409,'Restored receipt SHA256 verification failed.');}
   const restorerMembership=(await c.query("SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2 AND active AND role='admin' ORDER BY id LIMIT 1",[companyId,a.user_id])).rows[0];
   const restoredActor={...a,company_id:companyId,id:String(restorerMembership.id),role:'admin' as const};
-  const currentIds=new Set((backup.currentDecisionIds as string[]).map(id=>m.expense_exception_decisions.get(String(id))).filter((id):id is string=>Boolean(id)));
+  const currentIds=new Set((Array.isArray(backup.currentDecisionIds)?backup.currentDecisionIds as string[]:[]).map(id=>m.expense_exception_decisions.get(String(id))).filter((id):id is string=>Boolean(id)));
   for(const report of await c.query('SELECT * FROM expense_reports WHERE company_id=$1',[companyId]).then(r=>r.rows))await refreshExceptionEvidenceForDecisions(c,restoredActor,report,currentIds);
   await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.restored',companyId]);
   await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),companyId,a.user_id,'recovery.restored.from',String(backup.companyId)]);

@@ -349,8 +349,8 @@
         }
       },
       "foreignKeys": {
-        "companies_restored_from_companies_id_fk": {
-          "name": "companies_restored_from_companies_id_fk",
+        "companies_restored_from_fkey": {
+          "name": "companies_restored_from_fkey",
           "tableFrom": "companies",
           "tableTo": "companies",
           "columnsFrom": [
@@ -537,32 +537,10 @@
           "notNull": false
         }
       },
-      "indexes": {
-        "csv_import_idempotency": {
-          "name": "csv_import_idempotency",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
-        "csv_import_batches_company_id_companies_id_fk": {
-          "name": "csv_import_batches_company_id_companies_id_fk",
+        "csv_import_company_fk": {
+          "name": "csv_import_company_fk",
           "tableFrom": "csv_import_batches",
           "tableTo": "companies",
           "columnsFrom": [
@@ -574,8 +552,8 @@
           "onDelete": "no action",
           "onUpdate": "no action"
         },
-        "csv_import_batches_company_id_created_by_memberships_company_id_id_fk": {
-          "name": "csv_import_batches_company_id_created_by_memberships_company_id_id_fk",
+        "csv_import_creator_fk": {
+          "name": "csv_import_creator_fk",
           "tableFrom": "csv_import_batches",
           "tableTo": "memberships",
           "columnsFrom": [
@@ -591,7 +569,16 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "csv_import_company_key": {
+          "name": "csv_import_company_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "company_id",
+            "idempotency_key"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {
         "csv_import_batches_import_type_check": {
@@ -2519,8 +2506,8 @@
         }
       },
       "foreignKeys": {
-        "report_comments_company_id_report_id_expense_reports_company_id_id_fk": {
-          "name": "report_comments_company_id_report_id_expense_reports_company_id_id_fk",
+        "report_comment_report_fk": {
+          "name": "report_comment_report_fk",
           "tableFrom": "report_comments",
           "tableTo": "expense_reports",
           "columnsFrom": [
@@ -2534,8 +2521,8 @@
           "onDelete": "no action",
           "onUpdate": "no action"
         },
-        "report_comments_company_id_author_id_memberships_company_id_id_fk": {
-          "name": "report_comments_company_id_author_id_memberships_company_id_id_fk",
+        "report_comment_author_fk": {
+          "name": "report_comment_author_fk",
           "tableFrom": "report_comments",
           "tableTo": "memberships",
           "columnsFrom": [
@@ -2599,8 +2586,8 @@
       },
       "indexes": {},
       "foreignKeys": {
-        "report_due_reminders_company_id_report_id_expense_reports_company_id_id_fk": {
-          "name": "report_due_reminders_company_id_report_id_expense_reports_company_id_id_fk",
+        "report_due_reminders_company_id_report_id_fkey": {
+          "name": "report_due_reminders_company_id_report_id_fkey",
           "tableFrom": "report_due_reminders",
           "tableTo": "expense_reports",
           "columnsFrom": [
