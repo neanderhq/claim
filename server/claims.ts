@@ -224,8 +224,10 @@ async function submitLocked(c:PoolClient,a:Actor,report:Row){
  if(report.owner_id!==a.id||!['draft','changes_requested'].includes(String(report.state)))throw new HttpError(409,'Only the report owner can submit a draft or requested correction.');
  const lineCount=Number((await c.query('SELECT count(*)::int AS count FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL',[a.company_id,report.id])).rows[0].count);if(!lineCount)throw new HttpError(409,'Add at least one expense');
  const previous=(await c.query('SELECT id FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision DESC LIMIT 1',[a.company_id,report.id])).rows[0];
- const revision=Number(report.revision)+1,manager=await assignedManager(c,a,report),frozen=await freezeRevision(c,a,report,revision,previous?.id??null);
- await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,'manager',$5)",[randomUUID(),a.company_id,report.id,revision,manager.id]);
+ const revision=Number(report.revision)+1,manager=await assignedManager(c,a,report),frozen=await freezeRevision(c,a,report,revision,previous?.id??null),approvalId=randomUUID();
+ await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,'manager',$5)",[approvalId,a.company_id,report.id,revision,manager.id]);
+ const managerEmail=(await c.query('SELECT email FROM auth_user WHERE id=$1',[manager.user_id])).rows[0]?.email;
+ if(managerEmail)await queueEmail({to:String(managerEmail),subject:'A Claim report is ready for review',text:`A Claim report has been assigned to you for manager review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`approval:${approvalId}`,c,a.company_id);
  if(manager.role==='admin'){await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,revision,'fallback_approver',a.user_id,`Fallback administrator ${manager.id} assigned because no eligible team manager was available`]);await audit(c,a,'report.fallback_approver.assigned',String(report.id));}
  await c.query("UPDATE expense_reports SET revision=$1,state='submitted',version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3",[revision,a.company_id,report.id]);
  await audit(c,a,'report.submitted',String(report.id));return Response.json({state:'submitted',revision,sha256:frozen.sha256});
@@ -258,6 +260,14 @@ async function decideLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  let next:string;
  if(decision==='changes_requested')next='changes_requested';else if(stage==='manager'){next='finance_review';await assignFinance(c,a,report,revision,String(row.approver_id));}else next='approved';
  if(stage==='finance')await c.query('UPDATE report_approvals SET approver_id=$1 WHERE id=$2',[a.id,row.id]);
+ if(decision==='changes_requested'||next==='approved'){
+  const ownerEmail=(await c.query('SELECT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2',[a.company_id,report.owner_id])).rows[0]?.email;
+  if(ownerEmail){const key=`decision:${report.id}:${revision}:${stage}`;await queueEmail({to:String(ownerEmail),subject:decision==='approved'?'Your Claim report was approved':'Changes were requested on your Claim report',text:decision==='approved'?`Your Claim report has been approved. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`:`Changes were requested on your Claim report. Sign in to review the feedback: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},key,c,a.company_id);}
+ }
+ if(stage==='manager'&&decision==='approved'){
+  const finance=(await c.query("SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND m.role='finance' AND m.id<>$2 AND m.id<>$3 ORDER BY m.id",[a.company_id,report.owner_id,row.approver_id])).rows;
+  for(const recipient of finance)await queueEmail({to:String(recipient.email),subject:'A Claim report is ready for finance review',text:`A Claim report has completed manager review and is ready for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`decision:${report.id}:${revision}:manager:${recipient.id}`,c,a.company_id);
+ }
  await c.query('UPDATE expense_reports SET state=$1,version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3',[next,a.company_id,report.id]);await audit(c,a,`report.${stage}.${decision}`,String(report.id));
  return Response.json({state:next,revision});
 }

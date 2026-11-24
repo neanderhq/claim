@@ -25,3 +25,12 @@ the serialized backup was 40,646,936 bytes, backup took 602 ms, and backup plus
 restore took 1,817 ms. Receipt bytes were stored once per receipt. This later
 run supersedes the earlier sample above for comparison only; neither sample is
 a production capacity guarantee.
+
+The reusable synthetic seed now creates exactly 200 active people (including
+eight team managers and two finance reviewers), 200 reports with two to five
+expense lines each, and one distinct fixture receipt per report. It submits 175
+reports through the application, then exercises manager and finance review,
+changes requested, export and archive states. In a fresh-database local run,
+the backup was 11,033,473 bytes; creating it took 1,295 ms and restoring it took
+670 ms. The backup stayed below the 64 MiB limit. This is one synthetic run,
+not a production capacity guarantee.
