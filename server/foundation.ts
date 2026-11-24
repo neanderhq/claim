@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg';
 import { query } from '../db/client';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
+import { assertWritable } from './company-writable';
 import { transaction } from './transaction';
 import { actor, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
 const roles = ['admin','finance','manager','employee'];
@@ -57,6 +58,7 @@ export async function updateSettings(request: Request) {
   return transaction(async client => {
     // Every administrative mutation locks the company and rechecks authority inside the transaction.
     await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[member.company_id]);
+    await assertWritable(client,member.company_id);
     const current = await client.query("SELECT id FROM memberships WHERE id=$1 AND active AND role='admin'",[member.id]);
     if (!current.rowCount) throw new HttpError(403,'Administrator access required.');
     const action = text(body.action,'Action');

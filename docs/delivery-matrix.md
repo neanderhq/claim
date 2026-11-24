@@ -5,9 +5,9 @@ policy tests. `Pass` means the cited test exercises the stated requirement;
 partial assertions and work that needs a real browser, provider, or hosting
 environment remain `Partial` or `Not run`.
 
-| Requirement (source in `docs/claim-spec.md`) | Status | Evidence or remaining proof |
+| Requirement (source: agreed `claim-scope.md`) | Status | Evidence or remaining proof |
 | --- | --- | --- |
-| Step 1: implementation-ready product and security specification (§1) | Partial | `docs/claim-spec.md` is present, but documentation review is not a test and this batch did not revalidate every external requirement against the owner. |
+| Agreed product scope and security requirements | Partial | Compared with `~/Desktop/Consegna-Sourabh/review-22nov/claim-scope.md`; browser, hosted and user-supplied delivery evidence remains outstanding. |
 | Step 2: PostgreSQL/Drizzle install from empty, ordered migrations (§2, §16) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”; `tests/schema-parity.test.mjs` — “Drizzle schema matches generated migrations without new SQL”. |
 | Step 2: password authentication, verification/reset, sessions and revocation (§3, §16) | Pass | `tests/foundation.integration.ts` — “reset expired/used tokens, password changes and session revocation”. |
 | Step 2: sole-admin protection, setup key, rate limits and origin checks (§4, §16) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”. |
@@ -27,7 +27,7 @@ environment remain `Partial` or `Not run`.
 | Data: revision-bound approval history (§3, §6) | Pass | `tests/claims.integration.ts` — “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
 | Data: comments and visibility (§3, §11) | Partial | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”; comment edit/removal audit behavior is not covered. |
 | Data: immutable export selection, bytes and checksums (§3, §12) | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
-| Data: durable jobs, safe audit and import idempotency (§3, §13) | Partial | `tests/foundation.integration.ts` delivery tests and claims “operations filters…” test cover queueing/replay; job restart and every audit-field secrecy rule are not fully exercised. |
+| Data: durable jobs, safe audit and import idempotency (§3, §13) | Partial | `tests/foundation.integration.ts` covers queueing, replay, restart processing and transaction rollback; every audit-field secrecy rule is not fully exercised. |
 | Roles: employee own drafts, receipts, submission and history (§4) | Pass | `tests/claims.integration.ts` — “routes and downloads enforce own/team/company access, same origin, active membership and rate limits”; revision workflow test. |
 | Roles: manager assigned-team scope and no self-approval (§4) | Pass | `tests/claims.integration.ts` — route scope and “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
 | Roles: finance company review, overrides and exports (§4) | Pass | `tests/claims.integration.ts` — “foreign company, role and object denials preserve tenant boundaries”; immutable batch test. |
@@ -48,7 +48,7 @@ environment remain `Partial` or `Not run`.
 | CSV imports: validation, row errors and safe idempotent retry (§11) | Pass | Claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”. |
 | Reminders: deduplicated persisted due-date work under backlog (§13) | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
 | Backup/restore: strict membership, snapshots, export hashes and receipt bytes (§14) | Pass | Claims “operations filters…” test and “three 9.9 MB receipts are backed up once each and restore under the size limit”. |
-| Synthetic acceptance: 200 people, representative history, second tenant (§15–16) | Pass | `tests/claims.integration.ts` — “synthetic 200-person company keeps history, pagination, parallel sessions and tenant isolation bounded”. |
+| Synthetic acceptance: 200 people, representative history, second tenant (§15–16) | Pass | `tests/claims.integration.ts` — “reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded”. |
 | Synthetic acceptance: all report pages unique and counts stable (§11, §15) | Pass | Same 200-person claims test reads all eight pages of 25 and asserts 200 unique IDs. |
 | Synthetic acceptance: concurrent manager and finance sessions (§4, §15) | Pass | Same 200-person claims test issues both approval-queue requests concurrently using separate authenticated sessions. |
 | Database-free production build (§2) | Pass | `timeout 900 env PATH=<pinned Node 24 and pnpm 11> DATABASE_URL= BETTER_AUTH_SECRET= COMPANY_SETUP_KEY= EMAIL_OUTBOX_KEY= EMAIL_DISPATCH_ENABLED=0 IN_PROCESS_SCHEDULER=0 pnpm build` completed successfully. |
@@ -56,12 +56,26 @@ environment remain `Partial` or `Not run`.
 | Neander runtime, deployment capacity and hosted platform behavior (§2, §14) | Not run | No hosted runtime was inspected or changed; no deployment was performed. |
 | Desktop and mobile real-user workflow (§16) | Not run | Requires the coordinating chat's managed preview and authenticated browser checks. |
 
+| Restored copies reject policy, invite, member, assignment and OCR retry writes without queuing mail | Pass | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”. |
+| Removed receipt lines do not create duplicate warnings for replacement lines | Pass | `tests/claims.integration.ts` — “duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence”. |
+| Admin fallback override and corrections after policy changes | Pass | `tests/claims.integration.ts` — “fallback administrator can override, receives finance assignment, and correction survives a policy change”. |
+| Overdue reminders use calendar week boundaries | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
+| Reassigned and fallback finance approvers receive durable approval emails | Pass | `tests/claims.integration.ts` — approval email and inactive reassignment tests. |
+| Synthetic timing bounds and backup/restore comments reconciliation | Pass | `tests/claims.integration.ts` — “reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded”. |
+| New password differs from the current password; sole admin rights survive reset | Pass | `tests/foundation.integration.ts` — “reset expired/used tokens, password changes and session revocation”. |
+| Formula-safe CSV export | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
+| Line form draft storage survives a 401/reload and clears after a successful save | Pass | `tests/line-draft-storage.test.mjs` — “line form draft survives a 401 and reload, then clears after a successful save”; `app/claims-ui.tsx` uses this storage helper. Real browser acceptance remains outstanding in the UI row above. |
+| Durable email worker processes queued work after process restart | Pass | `tests/foundation.integration.ts` — “durable Resend queue, dedupe, transaction rollback, claims and uncertain sends without external mail”; the test starts a fresh worker process attached to the test database. |
+| Published URL, walkthrough, secure role logins and actual-phone acceptance | Blocked | These require the owner to provide/publish the site, walkthrough, role credentials and a real phone check. No credentials or publication supplied here. |
+| OCR/runtime provider, access and license disclosure; email/provider and hosting fees | Partial | Local OCR and disabled external delivery are documented; owner/provider-specific terms and acceptance need confirmation. |
+
 ## Scope and evidence limits
 
 The acceptance database run used an isolated local PostgreSQL database, installed
-migrations from zero, and ran 6 foundation plus 18 claims tests with zero skips.
+migrations from zero, and ran 6 foundation plus 23 claims tests with zero skips.
 Pinned Node 24 `pnpm verify` and a separate database-free production build also
 passed. Desktop/mobile browser checks, real email delivery, hosted Neander checks,
-and CI were not run in this batch.
+and CI were not run in this batch. The app still needs authenticated desktop/mobile
+browser acceptance; source-specific audit secrecy and owner/provider terms remain partial.
 The synthetic timing in [performance notes](performance.md) is a single local
 database/route measurement, not a capacity guarantee.

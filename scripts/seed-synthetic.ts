@@ -17,6 +17,7 @@ async function reportView(id:string,actor:ActorSeed){const value=await responseJ
 async function action(actor:ActorSeed,body:Record<string,unknown>){return responseJson(await claimsPOST(apiRequest('/api/claims',actor,body)));}
 
 export async function seedSyntheticCompany(){
+ const raw=process.env.DATABASE_URL;if(!raw)throw new Error('Set DATABASE_URL to a dedicated local Claim database before running seed:synthetic.');const target=new URL(raw),database=target.pathname.slice(1);if(!['localhost','127.0.0.1','[::1]'].includes(target.hostname)||!/^claim_(test|synthetic)_[a-z0-9_]{1,40}$/.test(database)||target.search||target.hash)throw new Error('Refusing synthetic seed: DATABASE_URL must be a local claim_test_* or claim_synthetic_* database without connection overrides.');
  const company=randomUUID(),category=randomUUID(),center=randomUUID(),suffix=randomUUID().replaceAll('-','').slice(0,12),actors:ActorSeed[]=[],teams=Array.from({length:8},()=>randomUUID());
  await query('INSERT INTO companies(id,name,currency) VALUES($1,$2,\'EUR\')',[company,`Synthetic acceptance ${suffix}`]);
  await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,100000000)',[company]);
@@ -64,9 +65,6 @@ export async function seedSyntheticCompany(){
 }
 
 async function runCli(){
- const raw=process.env.DATABASE_URL;if(!raw)throw new Error('Set DATABASE_URL to a dedicated local Claim database before running seed:synthetic.');
- const target=new URL(raw),database=target.pathname.slice(1);
- if(!['localhost','127.0.0.1','[::1]'].includes(target.hostname)||!/^claim_(test|synthetic)_[a-z0-9_]{1,40}$/.test(database)||target.search||target.hash)throw new Error('Refusing synthetic seed: DATABASE_URL must be a local claim_test_* or claim_synthetic_* database without connection overrides.');
  if(!process.env.BETTER_AUTH_SECRET||process.env.BETTER_AUTH_SECRET.length<32)throw new Error('Set BETTER_AUTH_SECRET (at least 32 characters) before running seed:synthetic.');
  if(!process.env.EMAIL_OUTBOX_KEY||!/^[a-f\d]{64}$/i.test(process.env.EMAIL_OUTBOX_KEY))throw new Error('Set EMAIL_OUTBOX_KEY to 64 hex characters before running seed:synthetic.');
  const seeded=await seedSyntheticCompany();console.log(`Created ${seeded.reportIds.length} synthetic reports in company ${seeded.company}; export batch ${seeded.exportBatchId}.`);

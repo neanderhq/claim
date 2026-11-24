@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -123,9 +124,9 @@ test('empty-install migrations, real authentication, company administration and 
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
-  const email='security@example.test',cookie1=await signup(email),cookie2=await signin(email);
+  const email='security@example.test',cookie1=await signup(email),cookie2=await signin(email),securityCompany=await createCompany(cookie1,'Security sole admin');
   const listing=await auth('list-sessions',undefined,cookie1);assert.equal(listing.status,200);const sessions=await listing.json();assert.equal(sessions.length,2);
-  const changed=await auth('change-password',{currentPassword:password,newPassword:'New-password-123456',revokeOtherSessions:false},cookie1);
+  const same=await auth('change-password',{currentPassword:password,newPassword:password,revokeOtherSessions:false},cookie1);assert.equal(same.status,400);const changed=await auth('change-password',{currentPassword:password,newPassword:'New-password-123456',revokeOtherSessions:false},cookie1);
   assert.equal(changed.status,200,JSON.stringify(await changed.clone().json()));const updatedCookie=cookies(changed)||cookie1;
   assert.equal((await me(request('/api/me',undefined,cookie2))).status,401);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,200);
@@ -145,7 +146,7 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const result=await auth('reset-password',{token,newPassword:'Reset-password-12345'});assert.equal(result.status,200,JSON.stringify(await result.clone().json()));
   assert.equal((await auth('reset-password',{token,newPassword:'Replay-password-12345'})).status,400);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,401);
-  const resetCookie=await signin(email,'Reset-password-12345');
+  const resetCookie=await signin(email,'Reset-password-12345');assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND user_id=(SELECT id FROM auth_user WHERE email=$2) AND active AND role='admin'",[securityCompany,email])).rows[0].n),1);
   const outsiderCookie=await signin('outsider@example.test');
   const outsiderSession=await (await auth('get-session',undefined,outsiderCookie)).json();
   await auth('revoke-session',{token:outsiderSession.session.token},resetCookie);
@@ -192,6 +193,7 @@ test('durable Resend queue, dedupe, transaction rollback, claims and uncertain s
   await runJobs();
   assert.equal((await query('SELECT status FROM delivery_jobs')).rows[0].status,'uncertain');
   await runJobs();assert.equal((await query('SELECT status FROM delivery_jobs')).rows[0].status,'uncertain');
+  await queueEmail({...message,to:'restart@example.com',subject:'Restart worker fixture'},'worker-restart');const child=spawnSync(process.execPath,['--import','tsx','--input-type=module','-e',"const a=await import('./server/automation.ts');await a.runJobs();const d=await import('./db/client.ts');await d.getPool().end()"],{cwd:process.cwd(),env:process.env,encoding:'utf8',timeout:30000});assert.equal(child.status,0,child.stderr);assert.equal((await query("SELECT status FROM delivery_jobs WHERE event_key='worker-restart'")).rows[0].status,'not_configured');
   const user=(await query("SELECT id,email FROM auth_user WHERE email='security@example.test'")).rows[0];
   await queueEmail({...message,to:String(user.email),accountId:String(user.id),expiresAt:Date.now()-1000},'expired-account-link');
   await queueEmail({...message,to:String(user.email),accountId:String(user.id),expiresAt:Date.now()+60000,resetIdentifier:'already-consumed'},'used-account-link');

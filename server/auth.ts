@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { betterAuth } from 'better-auth';
+import { APIError, createAuthMiddleware } from 'better-auth/api';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { database } from '../db/database';
 import * as schema from '../db/schema';
@@ -11,6 +12,11 @@ function createAuth() {
   if (!secret || secret.length < 32) throw new Error('BETTER_AUTH_SECRET must contain at least 32 characters');
   return betterAuth({
     appName: 'Claim', baseURL: origin, secret,
+    hooks: { before: createAuthMiddleware(async ctx => {
+      if (ctx.path === '/change-password' && typeof ctx.body?.currentPassword === 'string' && ctx.body.currentPassword === ctx.body.newPassword) {
+        throw new APIError('BAD_REQUEST',{message:'Choose a new password that differs from your current password.'});
+      }
+    }) },
     database: drizzleAdapter(database(), { provider: 'pg', schema, transaction: false }),
     trustedOrigins: [origin],
     emailAndPassword: { enabled: true, minPasswordLength: 12, maxPasswordLength: 128, revokeSessionsOnPasswordReset: true,

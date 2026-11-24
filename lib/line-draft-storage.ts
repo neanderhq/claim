@@ -1,0 +1,10 @@
+export type DraftStorage={getItem(key:string):string|null;setItem(key:string,value:string):void;removeItem(key:string):void};
+
+export function readLineDraft(storage:DraftStorage,key:string):Record<string,unknown>|null{
+  const raw=storage.getItem(key);if(!raw)return null;
+  const value:unknown=JSON.parse(raw);
+  return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:null;
+}
+
+export function writeLineDraft(storage:DraftStorage,key:string,value:Record<string,unknown>){storage.setItem(key,JSON.stringify(value));}
+export function clearLineDraft(storage:DraftStorage,key:string){storage.removeItem(key);}
