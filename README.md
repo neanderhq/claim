@@ -71,6 +71,20 @@ timeout 900 python3 scripts/test_entrypoint.py
 timeout 900 pnpm test:production
 ```
 
+The isolated database suite also seeds a synthetic 200-person company with 200
+reports and a separate tenant. It checks report history, eight pages of 25,
+simultaneous manager/finance sessions and company isolation. Its measured local
+route and receipt-backup timings are recorded in [performance notes](docs/performance.md);
+they are not production capacity guarantees. See [delivery evidence](docs/delivery-matrix.md)
+and the [bug and acceptance sheet](docs/bug-sheet.md) for what has and has not
+been checked.
+
+For a managed desktop preview, launch from this checkout directory with
+`mise exec -- node node_modules/next/dist/bin/next dev --hostname 127.0.0.1` and
+open http://127.0.0.1:3000. Authenticated company screens require an ignored
+local environment file and a migrated PostgreSQL database; no demo company is
+provided. A live preview/browser check is separate from the route-level tests.
+
 CI runs `policy`, `app` and `production` on pull requests and main pushes. These
 cover types, lint, the health contract, repository policy, production build,
 container entrypoint and browser smoke tests. See [coverage](docs/testing.md).

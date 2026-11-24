@@ -3,7 +3,7 @@ import type { PoolClient } from 'pg';
 import { transaction } from './transaction';
 import { actor, boundedText, HttpError } from './http';
 import { stableJson } from '../lib/expense-money';
-import { refreshExceptionEvidence } from './claims';
+import { currentDecisionIds as findCurrentDecisionIds, refreshExceptionEvidenceForDecisions } from './claims';
 
 const tables=['company_policy','memberships','teams','team_members','categories','cost_centers','invitations','expense_reports','expense_lines','receipts','receipt_jobs','expense_exception_decisions','expense_line_edits','report_revisions','report_approvals','report_audit_links','report_comments','export_batches','foundation_audit','delivery_jobs','delivery_attempts','csv_import_batches','report_due_reminders'] as const;
 type Table=typeof tables[number];type RecoveryRow=Record<string,unknown>;type Data=Record<Table,RecoveryRow[]>;
@@ -29,7 +29,9 @@ export async function backupCompany(request:Request){
   for(const row of data.receipts)delete row.original;
   for(const row of data.export_batches){for(const key of ['csv_bytes','pdf_bytes']){const v=row[key];row[`${key}_base64`]=Buffer.isBuffer(v)?v.toString('base64'):byteText(v);delete row[key];}}
   const manifest:ReceiptSummary[]=manifests.map(m=>({table:m.table,id:m.id,sha256:m.sha256,bytes:m.bytes}));
-  const payload={format:'claim-company-backup-v1',company,companyId:a.company_id,createdAt:new Date().toISOString(),tables:data,manifest,bytes:manifests};
+  const currentDecisionIds:string[]=[];
+  for(const report of data.expense_reports)currentDecisionIds.push(...await findCurrentDecisionIds(c,a,report));
+  const payload={format:'claim-company-backup-v1',company,companyId:a.company_id,createdAt:new Date().toISOString(),tables:data,manifest,bytes:manifests,currentDecisionIds};
   const serialized=JSON.stringify(payload);if(Buffer.byteLength(serialized)>64*1024*1024)throw new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
   const signature=sign(payload);await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
   return Response.json({...payload,signature},{headers:{'Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
@@ -41,7 +43,7 @@ function mapped(m:Record<string,Map<string,string>>,table:string,value:unknown){
 function rewrite(table:Table,row:RecoveryRow,newCompany:string,m:Record<string,Map<string,string>>){
  const v:RecoveryRow={...row};if('company_id'in v)v.company_id=newCompany;if('id'in v)v.id=m[table].get(String(v.id));
  const refs:Record<Table,Record<string,string>>={
-  company_policy:{company_id:'companies'},memberships:{},teams:{},team_members:{team_id:'teams',member_id:'memberships'},categories:{},cost_centers:{},invitations:{team_id:'teams',invited_by:'memberships'},expense_reports:{owner_id:'memberships'},expense_lines:{report_id:'expense_reports',category_id:'categories',cost_center_id:'cost_centers'},receipts:{line_id:'expense_lines'},receipt_jobs:{receipt_id:'receipts'},expense_exception_decisions:{line_id:'expense_lines',actor_id:'memberships'},expense_line_edits:{line_id:'expense_lines'},report_revisions:{report_id:'expense_reports',supersedes_id:'report_revisions'},report_approvals:{report_id:'expense_reports',approver_id:'memberships'},report_audit_links:{report_id:'expense_reports'},report_comments:{report_id:'expense_reports',author_id:'memberships'},export_batches:{},foundation_audit:{},delivery_jobs:{},delivery_attempts:{job_id:'delivery_jobs'},csv_import_batches:{created_by:'memberships'},report_due_reminders:{report_id:'expense_reports'}
+  company_policy:{company_id:'companies'},memberships:{},teams:{},team_members:{team_id:'teams',member_id:'memberships'},categories:{},cost_centers:{},invitations:{team_id:'teams',invited_by:'memberships'},expense_reports:{owner_id:'memberships'},expense_lines:{report_id:'expense_reports',category_id:'categories',cost_center_id:'cost_centers'},receipts:{line_id:'expense_lines'},receipt_jobs:{receipt_id:'receipts'},expense_exception_decisions:{line_id:'expense_lines',actor_id:'memberships'},expense_line_edits:{line_id:'expense_lines',receipt_id:'receipts'},report_revisions:{report_id:'expense_reports',supersedes_id:'report_revisions'},report_approvals:{report_id:'expense_reports',approver_id:'memberships'},report_audit_links:{report_id:'expense_reports'},report_comments:{report_id:'expense_reports',author_id:'memberships'},export_batches:{},foundation_audit:{},delivery_jobs:{},delivery_attempts:{job_id:'delivery_jobs'},csv_import_batches:{created_by:'memberships'},report_due_reminders:{report_id:'expense_reports'}
  };
  for(const [key,target] of Object.entries(refs[table]))if(key in v)v[key]=mapped(m,target,v[key]);
  if(table==='invitations'){v.token_hash=createHash('sha256').update(randomBytes(32)).digest('hex');v.revoked_at=new Date().toISOString();}
@@ -94,7 +96,8 @@ export async function restoreCompany(request:Request){
   for(const row of data.receipts){const restored=(await c.query('SELECT original,sha256,size FROM receipts WHERE company_id=$1 AND id=$2',[companyId,m.receipts.get(String(row.id))])).rows[0],bytes=Buffer.from(restored.original);if(digestBytes(bytes)!==restored.sha256||bytes.length!==Number(restored.size))throw new HttpError(409,'Restored receipt SHA256 verification failed.');}
   const restorerMembership=(await c.query("SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2 AND active AND role='admin' ORDER BY id LIMIT 1",[companyId,a.user_id])).rows[0];
   const restoredActor={...a,company_id:companyId,id:String(restorerMembership.id),role:'admin' as const};
-  for(const report of await c.query('SELECT * FROM expense_reports WHERE company_id=$1',[companyId]).then(r=>r.rows))await refreshExceptionEvidence(c,restoredActor,report);
+  const currentIds=new Set((backup.currentDecisionIds as string[]).map(id=>m.expense_exception_decisions.get(String(id))).filter((id):id is string=>Boolean(id)));
+  for(const report of await c.query('SELECT * FROM expense_reports WHERE company_id=$1',[companyId]).then(r=>r.rows))await refreshExceptionEvidenceForDecisions(c,restoredActor,report,currentIds);
   await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.restored',companyId]);
   await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),companyId,a.user_id,'recovery.restored.from',String(backup.companyId)]);
  });

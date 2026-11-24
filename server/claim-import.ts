@@ -6,6 +6,7 @@ import { parseCsv } from '../lib/csv';
 import { amountMinor, calendarDate, convertExpense, exponent, normalizeMerchant, rateScaled } from '../lib/expense-money';
 import { queueEmail } from './email';
 import { appOrigin } from './config';
+import { assertWritable } from './company-writable';
 
 type ImportType='employees'|'categories'|'expenses';
 type Parsed={row:number;values:Record<string,string>;errors:string[];duplicates:string[]};
@@ -54,6 +55,7 @@ export async function handleImport(request:Request){
   const csv=text(body.csv,'CSV contents',1_048_576),key=text(request.headers.get('idempotency-key'),'Idempotency-Key',120),fileHash=digest(csv);
   return transaction(async c=>{
     await c.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[a.company_id]);
+    await assertWritable(c,a.company_id);
     const active=(await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active FOR SHARE',[a.id,a.company_id,a.user_id])).rows[0];if(!active)throw new HttpError(403,'Company access is no longer active.');
     if((type==='employees'||type==='categories')&&active.role!=='admin')throw new HttpError(403,'Only administrators can import employees or categories.');
     const old=(await c.query('SELECT * FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2 FOR UPDATE',[a.company_id,key])).rows[0];

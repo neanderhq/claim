@@ -6,6 +6,7 @@ import { appOrigin } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
 import { inspectReceipt, receiptBody } from './receipts';
 import { queueEmail } from './email';
+import { assertWritable } from './company-writable';
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -83,6 +84,8 @@ async function details(c:PoolClient,a:Actor,report:Row){
   return {report,lines,receipts,approvals,comments,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner:report.owner_id===a.id,canEdit:report.owner_id===a.id&&report.state==='draft',canOverride:report.owner_id!==a.id&&['manager','finance'].includes(a.role),canStartReview:report.state==='submitted'&&approvals.some(x=>x.approver_id===a.id&&x.active&&x.stage==='manager'&&x.decision==='pending')&&['manager','admin'].includes(a.role)&&report.owner_id!==a.id,canDecide:approvals.some(x=>x.approver_id===a.id&&x.active&&x.decision==='pending'&&x.stage==='manager'&&report.state==='manager_review'&&['manager','admin'].includes(a.role))||canFinanceDecide||canAdminFallback,canExport:['finance','admin'].includes(a.role),canCorrect:['finance','admin'].includes(a.role)&&['approved','exported'].includes(String(report.state)),canArchive:['finance','admin'].includes(a.role)&&report.state==='exported',canRestore:['finance','admin'].includes(a.role)&&report.state==='archived'};
 }
 export async function refreshExceptionEvidence(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4',[item.evidence,a.company_id,item.lineId,item.type]);}
+export async function currentDecisionIds(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);return view.exceptions.flatMap(item=>item.decision?.id?[String(item.decision.id)]:[]);}
+export async function refreshExceptionEvidenceForDecisions(c:PoolClient,a:Actor,report:Row,decisionIds:Set<string>){const view=await details(c,a,report);for(const item of view.exceptions)if(item.decision?.id&&decisionIds.has(String(item.decision.id)))await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND id=$3',[item.evidence,a.company_id,item.decision.id]);}
 export async function listReports(request:Request){
   const a=await claimActor(request);const id=new URL(request.url).searchParams.get('id');
   return transaction(async c=>{
@@ -95,7 +98,8 @@ export async function listReports(request:Request){
     const scope=visibility.replaceAll('$3','$2').replaceAll('$4','$3'),base=[member.company_id,member.id,member.role];
     const totals=(await c.query(`SELECT r.state,r.currency,count(DISTINCT r.id)::int AS count,COALESCE(sum(l.company_minor),0)::text AS total_minor,COALESCE(bool_or(l.id IS NOT NULL AND l.company_minor IS NULL),false) AS incomplete FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 AND ${scope} GROUP BY r.state,r.currency ORDER BY r.state,r.currency`,base)).rows;
     const filters:string[]=[];const values:unknown[]=[...base];
-    if(queue==='mine')filters.push(`EXISTS(SELECT 1 FROM report_approvals ownq WHERE ownq.company_id=r.company_id AND ownq.report_id=r.id AND ownq.revision=r.revision AND ownq.approver_id=$2 AND ownq.decision='pending')`);
+    const queueMine=`(EXISTS(SELECT 1 FROM report_approvals ownq WHERE ownq.company_id=r.company_id AND ownq.report_id=r.id AND ownq.revision=r.revision AND ownq.approver_id=$2 AND ownq.decision='pending') OR ($3='finance' AND r.state='finance_review' AND r.owner_id<>$2 AND EXISTS(SELECT 1 FROM report_approvals financeq WHERE financeq.company_id=r.company_id AND financeq.report_id=r.id AND financeq.revision=r.revision AND financeq.stage='finance' AND financeq.decision='pending')) OR ($3='admin' AND r.state='finance_review' AND r.owner_id<>$2 AND NOT EXISTS(SELECT 1 FROM memberships activeFinance WHERE activeFinance.company_id=r.company_id AND activeFinance.active AND activeFinance.role='finance') AND EXISTS(SELECT 1 FROM report_approvals financeq WHERE financeq.company_id=r.company_id AND financeq.report_id=r.id AND financeq.revision=r.revision AND financeq.stage='finance' AND financeq.decision='pending')))`;
+    if(queue==='mine')filters.push(queueMine);
     if(status){values.push(status);filters.push(`r.state=$${values.length}`);}
     if(search){values.push(`%${search.replace(/[\\%_]/g,'\\$&')}%`);filters.push(`(r.title ILIKE $${values.length} ESCAPE '\\' OR EXISTS(SELECT 1 FROM expense_lines q WHERE q.company_id=r.company_id AND q.report_id=r.id AND q.removed_at IS NULL AND q.merchant ILIKE $${values.length} ESCAPE '\\') OR EXISTS(SELECT 1 FROM memberships om JOIN auth_user ou ON ou.id=om.user_id WHERE om.company_id=r.company_id AND om.id=r.owner_id AND ou.name ILIKE $${values.length} ESCAPE '\\'))`);}
     if(category){values.push(uuid(category));filters.push(`EXISTS(SELECT 1 FROM expense_lines q WHERE q.company_id=r.company_id AND q.report_id=r.id AND q.removed_at IS NULL AND q.category_id=$${values.length})`);}
@@ -105,7 +109,7 @@ export async function listReports(request:Request){
     const categories=(await c.query('SELECT id,name,threshold_minor FROM categories WHERE company_id=$1 AND active ORDER BY name',[a.company_id])).rows;
     const costCenters=(await c.query('SELECT id,name FROM cost_centers WHERE company_id=$1 AND active ORDER BY name',[a.company_id])).rows;
     const company=(await c.query('SELECT name,currency FROM companies WHERE id=$1',[a.company_id])).rows[0];
-    const waitingForMeCount=Number((await c.query(`SELECT count(DISTINCT r.id)::int AS count FROM expense_reports r WHERE r.company_id=$1 AND ${scope} AND EXISTS(SELECT 1 FROM report_approvals ownq WHERE ownq.company_id=r.company_id AND ownq.report_id=r.id AND ownq.revision=r.revision AND ownq.approver_id=$2 AND ownq.decision='pending')`,base)).rows[0].count);
+    const waitingForMeCount=Number((await c.query(`SELECT count(DISTINCT r.id)::int AS count FROM expense_reports r WHERE r.company_id=$1 AND ${scope} AND ${queueMine}`,base)).rows[0].count);
     return Response.json({reports,categories,costCenters,company,page,size,count,pages:Math.ceil(count/size),statusTotals:totals,waitingForMeCount});
   });
 }
@@ -113,7 +117,7 @@ export async function mutateReport(request:Request){
   const initial=await claimActor(request),body=await jsonBody(request);
   return transaction(async c=>{
     const a=await companyLock(c,initial);
-    const restored=(await c.query('SELECT restored_from FROM companies WHERE id=$1',[a.company_id])).rows[0]?.restored_from;if(restored)throw new HttpError(409,'Restored copies are read-only');
+    await assertWritable(c,a.company_id);
     if(body.action==='create'){
       const id=randomUUID(),company=(await c.query('SELECT currency FROM companies WHERE id=$1',[a.company_id])).rows[0];
       await c.query('INSERT INTO expense_reports(id,company_id,owner_id,title,currency) VALUES($1,$2,$3,$4,$5)',[id,a.company_id,a.id,text(body.title,'Report title',160),company.currency]);
@@ -219,7 +223,7 @@ async function assignFinance(c:PoolClient,a:Actor,report:Row,revision:number,man
 async function submitLocked(c:PoolClient,a:Actor,report:Row){
  if(report.owner_id!==a.id||!['draft','changes_requested'].includes(String(report.state)))throw new HttpError(409,'Only the report owner can submit a draft or requested correction.');
  const lineCount=Number((await c.query('SELECT count(*)::int AS count FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL',[a.company_id,report.id])).rows[0].count);if(!lineCount)throw new HttpError(409,'Add at least one expense');
- const previous=(await c.query('SELECT COALESCE(supersedes_id,id) AS id FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision DESC LIMIT 1',[a.company_id,report.id])).rows[0];
+ const previous=(await c.query('SELECT id FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision DESC LIMIT 1',[a.company_id,report.id])).rows[0];
  const revision=Number(report.revision)+1,manager=await assignedManager(c,a,report),frozen=await freezeRevision(c,a,report,revision,previous?.id??null);
  await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,'manager',$5)",[randomUUID(),a.company_id,report.id,revision,manager.id]);
  if(manager.role==='admin'){await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,revision,'fallback_approver',a.user_id,`Fallback administrator ${manager.id} assigned because no eligible team manager was available`]);await audit(c,a,'report.fallback_approver.assigned',String(report.id));}
@@ -287,13 +291,13 @@ export async function uploadReceipt(request:Request,reportId:string){
   const initial=await claimActor(request),lineId=uuid(new URL(request.url).searchParams.get('lineId'));
   // Authorize before consuming/decoding a potentially expensive upload.
   const id=uuid(reportId);
-  await transaction(async c=>{const a=await current(c,initial);await scopedReport(c,a,id,true);if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');});
+  await transaction(async c=>{const a=await current(c,initial);await assertWritable(c,a.company_id);await scopedReport(c,a,id,true);if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');});
   let filename:string;try{filename=decodeURIComponent(request.headers.get('x-claim-filename')??'');}catch{throw new HttpError(400,'Invalid filename.');}
   filename=text(filename,'Filename',200).replace(/[\r\n/\\]/g,'_');
   const mime=request.headers.get('content-type')??'',bytes=await receiptBody(request),file=await inspectReceipt(bytes,mime,filename);
   const locale=request.headers.get('x-claim-locale')??'en-GB';if(!['en-GB','en-US','it-IT','de-DE'].includes(locale))throw new HttpError(400,'Choose a supported receipt date locale.');
   return transaction(async c=>{
-    const a=await companyLock(c,initial),report=await scopedReport(c,a,id,true);
+    const a=await companyLock(c,initial);await assertWritable(c,a.company_id);const report=await scopedReport(c,a,id,true);
     const expected=Number(request.headers.get('x-claim-version'));version(report,expected);
     if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL FOR UPDATE',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');
     const receiptId=randomUUID();

@@ -34,7 +34,8 @@ async function pdfPacket(items:ExportLine[],currency:string,grand:bigint,batchId
   const {report,revision,line,receipts,approvals,owner,previousBatch}=item,amount=BigInt(String(line.company_minor??'0'));check+=amount;
   write(`${report.title} | Report ${report.id} | Revision ${revision.revision}`,11,true);
   write(`Employee ${owner.name} (${owner.email})`);
-  if(revision.supersedes_id)write(`CORRECTION of revision ${revision.supersedes_revision}; previously exported in batch ${previousBatch?.id??'unknown'} v${previousBatch?.version??'unknown'}; not an additional claim`,10,true);
+  if(revision.supersedes_id&&previousBatch)write(`CORRECTION of revision ${revision.supersedes_revision}; previously exported in batch ${previousBatch.id} v${previousBatch.version}; not an additional claim`,10,true);
+  else if(revision.supersedes_id)write(`Resubmitted after changes; revision ${revision.revision} was never exported`,10,true);
   write(`${line.merchant||'Merchant missing'} | ${line.expense_date||''} | ${line.original_amount||''} ${line.original_currency||''} | Company total ${decimalAmount(amount,currency)} ${currency}`);
   write(`Line ${line.id} | Rate ${line.rate??'1'} | Rate date ${line.rate_date??'same currency'} | Purpose ${line.purpose||''}`);
   for(const receipt of receipts)write(`Receipt ${receipt.filename} ${receipt.sha256}`);
@@ -59,7 +60,7 @@ export async function createFinanceExport(actor:Actor){
    const snapshot=row.snapshot as JsonRow;
    if(createHash('sha256').update(stableJson(snapshot)).digest('hex')!==String(row.sha256))throw new HttpError(409,'Frozen report checksum does not match.');
    const approvalRows=(await c.query("SELECT ap.stage,ap.decision,ap.reason,ap.decided_at,ap.approver_id,u.name FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id JOIN auth_user u ON u.id=m.user_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN ('reassigned','revoked') ORDER BY ap.created_at,ap.stage",[actor.company_id,row.report_id,row.revision])).rows as JsonRow[];
-   const previousBatch=row.supersedes_id?(await c.query("SELECT id,version FROM export_batches WHERE company_id=$1 AND report_revision_ids @> $2::jsonb ORDER BY version DESC LIMIT 1",[actor.company_id,JSON.stringify([{reportId:row.report_id,revisionId:row.supersedes_id}])])).rows[0]??null:null;
+   const previousBatch=row.supersedes_id?(await c.query("SELECT id,version FROM export_batches WHERE company_id=$1 AND report_revision_ids @> $2::jsonb ORDER BY version DESC LIMIT 1",[actor.company_id,JSON.stringify([{reportId:row.report_id}])])).rows[0]??null:null;
    const lines=(snapshot.lines as JsonRow[]),receiptRows=snapshot.receipts as JsonRow[];
    for(const line of lines){const receipts=receiptRows.filter(r=>r.line_id===line.id);items.push({report:{id:row.report_id,title:row.title,currency},revision:{id:row.revision_id,revision:row.revision,sha256:row.sha256,supersedes_id:row.supersedes_id,supersedes_revision:row.supersedes_revision},line,receipts,approvals:approvalRows,owner:snapshot.owner as JsonRow,previousBatch});total+=BigInt(String(line.company_minor??'0'));}
   }

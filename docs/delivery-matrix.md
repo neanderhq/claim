@@ -1,0 +1,67 @@
+# Claim delivery matrix
+
+Evidence in this matrix is limited to checked-in route, database, domain, and
+policy tests. `Pass` means the cited test exercises the stated requirement;
+partial assertions and work that needs a real browser, provider, or hosting
+environment remain `Partial` or `Not run`.
+
+| Requirement (source in `docs/claim-spec.md`) | Status | Evidence or remaining proof |
+| --- | --- | --- |
+| Step 1: implementation-ready product and security specification (§1) | Partial | `docs/claim-spec.md` is present, but documentation review is not a test and this batch did not revalidate every external requirement against the owner. |
+| Step 2: PostgreSQL/Drizzle install from empty, ordered migrations (§2, §16) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”; `tests/schema-parity.test.mjs` — “Drizzle schema matches generated migrations without new SQL”. |
+| Step 2: password authentication, verification/reset, sessions and revocation (§3, §16) | Pass | `tests/foundation.integration.ts` — “reset expired/used tokens, password changes and session revocation”. |
+| Step 2: sole-admin protection, setup key, rate limits and origin checks (§4, §16) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”. |
+| Step 2: roles, teams, categories, cost centers, policy, currency and invitations (§4, §16) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”. |
+| Step 3: report lines, exact minor-unit money, FX and frozen calculations (§5–7) | Pass | `tests/claims.integration.ts` — “recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions”; “draft reports persist every line field and freeze decimal FX, date, exponents and conversion”. |
+| Step 3: original image/PDF receipts, size/MIME checks, hashes and OCR (§8–9) | Pass | `tests/claims.integration.ts` — “uploads validate bytes/type/size and preserve exact PostgreSQL originals and hashes”; “real local OCR extracts expected fields from PNG, JPEG, scanned PDF and text PDF; late jobs never replace edits”. |
+| Step 3: visible exceptions, duplicate checks and reasoned overrides (§10) | Pass | `tests/claims.integration.ts` — “duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence”. |
+| Step 4: server-side membership, ownership, team and company access (§4, §15) | Pass | `tests/claims.integration.ts` — “routes and downloads enforce own/team/company access, same origin, active membership and rate limits”; “foreign company, role and object denials preserve tenant boundaries”. |
+| Step 4: responsive, accessible Claim UI and real saves (§1, §16) | Not run | Managed browser preview, keyboard/accessibility review, desktop and mobile viewports, and real save interaction are still needed. |
+| Data: identity, company, membership, team and assignments (§3) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”; claims route scope test above. |
+| Data: category, cost center, receipt policy and invitation records (§3) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”. |
+| Data: report ownership, version and state (§3) | Pass | `tests/claims.integration.ts` — “draft reports persist every line field and freeze decimal FX, date, exponents and conversion”; workflow test below. |
+| Data: immutable revision snapshots and content hashes (§3, §6) | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
+| Data: receipt linkage and original-byte integrity (§3, §8) | Pass | `tests/claims.integration.ts` — “uploads validate bytes/type/size and preserve exact PostgreSQL originals and hashes”. |
+| Data: OCR evidence, attempts and user correction provenance (§3, §9) | Pass | `tests/claims.integration.ts` — “OCR Use fills only empty fields and records per-field provenance”; OCR success/failure tests above. |
+| Data: exception evidence and reviewer decisions (§3, §10) | Pass | `tests/claims.integration.ts` — “duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence”. |
+| Data: revision-bound approval history (§3, §6) | Pass | `tests/claims.integration.ts` — “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
+| Data: comments and visibility (§3, §11) | Partial | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”; comment edit/removal audit behavior is not covered. |
+| Data: immutable export selection, bytes and checksums (§3, §12) | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
+| Data: durable jobs, safe audit and import idempotency (§3, §13) | Partial | `tests/foundation.integration.ts` delivery tests and claims “operations filters…” test cover queueing/replay; job restart and every audit-field secrecy rule are not fully exercised. |
+| Roles: employee own drafts, receipts, submission and history (§4) | Pass | `tests/claims.integration.ts` — “routes and downloads enforce own/team/company access, same origin, active membership and rate limits”; revision workflow test. |
+| Roles: manager assigned-team scope and no self-approval (§4) | Pass | `tests/claims.integration.ts` — route scope and “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
+| Roles: finance company review, overrides and exports (§4) | Pass | `tests/claims.integration.ts` — “foreign company, role and object denials preserve tenant boundaries”; immutable batch test. |
+| Roles: admin settings, oversight and permitted reviewer assignment (§4) | Pass | `tests/foundation.integration.ts` — “empty-install migrations, real authentication, company administration and isolation”; claims reviewer reassignment test. |
+| Workflow: submit freezes revision and assigned reviewer (§6) | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
+| Workflow: manager review, finance review and approval decisions (§6) | Pass | Same claims revision/approval test. |
+| Workflow: requested changes, owner revision and resubmission (§6) | Pass | `tests/claims.integration.ts` — “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
+| Workflow: approved report export and immutable download (§6, §12) | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
+| Workflow: archive and restore prior exported state (§6, §11) | Pass | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”. |
+| Workflow: stale edits, replay rejection and concurrent decisions (§5–6) | Pass | Claims revision/approval test; “draft reports persist every line field and freeze decimal FX, date, exponents and conversion”. |
+| Workflow: complete revision evidence after correction (§6, §12) | Pass | Claims revision/approval test includes correction and export evidence. |
+| Money: ISO exponents, precision rejection, half-even rounding, frozen manual rates (§7) | Pass | Claims exact-money and draft-persistence tests above. |
+| Receipts: byte/type/10 MB boundary and original hash (§8) | Pass | Claims upload test above. |
+| OCR: success, uncertainty/failure, bounded retry and edit race (§9) | Pass | Claims OCR tests above. |
+| Duplicates: independent signals, no automatic deletion, reviewer reason (§10) | Pass | Claims duplicate test above. |
+| Exports: CSV/PDF snapshot, stable downloads and no payment claim (§12) | Pass | Claims immutable batch test; UI copy and export contract are also present in `app/claims-ui.tsx`. |
+| Search, filters, comments and page/count permission parity (§11) | Partial | Claims “operations filters…” and scale pagination test; browser interaction and larger varied search sets remain unverified. |
+| CSV imports: validation, row errors and safe idempotent retry (§11) | Pass | Claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”. |
+| Reminders: deduplicated persisted due-date work under backlog (§13) | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
+| Backup/restore: strict membership, snapshots, export hashes and receipt bytes (§14) | Pass | Claims “operations filters…” test and “three 9.9 MB receipts are backed up once each and restore under the size limit”. |
+| Synthetic acceptance: 200 people, representative history, second tenant (§15–16) | Pass | `tests/claims.integration.ts` — “synthetic 200-person company keeps history, pagination, parallel sessions and tenant isolation bounded”. |
+| Synthetic acceptance: all report pages unique and counts stable (§11, §15) | Pass | Same 200-person claims test reads all eight pages of 25 and asserts 200 unique IDs. |
+| Synthetic acceptance: concurrent manager and finance sessions (§4, §15) | Pass | Same 200-person claims test issues both approval-queue requests concurrently using separate authenticated sessions. |
+| Database-free production build (§2) | Pass | `timeout 900 env PATH=<pinned Node 24 and pnpm 11> DATABASE_URL= BETTER_AUTH_SECRET= COMPANY_SETUP_KEY= EMAIL_OUTBOX_KEY= EMAIL_DISPATCH_ENABLED=0 IN_PROCESS_SCHEDULER=0 pnpm build` completed successfully. |
+| Real provider email delivery and inbox confirmation (§13, §15) | Not run | Integration tests capture/no-op external delivery. No provider credentials, email send, or inbox check was used. |
+| Neander runtime, deployment capacity and hosted platform behavior (§2, §14) | Not run | No hosted runtime was inspected or changed; no deployment was performed. |
+| Desktop and mobile real-user workflow (§16) | Not run | Requires the coordinating chat's managed preview and authenticated browser checks. |
+
+## Scope and evidence limits
+
+The acceptance database run used an isolated local PostgreSQL database, installed
+migrations from zero, and ran 6 foundation plus 18 claims tests with zero skips.
+Pinned Node 24 `pnpm verify` and a separate database-free production build also
+passed. Desktop/mobile browser checks, real email delivery, hosted Neander checks,
+and CI were not run in this batch.
+The synthetic timing in [performance notes](performance.md) is a single local
+database/route measurement, not a capacity guarantee.
