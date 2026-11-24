@@ -44,3 +44,14 @@ export const exceptionDecisions = pgTable('expense_exception_decisions',{
 export const lineEdits = pgTable('expense_line_edits',{
  id:uuid('id').primaryKey(),companyId:uuid('company_id').notNull(),lineId:uuid('line_id').notNull(),actorId:text('actor_id').notNull().references(()=>user.id),values:jsonb('values').notNull(),createdAt:time('created_at')
 },t=>[foreignKey({columns:[t.companyId,t.lineId],foreignColumns:[lines.companyId,lines.id]})]);
+
+// Batch C/D: frozen report revisions, decisions and immutable finance batches.
+export const reportRevisions = pgTable('report_revisions', {
+ id: uuid('id').primaryKey(), companyId: uuid('company_id').notNull(), reportId: uuid('report_id').notNull(), revision: integer('revision').notNull(), snapshot: jsonb('snapshot').notNull(), sha256: char('sha256',{length:64}).notNull(), createdBy: text('created_by').notNull().references(()=>user.id), createdAt: time('created_at'), supersedesId: uuid('supersedes_id')
+},t=>[uniqueIndex('report_revision_unique').on(t.companyId,t.reportId,t.revision), uniqueIndex('report_revision_company_id').on(t.companyId,t.id), foreignKey({columns:[t.companyId,t.reportId],foreignColumns:[reports.companyId,reports.id]}), foreignKey({columns:[t.companyId,t.supersedesId],foreignColumns:[t.companyId,t.id]})]);
+export const reportApprovals = pgTable('report_approvals', {
+ id: uuid('id').primaryKey(), companyId: uuid('company_id').notNull(), reportId: uuid('report_id').notNull(), revision: integer('revision').notNull(), stage: text('stage').notNull(), approverId: uuid('approver_id').notNull(), decision: text('decision').notNull().default('pending'), reason: text('reason'), decidedAt: timestamp('decided_at',{withTimezone:true}), createdAt: time('created_at')
+},t=>[uniqueIndex('report_approval_stage').on(t.companyId,t.reportId,t.revision,t.stage), foreignKey({columns:[t.companyId,t.reportId],foreignColumns:[reports.companyId,reports.id]}), foreignKey({columns:[t.companyId,t.approverId],foreignColumns:[members.companyId,members.id]}), check('report_approval_stage_check',sql`${t.stage} IN ('manager','finance')`), check('report_approval_decision_check',sql`${t.decision} IN ('pending','approved','changes_requested','revoked','reassigned')`)]);
+export const exportBatches = pgTable('export_batches', {
+ id: uuid('id').primaryKey(), companyId: uuid('company_id').notNull(), version: integer('version').notNull(), createdBy: text('created_by').notNull().references(()=>user.id), createdAt: time('created_at'), revisionIds: jsonb('report_revision_ids').notNull(), csvSha256: char('csv_sha256',{length:64}).notNull(), pdfSha256: char('pdf_sha256',{length:64}).notNull(), csvBytes: bytea('csv_bytes').notNull(), pdfBytes: bytea('pdf_bytes').notNull()
+},t=>[uniqueIndex('export_batch_version').on(t.companyId,t.version), uniqueIndex('export_batch_company_id').on(t.companyId,t.id), foreignKey({columns:[t.companyId],foreignColumns:[companies.id]})]);

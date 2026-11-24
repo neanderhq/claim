@@ -3,6 +3,7 @@ import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import sharp from 'sharp';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { query, getPool } from '../db/client';
 import { POST as authPOST } from '../app/api/auth/[...all]/route';
@@ -10,10 +11,12 @@ import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
 import { GET as download } from '../app/api/receipts/[id]/route';
 import { POST as retry } from '../app/api/receipts/[id]/ocr/route';
+import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 const origin='http://127.0.0.1:3000';
+const stableJson=(value:unknown):string=>value instanceof Date?JSON.stringify(value.toISOString()):Array.isArray(value)?`[${value.map(stableJson).join(',')}]`:value&&typeof value==='object'?`{${Object.entries(value as Record<string,unknown>).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`:JSON.stringify(value)??'null';
 type Person={id:string;userId:string;cookie:string;company:string};
 const people:Record<string,Person>={};
 let company:string,second:string,category:string,center:string,team:string,reportId:string,lineId:string;
@@ -150,4 +153,36 @@ test('failed/uncertain extraction stays editable, scoped retries are bounded and
  await add(reportId,{lineId,merchant:'Manual entry after failed extraction',amount:'22.00'});assert.equal((await view()).lines[0].merchant,'Manual entry after failed extraction');
  const uncertain=extractReceipt([{text:'Corner Shop',words:[{text:'Corner',confidence:60},{text:'Shop',confidence:60}]}]);assert.equal(uncertain.merchant.state,'uncertain');assert.equal(uncertain.amount.state,'failed');
  const empty=extractReceipt([]);assert.ok(['merchant','date','amount','currency'].every(field=>empty[field as keyof typeof empty]&&typeof empty[field as keyof typeof empty]==='object'));
+});
+
+test('report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles',async()=>{
+ const id=await create();await add(id,{amount:'5.00'});let v=await view(id);
+ const submitted=await mutate({action:'submit',reportId:id,version:v.report.version},'owner');assert.equal(submitted.state,'submitted');assert.equal(submitted.revision,1);
+ const frozen=(await query('SELECT * FROM report_revisions WHERE report_id=$1 AND revision=1',[id])).rows[0],frozenSnapshot=frozen.snapshot as {lines:{company_minor:string}[]};assert.equal(frozenSnapshot.lines[0].company_minor,'500');assert.equal(frozen.sha256,createHash('sha256').update(stableJson(frozenSnapshot)).digest('hex'));
+ v=await view(id);await mutate({action:'decide',reportId:id,version:v.report.version,revision:0,stage:'manager',decision:'approved'},'manager',409);await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},'manager');v=await view(id);const payload={action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'approved'};
+ const raced=await Promise.all([POST(request('/api/claims','manager',payload)),POST(request('/api/claims','manager',payload))]);assert.deepEqual(raced.map(x=>x.status).sort(),[200,409]);
+ v=await view(id);assert.equal(v.report.state,'finance_review');const financeDecision={action:'decide',reportId:id,version:v.report.version,revision:1,stage:'finance',decision:'approved'};await mutate(financeDecision,'finance');
+ assert.equal((await view(id)).report.state,'approved');assert.equal((await mutate({...financeDecision,version:(await view(id)).report.version},'finance',409)).error,'Report is not waiting at this approval stage.');
+ const created=await result(await exportPOST(request('/api/export','finance',{})));assert.equal(created.reportCount,1);assert.equal(created.lineCount,1);assert.equal(created.totalMinor,'500');
+ const batch=(await query('SELECT * FROM export_batches WHERE id=$1',[created.id])).rows[0],csvBytes=Buffer.from(batch.csv_bytes as Buffer),pdfBytes=Buffer.from(batch.pdf_bytes as Buffer);assert.equal(batch.csv_sha256,createHash('sha256').update(csvBytes).digest('hex'));assert.equal(batch.pdf_sha256,createHash('sha256').update(pdfBytes).digest('hex'));assert.equal(csvBytes.subarray(0,3).toString('hex'),'efbbbf');
+ const csvText=csvBytes.toString('utf8');assert.match(csvText,/TOTAL/);assert.match(csvText,/"500","EUR"/);const pdfTask=getDocument({data:new Uint8Array(pdfBytes)}),pdfDoc=await pdfTask.promise;let packetText='';for(let page=1;page<=pdfDoc.numPages;page++)packetText+=(await (await pdfDoc.getPage(page)).getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');assert.match(packetText,/TOTAL 500 EUR/);await pdfTask.destroy();
+ const ctx=request(`/api/export?id=${created.id}&format=csv`,'finance');const downloaded=await exportGET(ctx);assert.equal(downloaded.status,200);assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()),csvBytes);assert.match(downloaded.headers.get('x-claim-batch')||'',/re-download/);
+ assert.equal((await view(id)).report.state,'exported');assert.equal((await exportPOST(request('/api/export','finance',{}))).status,409);
+ await mutate({action:'correct',reportId:id,version:(await view(id)).report.version},'finance');v=await view(id);assert.equal(v.report.state,'draft');assert.equal(v.report.revision,2);const correction=(await query('SELECT * FROM report_revisions WHERE report_id=$1 AND revision=2',[id])).rows[0];assert.equal(correction.supersedes_id,frozen.id);assert.equal((await query('SELECT decision FROM report_approvals WHERE report_id=$1 AND revision=1 AND stage=\'finance\'',[id])).rows[0].decision,'revoked');
+ const old=await exportGET(request(`/api/export?id=${created.id}&format=csv`,'finance'));assert.deepEqual(Buffer.from(await old.arrayBuffer()),csvBytes);
+});
+
+test('withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths',async()=>{
+ const id=await create();await add(id,{amount:'4.00'});let v=await view(id);await mutate({action:'submit',reportId:id,version:v.report.version},'owner');v=await view(id);await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},'manager');v=await view(id);
+ const decision={action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'changes_requested',reason:'Please explain the client meeting.'};await mutate(decision,'manager');assert.equal((await view(id)).report.state,'changes_requested');
+ v=await view(id);await mutate({action:'revise',reportId:id,version:v.report.version},'owner');v=await view(id);assert.equal(v.canEdit,true);await mutate({action:'withdraw',reportId:id,version:v.report.version},'owner',409);
+ await mutate({action:'submit',reportId:id,version:v.report.version},'owner');v=await view(id);assert.equal(v.report.revision,2);
+ const approval=(await query("SELECT id FROM report_approvals WHERE report_id=$1 AND revision=2 AND stage='manager'",[id])).rows[0];await query('UPDATE memberships SET active=false WHERE id=$1',[people.manager.id]);
+ await mutate({action:'reassign',reportId:id,version:v.report.version,approvalId:approval.id,approverId:people.admin.id},'finance');v=await view(id);await mutate({action:'start_review',reportId:id,version:v.report.version,revision:2},'admin');v=await view(id);
+ await mutate({action:'decide',reportId:id,version:v.report.version,revision:2,stage:'manager',decision:'approved'},'admin');assert.equal((await view(id)).report.state,'finance_review');
+ const audit=(await query("SELECT count(*)::int n FROM foundation_audit WHERE target=$1 AND action='report.approver.reassigned'",[approval.id])).rows[0].n;assert.equal(audit,1);
+ const auditLink=(await query("SELECT detail FROM report_audit_links WHERE report_id=$1 AND action='approver_reassigned'",[id])).rows[0].detail;assert.match(auditLink,/Inactive approver .* reassigned to .* for manager review/);
+ await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+ const withdrawn=await create();await add(withdrawn,{amount:'3.00'});v=await view(withdrawn);await mutate({action:'submit',reportId:withdrawn,version:v.report.version},'owner');v=await view(withdrawn);await mutate({action:'withdraw',reportId:withdrawn,version:v.report.version},'owner');v=await view(withdrawn);assert.equal(v.report.state,'draft');assert.equal(v.report.revision,2);assert.equal((await query("SELECT decision FROM report_approvals WHERE report_id=$1 AND revision=1 AND stage='manager'",[withdrawn])).rows[0].decision,'revoked');await mutate({action:'submit',reportId:withdrawn,version:v.report.version},'owner');assert.equal((await view(withdrawn)).report.revision,3);assert.equal((await query("SELECT decision FROM report_approvals WHERE report_id=$1 AND revision=3 AND stage='manager'",[withdrawn])).rows[0].decision,'pending');
+ const selfOwned=await create('manager');v=await view(selfOwned,'manager');await mutate({action:'line',reportId:selfOwned,version:v.report.version,merchant:'Synthetic cafe',expenseDate:'2026-11-23',categoryId:category,purpose:'Self approval check',amount:'2.00',currency:'EUR'},'manager');v=await view(selfOwned,'manager');await mutate({action:'submit',reportId:selfOwned,version:v.report.version},'manager');v=await view(selfOwned,'manager');await mutate({action:'start_review',reportId:selfOwned,version:v.report.version,revision:1},'manager',403);
 });

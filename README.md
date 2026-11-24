@@ -52,9 +52,11 @@ active administrator must remain. Company selection only selects among validated
 Auth rate limits are durable and use a shared server bucket rather than trusting forwarded IP
 headers; size limits for a larger deployment should be reviewed with its trusted ingress.
 
-Claims and export endpoints require a real session and company membership, then return an
-explicit unavailable response until Step 3 implements complete reports and immutable revisions.
-They never trust role headers, caller identities or supplied export rows.
+Expense reports support exact minor-unit amounts, local receipt extraction, frozen submission
+revisions, assigned manager and finance approvals, withdrawal and linked corrections. Finance
+exports retain versioned CSV and PDF bytes with checksums for exact re-download; an export is not
+a payment record. Claim and export endpoints require a real session and company membership and
+never trust role headers, caller identities or caller-supplied export rows.
 
 ## Checks
 
