@@ -77,7 +77,8 @@ simultaneous manager/finance sessions and company isolation. Its measured local
 route and receipt-backup timings are recorded in [performance notes](docs/performance.md);
 they are not production capacity guarantees. See [delivery evidence](docs/delivery-matrix.md)
 and the [bug and acceptance sheet](docs/bug-sheet.md) for what has and has not
-been checked. For a separate synthetic company in a dedicated local
+been checked. See the [service and data disclosure](docs/disclosure.md) for OCR,
+email, scheduling, storage, fees and client-agreement details. For a separate synthetic company in a dedicated local
 `claim_test_*` or `claim_synthetic_*` database, run
 `pnpm seed:synthetic`; it creates real test accounts and approval/export data,
 queues encrypted verification and review emails, and refuses non-local or
