@@ -43,8 +43,8 @@ export async function boundedText(request: Request, max = 16000) {
   } finally {reader.releaseLock();}
   return Buffer.concat(chunks).toString('utf8');
 }
-export async function jsonBody(request: Request): Promise<Record<string, unknown>> {
-  const raw = await boundedText(request);
+export async function jsonBody(request: Request, max = 16000): Promise<Record<string, unknown>> {
+  const raw = await boundedText(request,max);
   try { const body = JSON.parse(raw); if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(); return body; } catch { throw new HttpError(400,'Enter valid form values.'); }
 }
 export function text(value: unknown, label: string, max = 120) {
