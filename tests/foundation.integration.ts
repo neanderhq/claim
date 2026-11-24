@@ -97,7 +97,7 @@ test('empty-install migrations, real authentication, company administration and 
   const report={companyId:companyB,employeeId:second.people[0].id,role:'admin',rows:[{secret:'stolen'}]};
   assert.equal((await createClaim(request('/api/claims',report,'',companyB,{'x-claim-role':'admin'}))).status,401);
   assert.equal((await claims(request('/api/claims',undefined,employeeCookie,companyB))).status,403);
-  assert.equal((await createClaim(request('/api/claims',report,employeeCookie,companyA))).status,501);
+  assert.equal((await createClaim(request('/api/claims',report,employeeCookie,companyA))).status,400);
   assert.equal((await exportClaims(request('/api/export',report,employeeCookie,companyA,{'x-claim-role':'finance'}))).status,403);
   assert.equal((await exportClaims(request('/api/export',report,adminCookie,companyA))).status,501);
   assert.equal((await update(request('/api/settings',{action:'category',name:'Bad'},adminCookie,companyA,{Origin:'https://evil.test'}))).status,403);

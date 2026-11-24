@@ -1,3 +1,4 @@
+import { roundHalfEven, rateScaled } from './expense-money';
 export type Money = { amountMinor: bigint; currency: string };
 
 function decimalParts(value: string, maxScale: number): { units: bigint; scale: number } {
@@ -6,17 +7,15 @@ function decimalParts(value: string, maxScale: number): { units: bigint; scale: 
   const [whole, fraction = ''] = normalized.replace(/^\+/, '').split('.');
   if (fraction.length > maxScale) throw new Error(`Too many decimal places: ${value}`);
   const sign = normalized.startsWith('-') ? -1n : 1n;
-  const digits = `${whole}${fraction}`.replace(/^0+(?=\d)/, '') || '0';
+  const digits = `${whole.replace(/^-/,'')}${fraction}`.replace(/^0+(?=\d)/, '') || '0';
   return { units: sign * BigInt(digits), scale: fraction.length };
 }
 
 export function parseMinor(value: string, scale = 2): bigint {
-  const { units, scale: inputScale } = decimalParts(value, scale + 6);
+  const { units, scale: inputScale } = decimalParts(value, 18);
   if (inputScale > scale) {
     const divisor = 10n ** BigInt(inputScale - scale);
-    const quotient = units / divisor;
-    const remainder = units < 0n ? -(units % divisor) : units % divisor;
-    return quotient + (remainder * 2n >= divisor ? (units < 0n ? -1n : 1n) : 0n);
+    return (units<0n?-1n:1n)*roundHalfEven(units<0n?-units:units,divisor);
   }
   return units * 10n ** BigInt(scale - inputScale);
 }
@@ -31,13 +30,7 @@ export function formatMinor(minor: bigint, currency: string, scale = 2): string 
 }
 
 export function convertMinor(minor: bigint, rate: string): bigint {
-  const rateUnits = parseMinor(rate, 6);
-  const rateScale = 6n;
-  const numerator = minor * rateUnits;
-  const divisor = 10n ** rateScale;
-  const quotient = numerator / divisor;
-  const remainder = numerator < 0n ? -(numerator % divisor) : numerator % divisor;
-  return quotient + (remainder * 2n >= divisor ? (numerator < 0n ? -1n : 1n) : 0n);
+  return (minor<0n?-1n:1n)*roundHalfEven((minor<0n?-minor:minor)*rateScaled(rate),1000000000000n);
 }
 
 export function lineTotal(quantity: string, unitAmount: string, scale = 2): bigint {
@@ -45,7 +38,5 @@ export function lineTotal(quantity: string, unitAmount: string, scale = 2): bigi
   const unitMinor = parseMinor(unitAmount, scale);
   const divisor = 10n ** 3n;
   const numerator = quantityUnits * unitMinor;
-  const quotient = numerator / divisor;
-  const remainder = numerator < 0n ? -(numerator % divisor) : numerator % divisor;
-  return quotient + (remainder * 2n >= divisor ? (numerator < 0n ? -1n : 1n) : 0n);
+  return (numerator<0n?-1n:1n)*roundHalfEven(numerator<0n?-numerator:numerator,divisor);
 }

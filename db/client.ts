@@ -1,4 +1,6 @@
-import { Pool, type QueryResult } from 'pg';
+import { Pool, types, type QueryResult } from 'pg';
+// DATE is a calendar value, never a local-midnight timestamp. Preserve it across time zones.
+types.setTypeParser(1082, value => value);
 let pool: Pool | undefined;
 export function databaseConfigured(): boolean { return Boolean(process.env.DATABASE_URL); }
 export function getPool(): Pool {

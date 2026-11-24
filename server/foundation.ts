@@ -44,7 +44,7 @@ export async function settings(request: Request) {
     query('SELECT m.id,m.role,m.active,m.version,u.name,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE company_id=$1 ORDER BY u.name',[member.company_id]),
     query('SELECT id,name,active FROM teams WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT team_id,member_id,manager FROM team_members WHERE company_id=$1',[member.company_id]),
-    query('SELECT id,name,active FROM categories WHERE company_id=$1 ORDER BY name',[member.company_id]),
+    query('SELECT id,name,active,threshold_minor FROM categories WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT id,name,active FROM cost_centers WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT id,email,role,team_id,expires_at,accepted_at,revoked_at FROM invitations WHERE company_id=$1 ORDER BY expires_at DESC LIMIT 100',[member.company_id]),
     query(`SELECT count(*) FILTER (WHERE status NOT IN ('provider_accepted','cancelled','qa_blocked')) AS pending,count(*) FILTER (WHERE status IN ('retry','failed','not_configured','uncertain')) AS retrying FROM delivery_jobs WHERE company_id=$1`,[member.company_id]),
@@ -89,6 +89,11 @@ export async function updateSettings(request: Request) {
         const result = await client.query(`UPDATE ${table} SET name=$1,active=$2 WHERE id=$3 AND company_id=$4 RETURNING id`,[text(body.name,'Name'),body.active,target,member.company_id]);
         if (!result.rowCount) throw new HttpError(404,'Record not found.');
       } else { target = randomUUID(); await client.query(`INSERT INTO ${table} (id,company_id,name) VALUES ($1,$2,$3)`,[target,member.company_id,text(body.name,'Name')]); }
+    } else if (action === 'categoryThreshold') {
+      target=uuid(body.id);
+      const value=body.thresholdMinor===''?null:threshold(body.thresholdMinor);
+      const result=await client.query('UPDATE categories SET threshold_minor=$1 WHERE company_id=$2 AND id=$3 RETURNING id',[value,member.company_id,target]);
+      if(!result.rowCount)throw new HttpError(404,'Category not found.');
     } else if (action === 'assignment') {
       const teamId = uuid(body.teamId), memberId = uuid(body.memberId);
       target = teamId;

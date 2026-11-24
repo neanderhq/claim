@@ -6,8 +6,8 @@ import { approvalAllowed, assertTransition } from '../lib/lifecycle.ts';
 import { duplicateKey } from '../lib/duplicates.ts';
 import { toCsv } from '../lib/csv.ts';
 
-test('money uses exact minor units and half-up rounding', () => {
-  assert.equal(parseMinor('10.005', 2), 1001n);
+test('money uses exact minor units and half-even rounding', () => {
+  assert.equal(parseMinor('10.005', 2), 1000n);
   assert.equal(lineTotal('2.5', '10.00'), 2500n);
   assert.equal(convertMinor(1000n, '0.845'), 845n);
 });

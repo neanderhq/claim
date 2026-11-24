@@ -1,0 +1,1 @@
+ALTER TABLE "receipt_jobs" ADD COLUMN "locale" text DEFAULT 'en-GB' NOT NULL;

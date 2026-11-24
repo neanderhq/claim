@@ -30,6 +30,9 @@ x-neander:
 # PostgreSQL is an external runtime dependency. Apply node db/migrate.mjs before rollout.
 # Schedule node scripts/email-worker.mjs from this image every minute with the same secrets.
 # The worker is a finite batch command, not part of the web request lifecycle.
+# It also runs local OCR (up to three 60-second tasks per tick). Allow 240 seconds
+# and at least 1 GiB memory per worker; serialize scheduler invocations.
+# Bundled English OCR data and native canvas/sharp libraries need no remote OCR service.
   probes:
     - path: /api/health
       success_status_range: 2xx

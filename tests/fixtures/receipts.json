@@ -1,0 +1,30 @@
+[
+  {
+    "file": "coffee.png",
+    "merchant": "NORTH STAR COFFEE",
+    "date": "23/11/2026",
+    "amount": "18.40",
+    "currency": "EUR"
+  },
+  {
+    "file": "dinner.jpg",
+    "merchant": "RIVER HOUSE KITCHEN",
+    "date": "11/22/2026",
+    "amount": "64.25",
+    "currency": "USD"
+  },
+  {
+    "file": "hotel-scan.pdf",
+    "merchant": "HARBOR VIEW HOTEL",
+    "date": "21.11.2026",
+    "amount": "142.80",
+    "currency": "GBP"
+  },
+  {
+    "file": "rail-text.pdf",
+    "merchant": "CENTRAL RAIL TICKETS",
+    "date": "2026-11-20",
+    "amount": "89.50",
+    "currency": "EUR"
+  }
+]

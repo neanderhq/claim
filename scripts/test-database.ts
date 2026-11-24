@@ -15,5 +15,11 @@ try {
 } finally {await admin.end();}
 await migrate(raw);
 await migrate(raw); // Replay must be a no-op with the same migration checksums.
-const child = spawnSync(process.execPath,['--import','tsx','--test','tests/foundation.integration.ts'], { timeout:840000, stdio:'inherit', env:{...process.env,DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',COMPANY_SETUP_KEY:'isolated-test-company-setup-key-at-least-32',EMAIL_OUTBOX_KEY:'1'.repeat(64),RESEND_API_KEY:'',EMAIL_FROM:'',EMAIL_DISPATCH_ENABLED:'0',IN_PROCESS_SCHEDULER:'0'} });
-process.exitCode=child.status ?? 1;
+const suites = process.argv.includes('--claims-only') ? ['tests/claims.integration.ts'] : ['tests/foundation.integration.ts','tests/claims.integration.ts'];
+const env = {...process.env,DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',COMPANY_SETUP_KEY:'isolated-test-company-setup-key-at-least-32',EMAIL_OUTBOX_KEY:'1'.repeat(64),RESEND_API_KEY:'',EMAIL_FROM:'',EMAIL_DISPATCH_ENABLED:'0',IN_PROCESS_SCHEDULER:'0'};
+for (const suite of suites) {
+  // Keep suites in separate, ordered processes so one suite's fixtures cannot
+  // race with or contaminate another suite's assumptions about the fresh DB.
+  const child = spawnSync(process.execPath,['--import','tsx','--test','--test-concurrency=1',suite], { timeout:840000, stdio:'inherit', env });
+  if (child.status !== 0) process.exitCode = child.status ?? 1;
+}

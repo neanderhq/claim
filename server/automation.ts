@@ -5,6 +5,7 @@ import { transaction } from './transaction';
 import { unseal, type Message } from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
+import { runOcrJobs } from './ocr';
 type Delivery = { status: string; detail: string; providerId?: string };
 export async function providerSend(message: Message, eventKey: string, transport: typeof fetch = fetch): Promise<Delivery> {
   if (message.to.toLowerCase().endsWith('.test')) return { status:'qa_blocked', detail:'Not sent: synthetic .test recipient' };
@@ -74,4 +75,10 @@ export async function runJobs(transport?: typeof fetch) {
     }
   }
   return {processed};
+}
+
+export async function runTick() {
+  const delivery=await runJobs();
+  const ocr=await runOcrJobs();
+  return {...delivery,...ocr};
 }
