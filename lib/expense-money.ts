@@ -9,7 +9,8 @@ export function amountMinor(value:string,currency:string) {
   const exp=exponent(currency);
   if (!/^\d{1,19}(?:\.\d{1,18})?$/.test(value)) throw new Error('Enter a positive decimal amount without separators.');
   const [whole,fraction='']=value.split('.');
-  const minor=roundHalfEven(BigInt(whole+fraction)*10n**BigInt(exp),10n**BigInt(fraction.length));
+  if(fraction.length>exp)throw new Error(`${currency} allows at most ${exp} decimal places.`);
+  const minor=BigInt(whole+fraction.padEnd(exp,'0'));
   if (minor>MAX_MINOR) throw new Error('Amount exceeds the supported range.');
   return minor;
 }
@@ -34,6 +35,7 @@ export function decimalAmount(minor:string|bigint,currency:string) {
   const exp=exponent(currency),value=BigInt(minor),scale=10n**BigInt(exp);
   return exp===0?value.toString():`${value/scale}.${(value%scale).toString().padStart(exp,'0')}`;
 }
+export const stableJson=(value:unknown):string=>value instanceof Date?JSON.stringify(value.toISOString()):Array.isArray(value)?`[${value.map(stableJson).join(',')}]`:value&&typeof value==='object'?`{${Object.entries(value as Record<string,unknown>).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`:JSON.stringify(value)??'null';
 export function normalizeMerchant(value:string) {return value.normalize('NFKC').trim().replace(/[^\p{L}\p{N}\s]/gu,'').replace(/\s+/g,' ').toLocaleLowerCase('und');}
 export function calendarDate(value:unknown):string|null {
   if(value===undefined || value===null || value==='')return null;

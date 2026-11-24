@@ -17,7 +17,7 @@ import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route
 import { runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
-import { amountMinor, convertExpense, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
+import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 const origin='http://127.0.0.1:3000';
 const stableJson=(value:unknown):string=>value instanceof Date?JSON.stringify(value.toISOString()):Array.isArray(value)?`[${value.map(stableJson).join(',')}]`:value&&typeof value==='object'?`{${Object.entries(value as Record<string,unknown>).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`:JSON.stringify(value)??'null';
 type Person={id:string;userId:string;cookie:string;company:string};
@@ -34,7 +34,7 @@ async function add(id=reportId,overrides:Record<string,unknown>={}){
  const v=await view(id);await mutate({action:'line',reportId:id,version:v.report.version,merchant:'North Star, Coffee!',expenseDate:'2026-11-23',categoryId:category,purpose:'Client meeting',billable:true,costCenterId:center,notes:'No real expense',amount:'18.40',currency:'EUR',...overrides});return view(id);
 }
 async function uploadBytes(id:string,line:string,bytes:Buffer,mime:string,filename:string,who='owner',extra:Record<string,string>={}){
- const version=(await view(id)).report.version;
+ const version=(await view(id,who)).report.version;
  const req=new Request(`${origin}/api/claims/${id}/receipts?lineId=${line}`,{method:'POST',headers:{Origin:origin,cookie:people[who].cookie,'x-claim-company':people[who].company,'x-claim-version':String(version),'x-claim-filename':encodeURIComponent(filename),'content-type':mime,...extra},body:new Uint8Array(bytes)});
  return upload(req,{params:Promise.resolve({reportId:id})});
 }
@@ -58,8 +58,7 @@ after(async()=>{await getPool().end();});
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
  assert.equal(exponent('JPY'),0);assert.equal(exponent('EUR'),2);assert.equal(exponent('BHD'),3);
- assert.equal(amountMinor('0.005','EUR'),0n);assert.equal(amountMinor('0.015','EUR'),2n);assert.equal(amountMinor('1.005','EUR'),100n);assert.equal(amountMinor('1.015','EUR'),102n);
- assert.equal(amountMinor('0.500000000000000001','JPY'),1n);assert.equal(amountMinor('0.500000000000000000','JPY'),0n);
+ assert.equal(amountMinor('0.01','EUR'),1n);assert.equal(amountMinor('1.5','EUR'),150n);assert.throws(()=>amountMinor('1.005','EUR'),/EUR allows at most 2 decimal places/);assert.throws(()=>amountMinor('0.5','JPY'),/JPY allows at most 0 decimal places/);
  assert.equal(amountMinor('90071992547409.93','EUR'),9007199254740993n);
  assert.equal(convertExpense(100n,'0.0065','JPY','EUR'),65n);
  assert.equal(convertExpense(105n,'1','EUR','JPY'),1n);assert.equal(convertExpense(150n,'1','EUR','JPY'),2n);assert.equal(convertExpense(250n,'1','EUR','JPY'),2n);
@@ -71,9 +70,29 @@ test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-d
  assert.equal(normalizeMerchant(' North Star, Coffee! '),'north star coffee');assert.throws(()=>calendarDate('2026-02-29'));
 });
 
+test('OCR monetary candidates preserve thousands and decimal punctuation without product-word currencies',()=>{
+ const line=(text:string)=>({text,words:text.split(/\s+/).map(word=>({text:word,confidence:95}))});
+ const dollars=extractReceipt([line('SHOP'),line('LARGE CUP 3.50'),line('TOTAL $1,234.56'),line('THANK YOU ALL')],'en-CA','CAD');assert.equal(dollars.amount.value,'1234.56');assert.equal(dollars.currency.value,'CAD');assert.equal(dollars.currency.state,'uncertain');
+ assert.equal(extractReceipt([line('TOTALE EUR 1.234,56')]).amount.value,'1234.56');assert.equal(extractReceipt([line('TOTAL JPY 1,500')]).amount.value,'1500');
+});
+
+test('empty expense removal is soft and removed evidence stays stored but out of the frozen report',async()=>{
+ const id=await create(),empty=await add(id,{merchant:'',expenseDate:'',categoryId:'',purpose:'',amount:'',currency:'EUR'}),removedLine=empty.lines[0].id,image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
+ const receipt=await result(await uploadBytes(id,removedLine,image,'image/png','removed-line.png'),201);await mutate({action:'remove_line',reportId:id,version:(await view(id)).report.version,lineId:removedLine});assert.equal((await view(id)).lines.length,0);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);await mutate({action:'submit',reportId:id,version:(await view(id)).report.version},'owner',409);
+ const valid=await add(id,{amount:'2.00'});await mutate({action:'submit',reportId:id,version:valid.report.version});const revision=(await query('SELECT snapshot FROM report_revisions WHERE report_id=$1',[id])).rows[0].snapshot;assert.equal(revision.lines.length,1);assert.equal(revision.lines[0].id,valid.lines[0].id);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);
+});
+
+test('OCR Use fills only empty fields and records per-field provenance',async()=>{
+ const id=await create(),created=await add(id,{merchant:'User-set merchant',expenseDate:'',amount:'',currency:'EUR',rate:'',rateDate:''}),line=created.lines[0],image=await readFile(new URL('fixtures/coffee.png',import.meta.url)),receipt=await result(await uploadBytes(id,line.id,image,'image/png','ocr-use.png'),201);
+ const extraction={merchant:{value:'OCR merchant',confidence:96,state:'ok'},date:{value:'2026-11-21',confidence:91,state:'ok'},amount:{value:'5.00',confidence:94,state:'ok'},currency:{value:'EUR',confidence:90,state:'ok'}};await query('UPDATE receipt_jobs SET status=\'ok\',result=$1 WHERE receipt_id=$2',[JSON.stringify(extraction),receipt.id]);
+ await mutate({action:'apply_ocr',reportId:id,version:(await view(id)).report.version,lineId:line.id,receiptId:receipt.id,fields:['merchant','date','amount','currency']});let after=await view(id);assert.equal(after.lines[0].merchant,'User-set merchant');assert.equal(after.lines[0].expense_date.toISOString?.().slice(0,10)??String(after.lines[0].expense_date).slice(0,10),'2026-11-21');assert.equal(after.lines[0].original_amount,'5.00');assert.equal(after.lines[0].original_currency,'EUR');
+ await mutate({action:'line',reportId:id,version:after.report.version,lineId:line.id,merchant:'User-set merchant',expenseDate:'2026-11-21',categoryId:category,purpose:'Client meeting',amount:'6.00',currency:'EUR'});after=await view(id);await mutate({action:'apply_ocr',reportId:id,version:after.report.version,lineId:line.id,receiptId:receipt.id,fields:['amount']});assert.equal((await view(id)).lines[0].original_amount,'6.00');assert.equal((await query("SELECT count(*)::int AS n FROM expense_line_edits WHERE line_id=$1 AND source='ocr' AND field='amount'",[line.id])).rows[0].n,1);
+});
+
 test('draft reports persist every line field and freeze decimal FX, date, exponents and conversion',async()=>{
  reportId=await create();let v=await add(reportId,{currency:'BHD',amount:'1.234',rate:'2.000000000001',rateDate:'2026-11-23'});lineId=v.lines[0].id;
  const line=v.lines[0];assert.equal(line.original_minor,'1234');assert.equal(line.company_minor,'247');assert.equal(line.rate_scaled,'2000000000001');assert.equal(line.rate_precision,12);assert.equal(line.rounding,'half-even');assert.equal(line.original_amount,'1.234');assert.equal(line.original_exponent,3);assert.equal(line.company_exponent,2);assert.equal(line.rate_date.slice(0,10),'2026-11-23');assert.equal(line.entered_by,people.owner.userId);assert.equal(line.category_id,category);assert.equal(line.cost_center_id,center);assert.equal(line.billable,true);assert.equal(line.notes,'No real expense');assert.equal(line.purpose,'Client meeting');
+ const precisionId=await create(),precisionView=await view(precisionId);await mutate({action:'line',reportId:precisionId,version:precisionView.report.version,merchant:'North Star',expenseDate:'2026-11-23',categoryId:category,purpose:'precision',amount:'10.005',currency:'EUR'},'owner',400);await mutate({action:'line',reportId:precisionId,version:precisionView.report.version,merchant:'North Star',expenseDate:'2026-11-23',categoryId:category,purpose:'precision',amount:'10.5',currency:'EUR'});assert.equal((await view(precisionId)).lines[0].original_amount,'10.50');
  await query("UPDATE companies SET currency='JPY' WHERE id=$1",[company]);v=await view();assert.equal(v.report.currency,'EUR');assert.equal(v.lines[0].company_minor,'247');assert.equal(v.lines[0].rate,'2.000000000001');await query("UPDATE companies SET currency='EUR' WHERE id=$1",[company]);
  await mutate({action:'title',reportId,version:1,title:'stale'},'owner',409);
  await add(reportId,{lineId,amount:'18.40',currency:'EUR',rate:'',rateDate:''});
@@ -145,6 +164,13 @@ test('real local OCR extracts expected fields from PNG, JPEG, scanned PDF and te
  }
 });
 
+test('OCR uses the company currency when a text PDF has an ambiguous dollar symbol',async()=>{
+ await query("UPDATE receipt_jobs SET status='failed',attempts=3 WHERE company_id=$1 AND status='queued'",[second]);await query("UPDATE companies SET currency='CAD' WHERE id=$1",[second]);const cadCategory=randomUUID();await query('INSERT INTO categories(id,company_id,name,threshold_minor) VALUES($1,$2,$3,$4)',[cadCategory,second,'CAD travel',10000]);
+ const id=await create('foreign'),v=await view(id,'foreign');await mutate({action:'line',reportId:id,version:v.report.version,merchant:'Synthetic Shop',expenseDate:'2026-11-23',categoryId:cadCategory,purpose:'Text PDF currency test',amount:'1.00',currency:'CAD'},'foreign');const line=(await view(id,'foreign')).lines[0];
+ const doc=await PDFDocument.create(),page=doc.addPage();page.drawText('SYNTHETIC SHOP',{x:40,y:740});page.drawText('TOTAL $42.00',{x:40,y:710});const bytes=Buffer.from(await doc.save()),receipt=await result(await uploadBytes(id,line.id,bytes,'application/pdf','cad-total.pdf','foreign'),201);
+ assert.equal((await runOcrJobs(1)).ocr,1);const job=(await query('SELECT result FROM receipt_jobs WHERE receipt_id=$1',[receipt.id])).rows[0].result;assert.equal(job.currency.value,'CAD');assert.equal(job.currency.state,'uncertain');
+});
+
 test('failed/uncertain extraction stays editable, scoped retries are bounded and stale leases recover',async()=>{
  const v=await view(),receipt=v.receipts[0],context={params:Promise.resolve({id:receipt.id})};
  await query("UPDATE receipt_jobs SET status='failed',attempts=1 WHERE receipt_id=$1",[receipt.id]);
@@ -159,7 +185,7 @@ test('failed/uncertain extraction stays editable, scoped retries are bounded and
 });
 
 test('report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles',async()=>{
- const id=await create();await add(id,{amount:'5.00'});let v=await view(id);
+ const id=await create();await add(id,{amount:'5.00'});let v=await view(id);const receiptOne=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(321).png().toBuffer(),receiptTwo=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(322).png().toBuffer();await result(await uploadBytes(id,v.lines[0].id,receiptOne,'image/png','First long receipt filename '+('A'.repeat(100)+'.png'),'owner'),201);await result(await uploadBytes(id,v.lines[0].id,receiptTwo,'image/png','Second long receipt filename '+('B'.repeat(100)+'.png'),'owner'),201);v=await view(id);
  const submitted=await mutate({action:'submit',reportId:id,version:v.report.version},'owner');assert.equal(submitted.state,'submitted');assert.equal(submitted.revision,1);
  const frozen=(await query('SELECT * FROM report_revisions WHERE report_id=$1 AND revision=1',[id])).rows[0],frozenSnapshot=frozen.snapshot as {lines:{company_minor:string}[]};assert.equal(frozenSnapshot.lines[0].company_minor,'500');assert.equal(frozen.sha256,createHash('sha256').update(stableJson(frozenSnapshot)).digest('hex'));
  v=await view(id);await mutate({action:'decide',reportId:id,version:v.report.version,revision:0,stage:'manager',decision:'approved'},'manager',409);await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},'manager');v=await view(id);const payload={action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'approved'};
@@ -168,10 +194,11 @@ test('report revisions freeze evidence, approvals lock against replay, and finan
  assert.equal((await view(id)).report.state,'approved');assert.equal((await mutate({...financeDecision,version:(await view(id)).report.version},'finance',409)).error,'Report is not waiting at this approval stage.');
  const exportRace=await Promise.all([exportPOST(request('/api/export','finance',{})),exportPOST(request('/api/export','finance',{}))]);assert.deepEqual(exportRace.map(r=>r.status).sort(),[200,409]);const created=await result(exportRace.find(r=>r.status===200)!);assert.equal(created.reportCount,1);assert.equal(created.lineCount,1);assert.equal(created.totalMinor,'500');
  const batch=(await query('SELECT * FROM export_batches WHERE id=$1',[created.id])).rows[0],csvBytes=Buffer.from(batch.csv_bytes as Buffer),pdfBytes=Buffer.from(batch.pdf_bytes as Buffer);assert.equal(batch.csv_sha256,createHash('sha256').update(csvBytes).digest('hex'));assert.equal(batch.pdf_sha256,createHash('sha256').update(pdfBytes).digest('hex'));assert.equal(csvBytes.subarray(0,3).toString('hex'),'efbbbf');
- const csvText=csvBytes.toString('utf8');assert.match(csvText,/TOTAL/);assert.match(csvText,/"500","EUR"/);const pdfTask=getDocument({data:new Uint8Array(pdfBytes)}),pdfDoc=await pdfTask.promise;let packetText='';for(let page=1;page<=pdfDoc.numPages;page++)packetText+=(await (await pdfDoc.getPage(page)).getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');assert.match(packetText,/TOTAL 500 EUR/);await pdfTask.destroy();
+ const csvText=csvBytes.toString('utf8');assert.match(csvText,/TOTAL/);assert.match(csvText,/"500","5\.00","EUR"/);const companyAmounts=[...csvText.matchAll(/"(\d+)","(\d+\.\d{2})","EUR"/g)];assert.equal(companyAmounts.slice(0,-1).reduce((sum,m)=>sum+BigInt(m[1]),0n),BigInt(companyAmounts.at(-1)![1]));assert.equal(companyAmounts.at(-1)![2],decimalAmount(companyAmounts.at(-1)![1],'EUR'));const pdfTask=getDocument({data:new Uint8Array(pdfBytes)}),pdfDoc=await pdfTask.promise;let packetText='';for(let page=1;page<=pdfDoc.numPages;page++)packetText+=(await (await pdfDoc.getPage(page)).getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');assert.match(packetText,/TOTAL 5\.00 EUR/);assert.match(packetText,/First long receipt filename/);assert.match(packetText,/Second long receipt filename/);for(const receipt of [receiptOne,receiptTwo])assert.ok(packetText.includes(createHash('sha256').update(receipt).digest('hex')));assert.match(packetText,/B manager/);assert.match(packetText,/B finance/);assert.match(csvText,/manager:approved:B manager:\d{4}-\d{2}-\d{2}T/);assert.match(csvText,/finance:approved:B finance:\d{4}-\d{2}-\d{2}T/);await pdfTask.destroy();
  const ctx=request(`/api/export?id=${created.id}&format=csv`,'finance');const downloaded=await exportGET(ctx);assert.equal(downloaded.status,200);assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()),csvBytes);assert.match(downloaded.headers.get('x-claim-batch')||'',/re-download/);
  assert.equal((await view(id)).report.state,'exported');assert.equal((await exportPOST(request('/api/export','finance',{}))).status,409);
  await mutate({action:'correct',reportId:id,version:(await view(id)).report.version},'finance');v=await view(id);assert.equal(v.report.state,'draft');assert.equal(v.report.revision,2);const correction=(await query('SELECT * FROM report_revisions WHERE report_id=$1 AND revision=2',[id])).rows[0];assert.equal(correction.supersedes_id,frozen.id);assert.equal((await query('SELECT decision FROM report_approvals WHERE report_id=$1 AND revision=1 AND stage=\'finance\'',[id])).rows[0].decision,'revoked');
+ await add(id,{lineId:v.lines[0].id,amount:'6.00'});v=await view(id);await mutate({action:'submit',reportId:id,version:v.report.version},'owner');v=await view(id);await mutate({action:'start_review',reportId:id,version:v.report.version,revision:v.report.revision},'manager');v=await view(id);await mutate({action:'decide',reportId:id,version:v.report.version,revision:v.report.revision,stage:'manager',decision:'approved'},'manager');v=await view(id);await mutate({action:'decide',reportId:id,version:v.report.version,revision:v.report.revision,stage:'finance',decision:'approved'},'finance');const correctedRevision=(await query('SELECT * FROM report_revisions WHERE report_id=$1 AND revision=$2',[id,(await view(id)).report.revision])).rows[0];assert.equal(correctedRevision.supersedes_id,frozen.id);const correctedExport=await result(await exportPOST(request('/api/export','finance',{})));assert.equal(correctedExport.totalMinor,'600');const correctedBatch=(await query('SELECT csv_bytes,pdf_bytes FROM export_batches WHERE id=$1',[correctedExport.id])).rows[0],correctedCsv=Buffer.from(correctedBatch.csv_bytes).toString('utf8'),correctedPdf=Buffer.from(correctedBatch.pdf_bytes);assert.ok(correctedCsv.includes(frozen.id));assert.match(correctedCsv,/previous_export_batch/);const correctedTask=getDocument({data:new Uint8Array(correctedPdf)}),correctedDoc=await correctedTask.promise;let correctedText='';for(let page=1;page<=correctedDoc.numPages;page++)correctedText+=(await (await correctedDoc.getPage(page)).getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');assert.match(correctedText,/CORRECTION of revision 1, previously exported in batch .* v1; not an additional claim/);await correctedTask.destroy();
  const old=await exportGET(request(`/api/export?id=${created.id}&format=csv`,'finance'));assert.deepEqual(Buffer.from(await old.arrayBuffer()),csvBytes);
 });
 
