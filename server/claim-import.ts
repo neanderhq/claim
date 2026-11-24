@@ -57,7 +57,7 @@ export async function handleImport(request:Request){
     const active=(await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active FOR SHARE',[a.id,a.company_id,a.user_id])).rows[0];if(!active)throw new HttpError(403,'Company access is no longer active.');
     if((type==='employees'||type==='categories')&&active.role!=='admin')throw new HttpError(403,'Only administrators can import employees or categories.');
     const old=(await c.query('SELECT * FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2 FOR UPDATE',[a.company_id,key])).rows[0];
-    if(old){if(old.sha256!==fileHash||old.import_type!==type)throw new HttpError(409,'This idempotency key was already used for different import contents.');if(body.action==='apply'&&old.status==='applied')return Response.json({batchId:old.id,applied:true,result:old.result,replayed:true});}
+    if(old){if(old.created_by!==a.id)throw new HttpError(409,'Import key belongs to another user.');if(old.sha256!==fileHash||old.import_type!==type)throw new HttpError(409,'This idempotency key was already used for different import contents.');if(old.status==='applied')return Response.json({batchId:old.id,applied:true,result:old.result,replayed:true});}
     const rows=await inspect(c,a,type,csv),errors=rows.filter(r=>r.errors.length),preview={rows:rows.map(r=>({row:r.row,values:r.values,errors:r.errors,duplicates:r.duplicates})),valid:rows.length-errors.length,errorCount:errors.length};
     const batchId=old?.id??randomUUID();
     if(!old)await c.query("INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv) VALUES($1,$2,$3,$4,$5,$6,$7)",[batchId,a.company_id,a.id,type,key,fileHash,csv]);

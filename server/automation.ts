@@ -82,15 +82,13 @@ export async function runTick() {
   const delivery=await runJobs();
   const due=await transaction(async client=>{
     if(!(await client.query("SELECT pg_try_advisory_xact_lock(hashtext('claim-due-reminders')) AS locked")).rows[0].locked)return {queued:0};
-    const today=(await client.query('SELECT current_date::text AS day')).rows[0].day as string;
-    const reports=(await client.query("SELECT r.id,r.company_id,r.owner_id,r.title,r.due_date::text FROM expense_reports r WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 ORDER BY r.due_date LIMIT 200")).rows;
+    const reports=(await client.query("SELECT r.id,r.company_id,r.owner_id,r.title,r.due_date::text,CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1 WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date)/7) END AS threshold_days,r.due_date-current_date AS days_until FROM expense_reports r JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 AND NOT EXISTS (SELECT 1 FROM report_due_reminders d WHERE d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date AND d.reminder_days=CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1 WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date)/7) END) ORDER BY r.due_date,r.id LIMIT 200")).rows;
     let queued=0;
     for(const report of reports){
-      const dueAt=new Date(`${report.due_date}T00:00:00Z`).getTime(),todayAt=new Date(`${today}T00:00:00Z`).getTime(),days=Math.round((dueAt-todayAt)/86400000);
-      const threshold=days===7||days===1||days===0?days:days<0&&days%7===0?days:null;if(threshold===null)continue;
+      const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query('INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING report_id',[report.company_id,report.id,report.due_date,threshold]);if(!inserted.rowCount)continue;
       const recipients=(await client.query("SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$3 AND decision='pending'))",[report.company_id,report.owner_id,report.id])).rows;
-      const label=threshold<0?`${Math.abs(threshold)} days overdue`:threshold===0?'due today':`due in ${threshold} days`;
+      const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
       for(const recipient of recipients){const email=String(recipient.email);await queueEmail({to:email,subject:`Claim report due date reminder · ${report.title}`,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it.`},`report-due:${report.id}:${report.due_date}:${threshold}:${email}`,client,report.company_id);queued++;}
     }
     return {queued};
