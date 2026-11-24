@@ -45,7 +45,7 @@ environment remain `Partial` or `Not run`.
 | Duplicates: independent signals, no automatic deletion, reviewer reason (§10) | Pass | Claims duplicate test above. |
 | Exports: CSV/PDF snapshot, stable downloads and no payment claim (§12) | Pass | Claims immutable batch test; UI copy and export contract are also present in `app/claims-ui.tsx`. |
 | Search, filters, comments and page/count permission parity (§11) | Partial | Claims “operations filters…” and scale pagination test; browser interaction and larger varied search sets remain unverified. |
-| CSV imports: validation, row errors and safe idempotent retry (§11) | Pass | Claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”. |
+| CSV imports: validation, row errors and safe idempotent retry (§11) | Pass | Claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”; “expense CSV preview ignores a removed line when checking possible duplicates”. |
 | Reminders: deduplicated persisted due-date work under backlog (§13) | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
 | Backup/restore: strict membership, snapshots, export hashes and receipt bytes (§14) | Pass | Claims “operations filters…” test and “three 9.9 MB receipts are backed up once each and restore under the size limit”. |
 | Synthetic acceptance: 200 people, representative history, second tenant (§15–16) | Pass | `tests/claims.integration.ts` — “reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded”. |
@@ -53,29 +53,31 @@ environment remain `Partial` or `Not run`.
 | Synthetic acceptance: concurrent manager and finance sessions (§4, §15) | Pass | Same 200-person claims test issues both approval-queue requests concurrently using separate authenticated sessions. |
 | Database-free production build (§2) | Pass | `timeout 900 env PATH=<pinned Node 24 and pnpm 11> DATABASE_URL= BETTER_AUTH_SECRET= COMPANY_SETUP_KEY= EMAIL_OUTBOX_KEY= EMAIL_DISPATCH_ENABLED=0 IN_PROCESS_SCHEDULER=0 pnpm build` completed successfully. |
 | Real provider email delivery and inbox confirmation (§13, §15) | Not run | Integration tests capture/no-op external delivery. No provider credentials, email send, or inbox check was used. |
-| Neander runtime, deployment capacity and hosted platform behavior (§2, §14) | Not run | No hosted runtime was inspected or changed; no deployment was performed. |
+| Neander runtime, deployment capacity and hosted platform behavior (§2, §14) | Blocked | No hosted runtime was inspected or changed; user access and environment details are needed. |
 | Desktop and mobile real-user workflow (§16) | Not run | Requires the coordinating chat's managed preview and authenticated browser checks. |
-
 | Restored copies reject policy, invite, member, assignment and OCR retry writes without queuing mail | Pass | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”. |
 | Removed receipt lines do not create duplicate warnings for replacement lines | Pass | `tests/claims.integration.ts` — “duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence”. |
 | Admin fallback override and corrections after policy changes | Pass | `tests/claims.integration.ts` — “fallback administrator can override, receives finance assignment, and correction survives a policy change”. |
 | Overdue reminders use calendar week boundaries | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
 | Reassigned and fallback finance approvers receive durable approval emails | Pass | `tests/claims.integration.ts` — approval email and inactive reassignment tests. |
+| Finance reviewer receives one manager-decision notice; fallback admin receives assignment notice | Pass | `tests/claims.integration.ts` — “approval decisions queue private, company-attributed emails once per transition”. |
 | Synthetic timing bounds and backup/restore comments reconciliation | Pass | `tests/claims.integration.ts` — “reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded”. |
 | New password differs from the current password; sole admin rights survive reset | Pass | `tests/foundation.integration.ts` — “reset expired/used tokens, password changes and session revocation”. |
 | Formula-safe CSV export | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
-| Line form draft storage survives a 401/reload and clears after a successful save | Pass | `tests/line-draft-storage.test.mjs` — “line form draft survives a 401 and reload, then clears after a successful save”; `app/claims-ui.tsx` uses this storage helper. Real browser acceptance remains outstanding in the UI row above. |
+| Line form draft storage survives a 401/reload and clears after a successful save | Pass | `tests/line-draft-storage.test.mjs` — “line draft remains and refills fields after a 401, then clears after a successful save”; `app/claims-ui.tsx` uses this storage helper. Real browser acceptance remains outstanding in the UI row above. |
 | Durable email worker processes queued work after process restart | Pass | `tests/foundation.integration.ts` — “durable Resend queue, dedupe, transaction rollback, claims and uncertain sends without external mail”; the test starts a fresh worker process attached to the test database. |
+| Neander account email | Blocked | The user must provide the account email or identify the Neander account to verify. |
+| Test preview/published | Blocked | Requires the user to provide/publish the preview URL, walkthrough and secure role logins; real-phone acceptance also needs the user. |
 | Published URL, walkthrough, secure role logins and actual-phone acceptance | Blocked | These require the owner to provide/publish the site, walkthrough, role credentials and a real phone check. No credentials or publication supplied here. |
 | OCR/runtime provider, access and license disclosure; email/provider and hosting fees | Partial | Local OCR and disabled external delivery are documented; owner/provider-specific terms and acceptance need confirmation. |
 
 ## Scope and evidence limits
 
 The acceptance database run used an isolated local PostgreSQL database, installed
-migrations from zero, and ran 6 foundation plus 23 claims tests with zero skips.
+migrations from zero, and ran 6 foundation plus 24 claims tests with zero skips.
 Pinned Node 24 `pnpm verify` and a separate database-free production build also
-passed. Desktop/mobile browser checks, real email delivery, hosted Neander checks,
-and CI were not run in this batch. The app still needs authenticated desktop/mobile
+passed. CI was green on commit `a62c1b0` for PR #2. Desktop/mobile browser checks,
+real email delivery, and hosted Neander checks were not run in this batch. The app still needs authenticated desktop/mobile
 browser acceptance; source-specific audit secrecy and owner/provider terms remain partial.
 The synthetic timing in [performance notes](performance.md) is a single local
 database/route measurement, not a capacity guarantee.
