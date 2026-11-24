@@ -27,9 +27,9 @@ export async function runOcrJobs(max=3) {
     const job=await transaction(async c=>(await c.query("UPDATE receipt_jobs SET status='running',attempts=attempts+1,lease_token=$1,next_at=now()+interval '2 minutes' WHERE id=(SELECT id FROM receipt_jobs WHERE kind='ocr' AND status='queued' AND attempts<3 AND next_at<=now() ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *",[token])).rows[0]);
     if(!job)break;
     try{
-      const receipt=(await query('SELECT r.original,r.mime,l.company_currency FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.id=$1 AND r.company_id=$2',[job.receipt_id,job.company_id])).rows[0];
+      const receipt=(await query('SELECT r.original,r.mime,co.currency AS company_currency FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id JOIN companies co ON co.id=r.company_id WHERE r.id=$1 AND r.company_id=$2',[job.receipt_id,job.company_id])).rows[0];
       if(!receipt)throw new Error('Receipt is unavailable.');
-      const result=await recognizeReceipt(Buffer.from(receipt.original as Uint8Array),String(receipt.mime),String(job.locale),String(job.company_currency));
+      const result=await recognizeReceipt(Buffer.from(receipt.original as Uint8Array),String(receipt.mime),String(job.locale),String(receipt.company_currency));
       const states=[result.merchant,result.date,result.amount,result.currency].map(f=>f.state);
       const status=states.every(s=>s==='ok')?'ok':states.every(s=>s==='failed')?'failed':'uncertain';
       // OCR stores candidates only. User edits and frozen financial values are

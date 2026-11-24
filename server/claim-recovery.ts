@@ -48,7 +48,7 @@ function rewrite(table:Table,row:RecoveryRow,newCompany:string,m:Record<string,M
  return v;
 }
 async function insertRow(c:PoolClient,table:Table,row:RecoveryRow){
- const v:RecoveryRow={...row};if(table==='report_revisions')v.supersedes_id=null;if(table==='export_batches'&&Array.isArray(v.report_revision_ids))v.report_revision_ids=JSON.stringify(v.report_revision_ids);if(table==='receipts'){v.original=Buffer.from(String(v.original_base64??''),'base64');delete v.original_base64;}
+ const v:RecoveryRow={...row};if(table==='export_batches'&&Array.isArray(v.report_revision_ids))v.report_revision_ids=JSON.stringify(v.report_revision_ids);if(table==='receipts'){v.original=Buffer.from(String(v.original_base64??''),'base64');delete v.original_base64;}
  if(table==='export_batches'){for(const k of ['csv_bytes','pdf_bytes']){v[k]=Buffer.from(String(v[`${k}_base64`]??''),'base64');delete v[`${k}_base64`];}}
  delete v.created_at; // preserving times is not required for integrity; DB assigns local restore time.
  const keys=Object.keys(v);try{await c.query(`INSERT INTO "${table}" (${keys.map(k=>`"${k}"`).join(',')}) VALUES (${keys.map((_,i)=>`$${i+1}`).join(',')})`,keys.map(k=>v[k]));}catch(e){throw new Error(`Recovery insert failed for ${table}: ${(e as Error).message}`);}
@@ -72,8 +72,7 @@ export async function restoreCompany(request:Request){
   const source=(await c.query('SELECT name,currency FROM companies WHERE id=$1',[a.company_id])).rows[0];if(!source)throw new HttpError(404,'Current company no longer exists.');
   const sourceCompany=object(backup.company);
   await c.query('INSERT INTO companies(id,name,currency) VALUES($1,$2,$3)',[companyId,`${String(sourceCompany.name??source.name).slice(0,110)} (restored)`,sourceCompany.currency??source.currency]);
-  for(const table of tables){const rows=data[table]??[];for(const original of rows){const row=rewrite(table,original,companyId,m);await insertRow(c,table,row);}restoredCounts[table]=rows.length;}
-  for(const original of data.report_revisions)if(original.supersedes_id)await c.query('UPDATE report_revisions SET supersedes_id=$1 WHERE company_id=$2 AND id=$3',[m.report_revisions.get(String(original.supersedes_id)),companyId,m.report_revisions.get(String(original.id))]);
+  for(const table of tables){const rows=[...(data[table]??[])];if(table==='report_revisions')rows.sort((a,b)=>String(a.report_id).localeCompare(String(b.report_id))||Number(a.revision)-Number(b.revision));for(const original of rows){const row=rewrite(table,original,companyId,m);await insertRow(c,table,row);}restoredCounts[table]=rows.length;}
   for(const table of tables){const condition=table==='delivery_attempts'?"job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)":'company_id=$1';const count=Number((await c.query(`SELECT count(*)::int AS n FROM "${table}" WHERE ${condition}`,[companyId])).rows[0].n);if(count!==data[table].length)throw new HttpError(409,`Restored ${table} row count does not match the backup.`);}
   const check=(await c.query('SELECT COALESCE(sum(company_minor),0)::text AS total FROM expense_lines WHERE company_id=$1',[companyId])).rows[0];if(check.total!==sourceTotal)throw new HttpError(409,'Restored report totals do not match the backup.');
   for(const row of data.receipts){const restored=(await c.query('SELECT original,sha256,size FROM receipts WHERE company_id=$1 AND id=$2',[companyId,m.receipts.get(String(row.id))])).rows[0],bytes=Buffer.from(restored.original);if(digestBytes(bytes)!==restored.sha256||bytes.length!==Number(restored.size))throw new HttpError(409,'Restored receipt SHA256 verification failed.');}

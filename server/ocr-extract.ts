@@ -24,7 +24,7 @@ function parseAmount(raw:string,currency:string){
  let text=raw.replace(/[ ']/g,''),ambiguous=false;
  const dot=text.lastIndexOf('.'),comma=text.lastIndexOf(',');
  if(dot>=0&&comma>=0){const decimal=Math.max(dot,comma),sep=text[decimal],group=sep==='.'?',':'.';text=text.split(group).join('');const idx=text.lastIndexOf(sep);text=text.slice(0,idx).split(sep).join('')+'.'+text.slice(idx+1);}
- else if(dot>=0||comma>=0){const sep=dot>=0?'.':',',idx=text.lastIndexOf(sep),digits=text.length-idx-1;const exp=exponent(currency);if(digits===3){if(exp===3){ambiguous=true;text=text.slice(0,idx)+'.'+text.slice(idx+1);}else text=text.slice(0,idx)+text.slice(idx+1);}else text=text.slice(0,idx)+'.'+text.slice(idx+1);}
+ else if(dot>=0||comma>=0){const sep=dot>=0?'.':',',idx=text.lastIndexOf(sep),digits=text.length-idx-1;if(digits===3){if(exponent(currency)===3){ambiguous=true;text=text.slice(0,idx)+'.'+text.slice(idx+1);}else text=text.slice(0,idx)+text.slice(idx+1);}else text=text.slice(0,idx)+'.'+text.slice(idx+1);}
  const [whole,fraction='']=text.split('.');
  const normalized=`${BigInt(whole)}${fraction?'.'+fraction:''}`;
  return {value:normalized,ambiguous};
@@ -45,7 +45,7 @@ export function extractReceipt(lines:OcrLine[],locale='en-GB',companyCurrency='U
   const codeMatch=line.text.match(/\b([A-Z]{3})\s?\d|\d\s?([A-Z]{3})\b/)??(totalLine(line.text)?line.text.match(/\b([A-Z]{3})\b/):null);
   const code=codeMatch?.[1]??codeMatch?.[2];
   if(code&&isoCodes.includes(code)){currency=candidate(code,line,code);break;}
-  const symbol=line.text.match(/[€£¥$]/);if(symbol){const map:Record<string,string>={'€':'EUR','£':'GBP','¥':'JPY','$':['USD','CAD','AUD','NZD','SGD','HKD'].includes(companyCurrency)?companyCurrency:'USD'};currency=candidate(map[symbol[0]],line,symbol[0],'symbol inference');if(['¥','$'].includes(symbol[0])){currency.confidence=Math.min(currency.confidence,79);currency.state='uncertain';}break;}
+  const symbol=line.text.match(/[€£¥$]/);if(symbol){const map:Record<string,string>={'€':'EUR','£':'GBP','¥':'JPY','$':companyCurrency};currency=candidate(map[symbol[0]],line,symbol[0],'symbol inference');if(['¥','$'].includes(symbol[0])){currency.confidence=Math.min(currency.confidence,79);currency.state='uncertain';}break;}
  }
  const usedCurrency=currency.value??companyCurrency,labelled=amounts.filter(a=>a.total),pool=labelled.length?labelled:amounts,chosen=pool[0];
  if(chosen){const parsed=parseAmount(chosen.raw,usedCurrency);amount=candidate(parsed.value,chosen.line,chosen.raw,chosen.total?'total label':'largest monetary amount');if(parsed.ambiguous)amount.state='uncertain';}
