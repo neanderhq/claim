@@ -60,7 +60,7 @@ environment remain `Partial` or `Not run`.
 | Admin fallback override and corrections after policy changes | Pass | `tests/claims.integration.ts` — “fallback administrator can override, receives finance assignment, and correction survives a policy change”. |
 | Overdue reminders use calendar week boundaries | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
 | Reassigned and fallback finance approvers receive durable approval emails | Pass | `tests/claims.integration.ts` — approval email and inactive reassignment tests. |
-| Finance reviewer receives one manager-decision notice; fallback admin receives assignment notice | Pass | `tests/claims.integration.ts` — “approval decisions queue private, company-attributed emails once per transition”; fallback administrator can override and receives the fallback assignment notice. |
+| Finance reviewer receives one manager-decision notice; fallback admin receives assignment notice | Pass | `tests/claims.integration.ts` — “approval decisions queue private, company-attributed emails once per transition”; “fallback administrator can override, receives finance assignment, and correction survives a policy change”. The email assertion unseals every company delivery job and filters by report link and finance recipient. |
 | Synthetic timing bounds and backup/restore comments reconciliation | Pass | `tests/claims.integration.ts` — “reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded”. |
 | New password differs from the current password; sole admin rights survive reset | Pass | `tests/foundation.integration.ts` — “reset expired/used tokens, password changes and session revocation”. |
 | Formula-safe CSV export | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
@@ -69,15 +69,17 @@ environment remain `Partial` or `Not run`.
 | Neander account email | Blocked | The user must provide the account email or identify the Neander account to verify. |
 | Test preview/published | Blocked | Requires the user to provide/publish the preview URL, walkthrough and secure role logins; real-phone acceptance also needs the user. |
 | Published URL, walkthrough, secure role logins and actual-phone acceptance | Blocked | These require the owner to provide/publish the site, walkthrough, role credentials and a real phone check. No credentials or publication supplied here. |
-| OCR/runtime provider, access and license disclosure; email/provider and hosting fees | Partial | See [service and data disclosure](disclosure.md), including Neander hosting and the rule that no paid Neander plan or custom domain is included without written agreement. Provider terms, sender domain, retention and hosting approval remain outstanding. |
+| OCR/runtime provider, access and license disclosure; email/provider and hosting fees | Partial | See [service and data disclosure](disclosure.md), including Neander hosting and the rule that no paid Neander plan/domain is included without written agreement. Provider terms, sender domain, retention and hosting approval remain outstanding. |
 
 ## Scope and evidence limits
 
 The acceptance database run used an isolated local PostgreSQL database, installed
 migrations from zero, replayed migrations as a no-op, and ran 6 foundation plus
 24 claims tests with zero skips on Node 24. `pnpm verify` passed, including a
-database-free production build. CI was green on commit `fb277b2` for PR #2; the
-additional local comment/audit changes in this checkout have not been pushed or
-CI-checked. Desktop/mobile browser checks, real email delivery, and hosted Neander checks were not run in this batch. Authenticated desktop/mobile browser acceptance and client agreement for hosted/provider terms remain outstanding.
+database-free production build. PR #2 CI was green on commit `5e57426`. The
+container production check could not run because Docker was unavailable. Desktop/mobile
+browser checks, real email delivery, and hosted Neander checks were not run in this
+batch. Authenticated desktop/mobile browser acceptance and client agreement for
+hosted/provider terms remain outstanding.
 The synthetic timing in [performance notes](performance.md) is a single local
 database/route measurement, not a capacity guarantee.
