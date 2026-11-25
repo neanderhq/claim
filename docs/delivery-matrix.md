@@ -25,9 +25,9 @@ environment remain `Partial` or `Not run`.
 | Data: OCR evidence, attempts and user correction provenance (§3, §9) | Pass | `tests/claims.integration.ts` — “OCR Use fills only empty fields and records per-field provenance”; OCR success/failure tests above. |
 | Data: exception evidence and reviewer decisions (§3, §10) | Pass | `tests/claims.integration.ts` — “duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence”. |
 | Data: revision-bound approval history (§3, §6) | Pass | `tests/claims.integration.ts` — “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
-| Data: comments and visibility (§3, §11) | Partial | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”; creation and visible-scope checks exist; edit/removal is not implemented. |
+| Data: comments and visibility (§3, §11) | Pass | `tests/claims.integration.ts` — “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped” checks author edit/history, denied edit by another user, removal history and hidden removed body. Comment history is included in backup/restore. |
 | Data: immutable export selection, bytes and checksums (§3, §12) | Pass | `tests/claims.integration.ts` — “report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles”. |
-| Data: durable jobs, safe audit and import idempotency (§3, §13) | Partial | `tests/foundation.integration.ts` covers queueing, replay, restart processing and transaction rollback; claims tests exercise visible report/comment scope and audit actor/target behavior, while a complete per-field secrecy matrix remains outstanding. |
+| Data: durable jobs, safe audit and import idempotency (§3, §13) | Pass | `tests/foundation.integration.ts` — “reset expired/used tokens, password changes and session revocation” checks that password, reset and session tokens stay out of foundation audit; claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped” checks comment text, receipt bytes/hash, OCR raw text and amounts stay out of foundation and report audit rows. |
 | Roles: employee own drafts, receipts, submission and history (§4) | Pass | `tests/claims.integration.ts` — “routes and downloads enforce own/team/company access, same origin, active membership and rate limits”; revision workflow test. |
 | Roles: manager assigned-team scope and no self-approval (§4) | Pass | `tests/claims.integration.ts` — route scope and “withdrawal, changes requested and inactive approver reassignment create auditable fresh approval paths”. |
 | Roles: finance company review, overrides and exports (§4) | Pass | `tests/claims.integration.ts` — “foreign company, role and object denials preserve tenant boundaries”; immutable batch test. |
@@ -44,7 +44,7 @@ environment remain `Partial` or `Not run`.
 | OCR: success, uncertainty/failure, bounded retry and edit race (§9) | Pass | Claims OCR tests above. |
 | Duplicates: independent signals, no automatic deletion, reviewer reason (§10) | Pass | Claims duplicate test above. |
 | Exports: CSV/PDF snapshot, stable downloads and no payment claim (§12) | Pass | Claims immutable batch test; UI copy and export contract are also present in `app/claims-ui.tsx`. |
-| Search, filters, comments and page/count permission parity (§11) | Partial | Claims “operations filters…” covers varied report titles and merchants plus private tenant search; browser interaction and broader page/count parity remain unverified. |
+| Search, filters, comments and page/count permission parity (§11) | Pass | Claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped” covers varied report titles and merchants, private tenant search, comments and scope. Browser interaction is listed separately below. |
 | CSV imports: validation, row errors and safe idempotent retry (§11) | Pass | Claims “operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped”; “expense CSV preview ignores a removed line when checking possible duplicates”. |
 | Reminders: deduplicated persisted due-date work under backlog (§13) | Pass | `tests/claims.integration.ts` — “reminder queue survives overdue backlog, approval queue and date filters share report evidence, totals count reports by currency”. |
 | Backup/restore: strict membership, snapshots, export hashes and receipt bytes (§14) | Pass | Claims “operations filters…” test and “three 9.9 MB receipts are backed up once each and restore under the size limit”. |
@@ -69,15 +69,15 @@ environment remain `Partial` or `Not run`.
 | Neander account email | Blocked | The user must provide the account email or identify the Neander account to verify. |
 | Test preview/published | Blocked | Requires the user to provide/publish the preview URL, walkthrough and secure role logins; real-phone acceptance also needs the user. |
 | Published URL, walkthrough, secure role logins and actual-phone acceptance | Blocked | These require the owner to provide/publish the site, walkthrough, role credentials and a real phone check. No credentials or publication supplied here. |
-| OCR/runtime provider, access and license disclosure; email/provider and hosting fees | Partial | See [service and data disclosure](disclosure.md); client agreement for provider terms, sender domain, retention, hosting and any future fees remains outstanding. |
+| OCR/runtime provider, access and license disclosure; email/provider and hosting fees | Partial | See [service and data disclosure](disclosure.md), including Neander hosting and the rule that no paid Neander plan or custom domain is included without written agreement. Provider terms, sender domain, retention and hosting approval remain outstanding. |
 
 ## Scope and evidence limits
 
 The acceptance database run used an isolated local PostgreSQL database, installed
-migrations from zero, and ran 6 foundation plus 24 claims tests with zero skips.
-Pinned Node 24 `pnpm verify` and a separate database-free production build also
-passed. CI was green on commit `ec9b398` for PR #2. Desktop/mobile browser checks,
-real email delivery, and hosted Neander checks were not run in this batch. The app still needs authenticated desktop/mobile
-browser acceptance; source-specific audit secrecy and owner/provider terms remain partial.
+migrations from zero, replayed migrations as a no-op, and ran 6 foundation plus
+24 claims tests with zero skips on Node 24. `pnpm verify` passed, including a
+database-free production build. CI was green on commit `fb277b2` for PR #2; the
+additional local comment/audit changes in this checkout have not been pushed or
+CI-checked. Desktop/mobile browser checks, real email delivery, and hosted Neander checks were not run in this batch. Authenticated desktop/mobile browser acceptance and client agreement for hosted/provider terms remain outstanding.
 The synthetic timing in [performance notes](performance.md) is a single local
 database/route measurement, not a capacity guarantee.

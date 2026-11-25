@@ -147,6 +147,7 @@ test('reset expired/used tokens, password changes and session revocation',async(
   assert.equal((await auth('reset-password',{token,newPassword:'Replay-password-12345'})).status,400);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,401);
   const resetCookie=await signin(email,'Reset-password-12345');assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND user_id=(SELECT id FROM auth_user WHERE email=$2) AND active AND role='admin'",[securityCompany,email])).rows[0].n),1);
+  const secretAuditRows=JSON.stringify((await query('SELECT action,target FROM foundation_audit WHERE company_id=$1',[securityCompany])).rows);for(const secret of [password,'New-password-123456','Reset-password-12345','Replay-password-12345',token!,other.token,current.session.token,cookie1,cookie2])assert.ok(!secretAuditRows.includes(secret),`foundation audit leaked credential material`);
   const outsiderCookie=await signin('outsider@example.test');
   const outsiderSession=await (await auth('get-session',undefined,outsiderCookie)).json();
   await auth('revoke-session',{token:outsiderSession.session.token},resetCookie);

@@ -7,7 +7,8 @@ provider's current terms before production use.
 ## Receipt extraction
 
 Receipt text extraction runs in the application using Tesseract.js 7 and its
-English language data. Tesseract.js is licensed under Apache-2.0. OCR runs
+English language data. Tesseract.js is licensed under Apache-2.0. The English
+trained data is distributed by the Tesseract project under Apache-2.0 as well. OCR runs
 in-app; receipt images and PDFs are not sent to a separate OCR provider. Extracted
 values are suggestions and remain editable by the user.
 
@@ -41,4 +42,7 @@ plan and any chargeable services require client agreement before activation.
 The client should also approve the hosting region, receipt and report retention,
 backup and deletion policy, verified email sender domain, provider terms, and
 who can access production data. No external provider account is configured or
-included by this source checkout.
+included by this source checkout. The deployment target is Neander hosting; a
+paid Neander plan or custom domain is not included or planned without the
+client's written agreement. Confirm the selected hosting plan, region, capacity
+and any platform charges before production use.

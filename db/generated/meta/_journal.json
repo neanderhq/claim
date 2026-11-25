@@ -64,6 +64,13 @@
       "when": 1795468000000,
       "tag": "0008_restored_copies",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1795564887525,
+      "tag": "0009_comment_history",
+      "breakpoints": true
     }
   ]
 }

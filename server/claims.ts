@@ -76,7 +76,7 @@ async function details(c:PoolClient,a:Actor,report:Row){
   const receipts=(await c.query('SELECT r.id,r.line_id,r.filename,r.mime,r.size,r.sha256,j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id LEFT JOIN receipt_jobs j ON j.company_id=r.company_id AND j.receipt_id=r.id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',[a.company_id,report.id])).rows;
   const review=await exceptions(c,a,report,lines,receipts);
   const approvals=(await c.query('SELECT ap.*,m.user_id,m.active FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage',[a.company_id,report.id,report.revision])).rows;
-  const comments=(await c.query('SELECT cm.id,cm.body,cm.created_at,u.name AS author,cm.author_id FROM report_comments cm JOIN memberships m ON m.company_id=cm.company_id AND m.id=cm.author_id JOIN auth_user u ON u.id=m.user_id WHERE cm.company_id=$1 AND cm.report_id=$2 ORDER BY cm.created_at,cm.id',[a.company_id,report.id])).rows;
+  const comments=(await c.query("SELECT cm.id,CASE WHEN cm.removed_at IS NULL THEN cm.body ELSE NULL END AS body,cm.removed_at,cm.created_at,u.name AS author,cm.author_id,(cm.author_id=$3 OR $4='admin') AS \"canManage\",EXISTS(SELECT 1 FROM report_comment_history h WHERE h.company_id=cm.company_id AND h.comment_id=cm.id AND h.action='edited') AS edited FROM report_comments cm JOIN memberships m ON m.company_id=cm.company_id AND m.id=cm.author_id JOIN auth_user u ON u.id=m.user_id WHERE cm.company_id=$1 AND cm.report_id=$2 ORDER BY cm.created_at,cm.id",[a.company_id,report.id,a.id,a.role])).rows;
   const managerApprover=approvals.find(x=>x.stage==='manager')?.approver_id;
   const hasFinance=((await c.query("SELECT 1 FROM memberships WHERE company_id=$1 AND active AND role='finance' LIMIT 1",[a.company_id])).rowCount??0)>0;
   const canFinanceDecide=report.state==='finance_review'&&a.role==='finance'&&a.id!==report.owner_id&&a.id!==managerApprover;
@@ -132,6 +132,18 @@ export async function mutateReport(request:Request){
       const recipients=(await c.query(`SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4 WHERE m.company_id=$1 AND m.active AND m.id<>$3 AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked')) OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4)) AND ${recipientVisibility}`,[a.company_id,report.owner_id,a.id,report.id,report.revision])).rows;
       for(const recipient of recipients)await queueEmail({to:String(recipient.email),subject:`Comment on ${report.title} · Claim`,text:`${a.name} added a comment to the Claim report “${report.title}”. Sign in to view it.`},`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
       await audit(c,a,'report.comment.created',String(report.id));return Response.json({commentId},{status:201});
+    }
+    if(body.action==='edit_comment'||body.action==='remove_comment'){
+      version(report,body.version);
+      const commentId=uuid(body.commentId),comment=(await c.query('SELECT id,author_id,body,removed_at FROM report_comments WHERE company_id=$1 AND report_id=$2 AND id=$3 FOR UPDATE',[a.company_id,report.id,commentId])).rows[0];
+      if(!comment)throw new HttpError(404,'Comment not found.');
+      if(comment.author_id!==a.id&&a.role!=='admin')throw new HttpError(403,'Only the comment author or a company administrator can change this comment.');
+      if(comment.removed_at)throw new HttpError(409,'Removed comments cannot be changed.');
+      const action=body.action==='edit_comment'?'edited':'removed';
+      await c.query('INSERT INTO report_comment_history(id,company_id,report_id,comment_id,actor_id,action,body) VALUES($1,$2,$3,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,commentId,a.id,action,comment.body]);
+      if(action==='edited')await c.query('UPDATE report_comments SET body=$1 WHERE company_id=$2 AND report_id=$3 AND id=$4',[text(body.body,'Comment',4000),a.company_id,report.id,commentId]);
+      else await c.query('UPDATE report_comments SET removed_at=now() WHERE company_id=$1 AND report_id=$2 AND id=$3',[a.company_id,report.id,commentId]);
+      await bump(c,report.id);await audit(c,a,`report.comment.${action}`,commentId);return Response.json({saved:true});
     }
     version(report,body.version);
     if(body.action==='submit')return submitLocked(c,a,report);
