@@ -16,3 +16,4 @@ test-results/
 artifacts/
 
 .claim-*/
+.neander_tmp/
