@@ -1,4 +1,5 @@
 import base64
+import copy
 import importlib.util
 import json
 import os
@@ -29,17 +30,61 @@ class Policy(unittest.TestCase):
         def api(path,method='GET',payload=None):
             calls.append((path,method,payload))
             return {'full_name':'neanderhq/example-project','private':False}
-        with patch.object(repo,'gh_api',api),self.assertRaises(RuntimeError):repo.create('neanderhq/example-project','Example','@sourabhagrawal')
+        with patch.object(repo,'gh_api',api),self.assertRaises(RuntimeError):repo.create('neanderhq/example-project','Example')
         self.assertEqual(len(calls),1)
         self.assertIs(calls[0][2]['private'],True)
 
-    def test_protection_enforces_checks_reviews_and_admins(self):
+    def test_protection_enforces_checks_and_admins_without_independent_approval(self):
         policy=repo.protection()
         self.assertEqual(set(policy['required_status_checks']['contexts']),{'policy','app','production'})
         self.assertTrue(policy['required_status_checks']['strict'])
         self.assertTrue(policy['enforce_admins'])
-        self.assertTrue(policy['required_pull_request_reviews']['require_code_owner_reviews'])
+        self.assertEqual(policy['required_pull_request_reviews']['required_approving_review_count'],0)
+        self.assertFalse(policy['required_pull_request_reviews']['require_code_owner_reviews'])
+        self.assertFalse(policy['required_pull_request_reviews']['require_last_push_approval'])
+        self.assertTrue(policy['required_conversation_resolution'])
         self.assertFalse(policy['allow_force_pushes'])
+        self.assertFalse(policy['allow_deletions'])
+
+    def test_setup_accepts_zero_approval_readback_and_rejects_restored_gates(self):
+        target='neanderhq/example-project'
+        valid={
+            'required_status_checks':{'contexts':repo.REQUIRED_CHECKS,'strict':True},
+            'enforce_admins':{'enabled':True},
+            'required_pull_request_reviews':{
+                'required_approving_review_count':0,
+                'require_code_owner_reviews':False,
+                'require_last_push_approval':False,
+            },
+            'required_conversation_resolution':True,
+            'allow_force_pushes':{'enabled':False},
+            'allow_deletions':{'enabled':False},
+        }
+        result=copy.deepcopy(valid)
+        writes=[]
+        def api(path,method='GET',payload=None):
+            if method!='GET':writes.append((path,payload));return None
+            if path==f'repos/{target}':return {'private':True}
+            if '/contents/.github/CODEOWNERS' in path:return {'content':base64.b64encode(repo.NO_AUTOMATIC_REVIEW_OWNERS.encode()).decode()}
+            if path.endswith('/protection'):return result
+            raise AssertionError(path)
+        with patch.object(repo,'gh_api',api):
+            repo.protect(target)
+            applied=next(payload for path,payload in writes if path.endswith('/protection'))
+            self.assertEqual(applied['required_pull_request_reviews']['required_approving_review_count'],0)
+            for key,value in [('required_approving_review_count',1),('require_code_owner_reviews',True),('require_last_push_approval',True)]:
+                with self.subTest(restored_gate=key):
+                    result=copy.deepcopy(valid)
+                    result['required_pull_request_reviews'][key]=value
+                    with self.assertRaises(RuntimeError):repo.protect(target)
+            for key in ['required_pull_request_reviews','required_conversation_resolution']:
+                with self.subTest(missing_protection=key):
+                    result=copy.deepcopy(valid)
+                    result.pop(key)
+                    with self.assertRaises(RuntimeError):repo.protect(target)
+            result=copy.deepcopy(valid)
+            result['required_status_checks']['contexts']=['policy','app']
+            with self.assertRaises(RuntimeError):repo.protect(target)
 
     def test_starter_can_never_be_made_public(self):
         with patch.object(repo,'gh_api',return_value={'private':True,'is_template':True}),self.assertRaises(ValueError):repo.publish(repo.TEMPLATE,'a'*40,'approved',repo.TEMPLATE)
@@ -68,6 +113,13 @@ class Policy(unittest.TestCase):
         for name in repo.REQUIRED_CHECKS:self.assertIn('  '+name+':',workflow)
         self.assertIn('contents: read',workflow)
         self.assertNotIn('pull_request_target',workflow)
-        self.assertRegex((ROOT/'.github/CODEOWNERS').read_text(),r'\* @[A-Za-z0-9-]+')
+        repo.validate_no_automatic_review_owners((ROOT/'.github/CODEOWNERS').read_text())
+
+    def test_setup_rejects_automatic_review_assignments_before_settings_writes(self):
+        for owners in ['* @sourabhagrawal\n', '*.py @neanderhq/reviewers\n', '* owner@example.com\n']:
+            with self.subTest(owners=owners), self.assertRaises(ValueError):
+                repo.validate_no_automatic_review_owners(owners)
+        repo.validate_no_automatic_review_owners(repo.NO_AUTOMATIC_REVIEW_OWNERS)
+        repo.validate_no_automatic_review_owners('  # No owners\n\n')
 
 if __name__=='__main__':unittest.main()

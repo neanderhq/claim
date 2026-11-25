@@ -1,7 +1,7 @@
 # Development guidance
 
 - Read README.md for the pinned runtime, setup and check commands.
-- Use feature branches and PRs. Keep CI and maintainer review requirements intact.
+- Use feature branches and PRs. Keep required CI and branch protections intact; do not add automatic review assignments or required approvals.
 - Run `pnpm verify` and relevant production checks for code changes.
 - Before Next.js changes, read the installed `node_modules/next/dist/docs/` guide.
 - Keep secrets in ignored local environment files, never in source or logs.

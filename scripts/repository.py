@@ -10,6 +10,11 @@ from pathlib import Path
 
 TEMPLATE = 'neanderhq/neander-app-starter'
 REQUIRED_CHECKS = ['policy', 'app', 'production']
+NO_AUTOMATIC_REVIEW_OWNERS = '# Clone repositories intentionally have no automatic review assignments.\n# Keep required CI and pull-request protections; do not add owner rules here.\n'
+
+def validate_no_automatic_review_owners(owners):
+    if any(line.strip() and not line.lstrip().startswith('#') for line in owners.splitlines()):
+        raise ValueError('Clone CODEOWNERS must contain no active rules: automatic review requests are disabled.')
 
 def gh_api(path, method='GET', payload=None):
     cmd = ['gh', 'api', path, '--method', method]
@@ -25,7 +30,7 @@ def protection():
     return {
         'required_status_checks': {'strict': True, 'contexts': REQUIRED_CHECKS},
         'enforce_admins': True,
-        'required_pull_request_reviews': {'dismiss_stale_reviews': True, 'require_code_owner_reviews': True, 'required_approving_review_count': 1, 'require_last_push_approval': True},
+        'required_pull_request_reviews': {'dismiss_stale_reviews': True, 'require_code_owner_reviews': False, 'required_approving_review_count': 0, 'require_last_push_approval': False},
         'restrictions': None, 'allow_force_pushes': False, 'allow_deletions': False,
         'required_conversation_resolution': True,
     }
@@ -41,34 +46,26 @@ def protect(repo):
     if not info['private']: raise ValueError('Setup refuses a public repository.')
     owners_file = gh_api(f'repos/{repo}/contents/.github/CODEOWNERS?ref=main')
     owners = base64.b64decode(owners_file['content']).decode()
-    rules = [line.split() for line in owners.splitlines() if line.strip() and not line.lstrip().startswith('#')]
-    if len(rules) != 1 or len(rules[0]) != 2 or rules[0][0] != '*':
-        raise ValueError('Expected one whole-repository maintainer CODEOWNERS rule; inspect before setup.')
-    owner = rules[0][1].removeprefix('@')
-    if '/' in owner:
-        org, team = owner.split('/')
-        access = gh_api(f'orgs/{org}/teams/{team}/repos/{repo}').get('permissions', {})
-        writable = access.get('push') or access.get('admin') or access.get('maintain')
-    else:
-        writable = gh_api(f'repos/{repo}/collaborators/{owner}/permission').get('permission') in ['admin','write','maintain']
-    if not writable: raise ValueError('CODEOWNERS maintainer needs actual repository write access before handoff.')
+    validate_no_automatic_review_owners(owners)
     gh_api(f'repos/{repo}/actions/permissions/workflow', 'PUT', {'default_workflow_permissions':'read','can_approve_pull_request_reviews':False})
     gh_api(f'repos/{repo}/branches/main/protection', 'PUT', protection())
     result = gh_api(f'repos/{repo}/branches/main/protection')
+    reviews = result.get('required_pull_request_reviews') or {}
     if (set(result['required_status_checks']['contexts']) != set(REQUIRED_CHECKS)
             or not result['required_status_checks']['strict']
             or not result['enforce_admins']['enabled']
-            or not result['required_pull_request_reviews']['require_code_owner_reviews']
-            or result['required_pull_request_reviews']['required_approving_review_count'] < 1
+            or reviews.get('require_code_owner_reviews') is not False
+            or reviews.get('required_approving_review_count') != 0
+            or reviews.get('require_last_push_approval') is not False
+            or not result.get('required_conversation_resolution')
             or result.get('allow_force_pushes',{}).get('enabled')
             or result.get('allow_deletions',{}).get('enabled')):
         raise RuntimeError('Protection read-back did not match; do not hand off the project.')
-    print(f'{repo}: private; required checks and maintainer review enabled.')
+    print(f'{repo}: private; required checks enabled; no independent approval required.')
 
-def create(repo, title, reviewer):
+def create(repo, title):
     validate_repo(repo)
     if repo == TEMPLATE: raise ValueError('The reusable starter already exists.')
-    if not re.fullmatch(r'@[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9-]+)?', reviewer): raise ValueError('Supply a GitHub maintainer @user or @org/team.')
     owner, name = repo.split('/')
     # A failed/ambiguous create is never retried automatically. A second create
     # against an existing name fails at GitHub rather than adopting its contents.
@@ -81,7 +78,7 @@ def create(repo, title, reviewer):
         subprocess.run(['gh','repo','clone',repo,str(root)],check=True,timeout=60)
         config = {'slug': name, 'name': title, 'lifecycle': 'in_development', 'initialRepositoryVisibility': 'private', 'deliveryAccepted': False, 'publicReleaseApproved': False}
         (root/'project.json').write_text(json.dumps(config,indent=2)+'\n')
-        (root/'.github/CODEOWNERS').write_text(f'* {reviewer}\n')
+        (root/'.github/CODEOWNERS').write_text(NO_AUTOMATIC_REVIEW_OWNERS)
         package = json.loads((root/'package.json').read_text()); package['name']=name
         (root/'package.json').write_text(json.dumps(package,indent=2)+'\n')
         generated_tree = subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD^{tree}'],text=True).strip()
@@ -90,7 +87,7 @@ def create(repo, title, reviewer):
         for cmd in [['git','add','project.json','package.json','.github/CODEOWNERS','docs/starter-provenance.json'],['git','commit','-m','Initialize private freelancer project'],['git','push','origin','HEAD:main']]:
             subprocess.run(cmd,cwd=root,check=True,timeout=60)
     protect(repo)
-    print('Before freelancer access: write full scope, verify all CI jobs, reviewer permissions and Neander repository connection. No collaborators were invited.')
+    print('Before freelancer access: write full scope, verify all CI jobs and Neander repository connection. Automatic review assignments are disabled. No collaborators were invited.')
 
 def publish(repo, accepted_sha, approval_reference, confirmation):
     validate_repo(repo)
@@ -120,11 +117,11 @@ def publish(repo, accepted_sha, approval_reference, confirmation):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='action',required=True)
-    p=sub.add_parser('create');p.add_argument('--repo',required=True);p.add_argument('--title',required=True);p.add_argument('--reviewer',required=True)
+    p=sub.add_parser('create');p.add_argument('--repo',required=True);p.add_argument('--title',required=True)
     p=sub.add_parser('protect');p.add_argument('--repo',required=True)
     p=sub.add_parser('publish');p.add_argument('--repo',required=True);p.add_argument('--accepted-sha',required=True);p.add_argument('--approval-reference',required=True);p.add_argument('--confirm-public',required=True)
     args=parser.parse_args();validate_repo(args.repo)
-    if args.action=='create':create(args.repo,args.title,args.reviewer)
+    if args.action=='create':create(args.repo,args.title)
     elif args.action=='protect':protect(args.repo)
     else:publish(args.repo,args.accepted_sha,args.approval_reference,args.confirm_public)
 
