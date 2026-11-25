@@ -62,9 +62,9 @@ async function assertSubmitKeyboardOrder(dateFormat, upload, submit) {
 }
 
 async function capture(desktopStep, mobileStep, role) {
-  await page.screenshot({ path: resolve(stagingDir, `${desktopStep}-${role}-desktop.png`) });
+  await page.screenshot({ path: resolve(stagingDir, `${desktopStep}-${role}-desktop.png`), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.screenshot({ path: resolve(stagingDir, `${mobileStep}-${role}-390.png`) });
+  await page.screenshot({ path: resolve(stagingDir, `${mobileStep}-${role}-390.png`), fullPage: true });
   await page.setViewportSize({ width: 1280, height: 800 });
 }
 
@@ -87,6 +87,7 @@ try {
   await signIn('owner');
   await page.goto(new URL('/claims', baseURL).href);
   await page.getByRole('heading', { name: 'Your expenses, with the evidence' }).waitFor();
+  await expect(page.locator('body')).not.toContainText(/finance_review|manager_review|changes_requested/);
   const title = `Walkthrough ${new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')}`;
   const merchant = `Walkthrough Cafe ${title.slice(-8)}`;
   const reportTitle = page.getByLabel('New report title');
@@ -117,10 +118,14 @@ try {
   await page.getByText('Original receipt saved.', { exact: false }).waitFor();
   const submit = page.getByRole('button', { name: 'Submit for approval' });
   await expect(submit).toBeEnabled();
+  await expect(upload).toBeEnabled();
+  for (const action of [upload, submit]) {
+    await expect(action).toHaveCSS('background-color', 'rgb(36, 79, 62)');
+  }
   await assertSubmitKeyboardOrder(dateFormat, upload, submit);
   await expect(page.getByRole('button', { name: 'Submit for approval' })).toBeVisible();
   await page.keyboard.press('Enter');
-  await page.locator('.claim-stack > header > p').filter({ hasText: 'submitted' }).waitFor({ timeout: 20_000 });
+  await expect(page.locator('.claim-stack > header > p').filter({ hasText: 'Submitted · Version' })).toBeVisible();
   await capture('01', '02', 'owner');
 
   await signIn('manager');
@@ -130,7 +135,7 @@ try {
   const managerApprove = page.getByRole('button', { name: 'Approve', exact: true });
   await assertTabReaches(managerApprove);
   await managerApprove.click();
-  await page.locator('.claim-stack > header > p').filter({ hasText: 'finance_review' }).waitFor({ timeout: 20_000 });
+  await expect(page.locator('.claim-stack > header > p').filter({ hasText: 'Finance review · Version' })).toBeVisible({ timeout: 20_000 });
   await capture('03', '04', 'manager');
 
   await signIn('finance');
@@ -139,20 +144,18 @@ try {
   const financeApprove = page.getByRole('button', { name: 'Approve', exact: true });
   await assertTabReaches(financeApprove);
   await financeApprove.click();
-  await page.locator('.claim-stack > header > p').filter({ hasText: 'approved' }).waitFor({ timeout: 20_000 });
+  await expect(page.locator('.claim-stack > header > p').filter({ hasText: 'Approved · Version' })).toBeVisible({ timeout: 20_000 });
   const exportButton = page.getByRole('button', { name: 'Create finance export batch' });
   await assertTabReaches(exportButton);
-  const downloads = [];
-  page.on('download', (download) => downloads.push(download.suggestedFilename()));
-  const firstDownloads = [
-    page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.csv') }),
-    page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.pdf') }),
-  ];
   await exportButton.click();
-  await Promise.all(firstDownloads);
-  if (!downloads.some((name) => name.endsWith('.csv')) || !downloads.some((name) => name.endsWith('.pdf'))) {
-    throw new Error(`Expected CSV and PDF downloads; observed: ${downloads.join(', ') || 'none'}`);
-  }
+  await expect(page.getByRole('heading', { name: 'Finance export batches' })).toBeVisible();
+  const csvDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.csv') });
+  await page.getByRole('button', { name: 'Download CSV' }).click();
+  await csvDownload;
+  const pdfDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.pdf') });
+  await page.getByRole('button', { name: 'Download PDF' }).click();
+  await pdfDownload;
+  await expect(page.locator('.claim-export-batches')).toContainText('EUR');
   await capture('05', '06', 'finance-export');
 
   await signIn('admin');
@@ -161,6 +164,8 @@ try {
   await page.getByLabel('Company name').waitFor();
   const savePolicy = page.getByRole('button', { name: 'Save policy' });
   await assertTabReaches(savePolicy);
+  await savePolicy.click();
+  await expect(page.getByText('Saved.', { exact: true })).toBeVisible({ timeout: 20_000 });
   await capture('07', '08', 'admin');
   for (const filename of [
     '01-owner-desktop.png', '02-owner-390.png', '03-manager-desktop.png', '04-manager-390.png',
