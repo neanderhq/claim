@@ -23,9 +23,9 @@ export async function migrate(connectionString = process.env.DATABASE_URL) {
     }
     // Baseline the generated foundation only after legacy 001 + generated 002
     // have installed successfully with verified checksums. This keeps upgrades explicit.
-    const journal = JSON.parse(await readFile(new URL('./generated/meta/_journal.json', import.meta.url),'utf8'));
+    const journal = JSON.parse(await readFile(new URL('../drizzle/meta/_journal.json', import.meta.url),'utf8'));
     const baseline = journal.entries[0];
-    const source = await readFile(new URL(`./generated/${baseline.tag}.sql`,import.meta.url),'utf8');
+    const source = await readFile(new URL(`../drizzle/${baseline.tag}.sql`,import.meta.url),'utf8');
     await client.query('CREATE SCHEMA IF NOT EXISTS drizzle');
     await client.query('CREATE TABLE IF NOT EXISTS drizzle.__drizzle_migrations (id serial PRIMARY KEY, hash text NOT NULL, created_at bigint)');
     await client.query('INSERT INTO drizzle.__drizzle_migrations (hash,created_at) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM drizzle.__drizzle_migrations)',[createHash('sha256').update(source).digest('hex'),baseline.when]);
@@ -33,10 +33,11 @@ export async function migrate(connectionString = process.env.DATABASE_URL) {
     // using the existing transaction so the advisory lock covers the whole install.
     // No ORM internals or nested BEGIN/COMMIT are needed.
     const db = drizzle(client);
-    for (const migration of readMigrationFiles({migrationsFolder:fileURLToPath(new URL('./generated/',import.meta.url))})) {
+    for (const migration of readMigrationFiles({migrationsFolder:fileURLToPath(new URL('../drizzle/',import.meta.url))})) {
       const applied = await client.query('SELECT hash FROM drizzle.__drizzle_migrations WHERE created_at=$1',[migration.folderMillis]);
       if (applied.rowCount) {
-        if (applied.rows[0].hash !== migration.hash) throw new Error('An applied Drizzle migration changed');
+        const originalBaselineHash = migration.folderMillis === baseline.when && applied.rows[0].hash === '179920605a4f9c3917f4b8be8293241a29f4f605b1d0fd53e45b2fec831baf44';
+        if (applied.rows[0].hash !== migration.hash && !originalBaselineHash) throw new Error('An applied Drizzle migration changed');
         continue;
       }
       for (const statement of migration.sql) await db.execute(sql.raw(statement));

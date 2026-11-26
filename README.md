@@ -133,7 +133,7 @@ required CI settings with no required approvals or automatic review assignments.
 the intended account's Neander repository access before handoff. See
 [technical kickoff](docs/kickoff.md). The reusable starter itself stays private.
 
-Foundation migrations retain checksummed legacy `001` and generated `002`, then
-baseline the matching Drizzle foundation snapshot and apply subsequent Drizzle
-migrations in the same locked transaction. Legacy pending outbox contents are
+Foundation migrations retain checksummed legacy `001` and `002`, then
+baseline the matching Drizzle foundation snapshot in `drizzle/` and apply
+subsequent Drizzle migrations in the same locked transaction. Legacy pending outbox contents are
 migrated explicitly; interrupted legacy deliveries are marked uncertain.
