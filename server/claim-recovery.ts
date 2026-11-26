@@ -1,0 +1,105 @@
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { transaction } from './transaction';
+import { actor, boundedText, HttpError } from './http';
+import { stableJson } from '../lib/expense-money';
+import { currentDecisionIds as findCurrentDecisionIds, refreshExceptionEvidenceForDecisions } from './claims';
+
+const tables=['company_policy','memberships','teams','team_members','categories','cost_centers','invitations','expense_reports','expense_lines','receipts','receipt_jobs','expense_exception_decisions','expense_line_edits','report_revisions','report_approvals','report_audit_links','report_comments','report_comment_history','export_batches','foundation_audit','delivery_jobs','delivery_attempts','csv_import_batches','report_due_reminders'] as const;
+type Table=typeof tables[number];type RecoveryRow=Record<string,unknown>;type Data=Record<Table,RecoveryRow[]>;
+type ReceiptBytes={table:'receipts';id:string;sha256:string;bytes:number;base64:string};
+type ReceiptSummary={table:'receipts';id:string;sha256:string;bytes:number};
+function signingKey(){const value=process.env.BACKUP_SIGNING_KEY;if(!value||value.length<32)throw new HttpError(503,'BACKUP_SIGNING_KEY must contain at least 32 characters.');return value;}
+const sign=(v:unknown)=>createHmac('sha256',signingKey()).update(JSON.stringify(v)).digest('hex');
+const ids=(rows:RecoveryRow[])=>rows.map(r=>String(r.id??r.report_id??r.company_id));
+function byteText(value:unknown){return Buffer.isBuffer(value)?value.toString('base64'):Buffer.from(String(value).replace(/^\\x/,''),'hex').toString('base64');}
+function object(value:unknown):RecoveryRow{return value&&typeof value==='object'&&!Array.isArray(value)?value as RecoveryRow:{ };}
+function digestBytes(value:Buffer){return createHash('sha256').update(value).digest('hex');}
+
+export async function backupCompany(request:Request){
+ const a=await actor(request,['admin']);
+ return transaction(async c=>{
+  await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+  const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active",[a.id,a.company_id,a.user_id])).rowCount;if(!active)throw new HttpError(403,'Administrator access is no longer active.');
+  const data={} as Data;
+  for(const table of tables){const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';data[table]=(await c.query(`SELECT to_jsonb(t) AS row FROM "${table}" t WHERE ${where} ORDER BY 1::text`,[a.company_id])).rows.map(r=>r.row);}
+  const company=(await c.query('SELECT * FROM companies WHERE id=$1',[a.company_id])).rows[0];
+  const receipts=(await c.query('SELECT id,original,sha256,size FROM receipts WHERE company_id=$1 ORDER BY id',[a.company_id])).rows;
+  const manifests:ReceiptBytes[]=receipts.map(r=>{const bytes=Buffer.isBuffer(r.original)?r.original:Buffer.from(String(r.original).replace(/^\\x/,''),'hex');if(digestBytes(bytes)!==r.sha256||bytes.length!==Number(r.size))throw new HttpError(409,'A stored receipt failed its checksum.');return {table:'receipts',id:String(r.id),sha256:String(r.sha256),bytes:bytes.length,base64:bytes.toString('base64')};});
+  for(const row of data.receipts)delete row.original;
+  for(const row of data.export_batches){for(const key of ['csv_bytes','pdf_bytes']){const v=row[key];row[`${key}_base64`]=Buffer.isBuffer(v)?v.toString('base64'):byteText(v);delete row[key];}}
+  const manifest:ReceiptSummary[]=manifests.map(m=>({table:m.table,id:m.id,sha256:m.sha256,bytes:m.bytes}));
+  const currentDecisionIds:string[]=[];
+  for(const report of data.expense_reports)currentDecisionIds.push(...await findCurrentDecisionIds(c,a,report));
+  const payload={format:'claim-company-backup-v1',company,companyId:a.company_id,createdAt:new Date().toISOString(),tables:data,manifest,bytes:manifests,currentDecisionIds};
+  const serialized=JSON.stringify(payload);if(Buffer.byteLength(serialized)>64*1024*1024)throw new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
+  const signature=sign(payload);await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
+  return Response.json({...payload,signature},{headers:{'Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
+ });
+}
+
+function maps(data:Data){const result:Record<string,Map<string,string>>={};for(const table of tables){result[table]=new Map();for(const id of ids(data[table]??[]))result[table].set(id,randomUUID());}return result;}
+function mapped(m:Record<string,Map<string,string>>,table:string,value:unknown){return value===null||value===undefined?value:m[table]?.get(String(value))??value;}
+function rewrite(table:Table,row:RecoveryRow,newCompany:string,m:Record<string,Map<string,string>>){
+ const v:RecoveryRow={...row};if('company_id'in v)v.company_id=newCompany;if('id'in v)v.id=m[table].get(String(v.id));
+ const refs:Record<Table,Record<string,string>>={
+  company_policy:{company_id:'companies'},memberships:{},teams:{},team_members:{team_id:'teams',member_id:'memberships'},categories:{},cost_centers:{},invitations:{team_id:'teams',invited_by:'memberships'},expense_reports:{owner_id:'memberships'},expense_lines:{report_id:'expense_reports',category_id:'categories',cost_center_id:'cost_centers'},receipts:{line_id:'expense_lines'},receipt_jobs:{receipt_id:'receipts'},expense_exception_decisions:{line_id:'expense_lines',actor_id:'memberships'},expense_line_edits:{line_id:'expense_lines',receipt_id:'receipts'},report_revisions:{report_id:'expense_reports',supersedes_id:'report_revisions'},report_approvals:{report_id:'expense_reports',approver_id:'memberships'},report_audit_links:{report_id:'expense_reports'},report_comments:{report_id:'expense_reports',author_id:'memberships'},report_comment_history:{report_id:'expense_reports',comment_id:'report_comments',actor_id:'memberships'},export_batches:{},foundation_audit:{},delivery_jobs:{},delivery_attempts:{job_id:'delivery_jobs'},csv_import_batches:{created_by:'memberships'},report_due_reminders:{report_id:'expense_reports'}
+ };
+ for(const [key,target] of Object.entries(refs[table]))if(key in v)v[key]=mapped(m,target,v[key]);
+ if(table==='invitations'){v.token_hash=createHash('sha256').update(randomBytes(32)).digest('hex');v.revoked_at=new Date().toISOString();}
+ if(table==='report_revisions'&&v.snapshot){
+  const s=object(v.snapshot),setCompany=(value:RecoveryRow)=>{if('company_id'in value)value.company_id=newCompany;};
+  if(s.report){const report=object(s.report);if('id'in report)report.id=mapped(m,'expense_reports',report.id);if('owner_id'in report)report.owner_id=mapped(m,'memberships',report.owner_id);s.report=report;}
+  if(s.policy){const policy=object(s.policy);setCompany(policy);s.policy=policy;}
+  if(Array.isArray(s.lines))s.lines=s.lines.map(value=>{const line=object(value);if('id'in line)line.id=mapped(m,'expense_lines',line.id);setCompany(line);if('report_id'in line)line.report_id=mapped(m,'expense_reports',line.report_id);if('category_id'in line)line.category_id=mapped(m,'categories',line.category_id);if('cost_center_id'in line)line.cost_center_id=mapped(m,'cost_centers',line.cost_center_id);return line;});
+  if(Array.isArray(s.receipts))s.receipts=s.receipts.map(value=>{const receipt=object(value);if('id'in receipt)receipt.id=mapped(m,'receipts',receipt.id);setCompany(receipt);if('line_id'in receipt)receipt.line_id=mapped(m,'expense_lines',receipt.line_id);return receipt;});
+  if(Array.isArray(s.exceptions))s.exceptions=s.exceptions.map(value=>{const exception=object(value);if('lineId'in exception)exception.lineId=mapped(m,'expense_lines',exception.lineId);return exception;});v.snapshot=s;
+ }
+ if(table==='export_batches'&&Array.isArray(v.report_revision_ids))v.report_revision_ids=(v.report_revision_ids as unknown[]).map(value=>{const revision=object(value);if('reportId'in revision)revision.reportId=mapped(m,'expense_reports',revision.reportId);if('revisionId'in revision)revision.revisionId=mapped(m,'report_revisions',revision.revisionId);return revision;});
+ if(table==='report_audit_links'||table==='foundation_audit'){const mapId=(value:unknown)=>{for(const byTable of Object.values(m))if(byTable.has(String(value)))return byTable.get(String(value));return value;};if(table==='foundation_audit'&&typeof v.target==='string')v.target=mapId(v.target);if(table==='report_audit_links'&&typeof v.detail==='string')v.detail=v.detail.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi,id=>String(mapId(id)));}
+ if(table==='delivery_jobs'){v.status='cancelled';v.event_key=`restored:${newCompany}:${v.id}`;}
+ return v;
+}
+async function insertRow(c:PoolClient,table:Table,row:RecoveryRow,restorerId:string,columnCache:Map<Table,Set<string>>){
+ const v:RecoveryRow={...row};if(table==='export_batches'&&Array.isArray(v.report_revision_ids))v.report_revision_ids=JSON.stringify(v.report_revision_ids);
+ if(table==='receipts'){v.original=`\\x${Buffer.from(String(v.original_base64??''),'base64').toString('hex')}`;delete v.original_base64;}
+ if(table==='export_batches'){for(const k of ['csv_bytes','pdf_bytes']){v[k]=`\\x${Buffer.from(String(v[`${k}_base64`]??''),'base64').toString('hex')}`;delete v[`${k}_base64`];}}
+ if(table==='memberships'){const restorer=String(v.user_id)===restorerId;v.active=restorer;if(restorer)v.role='admin';}
+ let columns=columnCache.get(table);if(!columns){columns=new Set((await c.query('SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1',[table])).rows.map(r=>String(r.column_name)));columnCache.set(table,columns);}
+ if(Object.keys(v).some(key=>!columns!.has(key)))throw new HttpError(400,`Backup contains an unknown column for ${table}.`);
+ const json=JSON.stringify(v);try{await c.query(`INSERT INTO "${table}" SELECT * FROM jsonb_populate_record(NULL::"${table}",$1::jsonb)`,[json]);}catch(e){throw new Error(`Recovery insert failed for ${table}: ${(e as Error).message}`);}
+}
+export async function restoreCompany(request:Request){
+ const a=await actor(request,['admin']);let raw:string;try{raw=await boundedText(request,80*1024*1024); }catch(e){throw e;}
+ let parsed:unknown;try{parsed=JSON.parse(raw);}catch{throw new HttpError(400,'Provide a valid Claim backup JSON file.');}
+ if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new HttpError(400,'Provide a valid Claim backup JSON file.');
+ const backup=parsed as RecoveryRow,supplied=backup.signature;delete backup.signature;if(backup.format!=='claim-company-backup-v1'||typeof supplied!=='string'||! /^[0-9a-f]{64}$/.test(supplied))throw new HttpError(400,'Backup signature is invalid.');const expected=Buffer.from(sign(backup),'hex'),actual=Buffer.from(supplied,'hex');if(expected.length!==actual.length||!timingSafeEqual(expected,actual))throw new HttpError(400,'Backup signature is invalid.');
+ if(backup.companyId!==a.company_id)throw new HttpError(403,'Restore a backup created for the currently selected company.');
+ const data=backup.tables as Data;if(!data||tables.some(t=>!Array.isArray(data[t])))throw new HttpError(400,'Backup is missing company tables.');
+ if(!Array.isArray(backup.bytes)||backup.bytes.length!==data.receipts.length||!Array.isArray(backup.manifest)||backup.manifest.length!==data.receipts.length)throw new HttpError(400,'Backup receipt manifest is incomplete.');
+ const byteRows=backup.bytes as ReceiptBytes[],summaryRows=backup.manifest as ReceiptSummary[];
+ const receiptManifest=new Map<string,ReceiptBytes>(byteRows.map(r=>[String(r.id),r]));if(receiptManifest.size!==data.receipts.length)throw new HttpError(400,'Backup receipt manifest contains duplicate IDs.');
+ const manifestById=new Map<string,ReceiptSummary>(summaryRows.map(r=>[String(r.id),r]));
+ for(const r of data.receipts){const manifest=receiptManifest.get(String(r.id)),summary=manifestById.get(String(r.id));if(!manifest||!summary||typeof manifest.base64!=='string')throw new HttpError(400,'Backup is missing receipt bytes.');const b=Buffer.from(manifest.base64,'base64');if(digestBytes(b)!==manifest.sha256||manifest.sha256!==summary.sha256||manifest.table!=='receipts'||manifest.bytes!==summary.bytes||summary.bytes!==Number(r.size)||manifest.sha256!==r.sha256||b.length!==manifest.bytes||b.length!==Number(r.size))throw new HttpError(400,'Receipt SHA256 verification failed.');}
+ const companyId=randomUUID(),m=maps(data),restoredCounts:Record<string,number>={},restoredRevisions:Array<{revisionId:string;sourceSha256:string;restoredSha256:string}>=[],sourceTotal=data.expense_lines.reduce((n,row)=>n+BigInt(String(row.company_minor??0)),0n).toString();
+ await transaction(async c=>{
+  const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active FOR SHARE",[a.id,a.company_id,a.user_id])).rowCount;if(!active)throw new HttpError(403,'Administrator access is no longer active.');
+  const source=(await c.query('SELECT name,currency FROM companies WHERE id=$1',[a.company_id])).rows[0];if(!source)throw new HttpError(404,'Current company no longer exists.');
+  const sourceUsers=new Set((await c.query('SELECT user_id FROM memberships WHERE company_id=$1',[a.company_id])).rows.map(r=>String(r.user_id)));if(data.memberships.some(row=>!sourceUsers.has(String(row.user_id))))throw new HttpError(400,'Backup contains a membership that was not part of the source company.');
+  const sourceCompany=object(backup.company),columnCache=new Map<Table,Set<string>>();
+  await c.query('INSERT INTO companies(id,name,currency,restored_from) VALUES($1,$2,$3,$4)',[companyId,`${String(sourceCompany.name??source.name).slice(0,110)} (restored)`,sourceCompany.currency??source.currency,a.company_id]);
+  for(const table of tables){const rows=[...(data[table]??[])];if(table==='report_revisions')rows.sort((a,b)=>String(a.report_id).localeCompare(String(b.report_id))||Number(a.revision)-Number(b.revision));for(const original of rows){const input={...original};if(table==='receipts')input.original_base64=receiptManifest.get(String(original.id))?.base64;if(table==='report_revisions'){const snapshot=object(original.snapshot);if(createHash('sha256').update(stableJson(snapshot)).digest('hex')!==original.sha256)throw new HttpError(400,'A report revision checksum is invalid.');}if(table==='export_batches'){for(const k of ['csv','pdf']){const bytes=Buffer.from(String(original[`${k}_bytes_base64`]??''),'base64');if(digestBytes(bytes)!==original[`${k}_sha256`])throw new HttpError(400,`A finance ${k.toUpperCase()} checksum is invalid.`);}}const row=rewrite(table,input,companyId,m);if(table==='report_revisions'){row.snapshot=(await c.query('SELECT $1::jsonb AS snapshot',[JSON.stringify(row.snapshot)])).rows[0].snapshot;row.sha256=createHash('sha256').update(stableJson(row.snapshot)).digest('hex');}await insertRow(c,table,row,a.user_id,columnCache);if(table==='report_revisions'){const check=(await c.query('SELECT snapshot,sha256 FROM report_revisions WHERE company_id=$1 AND id=$2',[companyId,row.id])).rows[0];const restoredSha256=createHash('sha256').update(stableJson(check.snapshot)).digest('hex');if(restoredSha256!==check.sha256)throw new HttpError(409,'Restored report revision checksum does not match.');restoredRevisions.push({revisionId:String(row.id),sourceSha256:String(original.sha256),restoredSha256});}if(table==='export_batches'){const restored=(await c.query('SELECT csv_bytes,pdf_bytes,csv_sha256,pdf_sha256 FROM export_batches WHERE company_id=$1 AND id=$2',[companyId,row.id])).rows[0];if(digestBytes(Buffer.from(restored.csv_bytes))!==restored.csv_sha256||digestBytes(Buffer.from(restored.pdf_bytes))!==restored.pdf_sha256)throw new HttpError(409,'Restored finance export checksum does not match.');}}restoredCounts[table]=rows.length;}
+  if(!data.memberships.some(row=>String(row.user_id)===a.user_id)){await insertRow(c,'memberships',{id:randomUUID(),company_id:companyId,user_id:a.user_id,role:'admin',active:true,version:1},a.user_id,columnCache);restoredCounts.memberships++;}
+  await c.query("UPDATE receipt_jobs SET status='failed',last_error='Restored copy' WHERE company_id=$1 AND status IN ('queued','running')",[companyId]);
+  for(const table of tables){const condition=table==='delivery_attempts'?"job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)":'company_id=$1';const count=Number((await c.query(`SELECT count(*)::int AS n FROM "${table}" WHERE ${condition}`,[companyId])).rows[0].n);if(count!==restoredCounts[table])throw new HttpError(409,`Restored ${table} row count does not match the backup.`);}
+  const check=(await c.query('SELECT COALESCE(sum(company_minor),0)::text AS total FROM expense_lines WHERE company_id=$1',[companyId])).rows[0];if(check.total!==sourceTotal)throw new HttpError(409,'Restored report totals do not match the backup.');
+  for(const row of data.receipts){const restored=(await c.query('SELECT original,sha256,size FROM receipts WHERE company_id=$1 AND id=$2',[companyId,m.receipts.get(String(row.id))])).rows[0],bytes=Buffer.from(restored.original);if(digestBytes(bytes)!==restored.sha256||bytes.length!==Number(restored.size))throw new HttpError(409,'Restored receipt SHA256 verification failed.');}
+  const restorerMembership=(await c.query("SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2 AND active AND role='admin' ORDER BY id LIMIT 1",[companyId,a.user_id])).rows[0];
+  const restoredActor={...a,company_id:companyId,id:String(restorerMembership.id),role:'admin' as const};
+  const currentIds=new Set((Array.isArray(backup.currentDecisionIds)?backup.currentDecisionIds as string[]:[]).map(id=>m.expense_exception_decisions.get(String(id))).filter((id):id is string=>Boolean(id)));
+  for(const report of await c.query('SELECT * FROM expense_reports WHERE company_id=$1',[companyId]).then(r=>r.rows))await refreshExceptionEvidenceForDecisions(c,restoredActor,report,currentIds);
+  await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.restored',companyId]);
+  await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),companyId,a.user_id,'recovery.restored.from',String(backup.companyId)]);
+ });
+ return Response.json({restored:true,companyId,counts:restoredCounts,totalMinor:sourceTotal,receiptSha256Verified:data.receipts.length,revisions:restoredRevisions});
+}

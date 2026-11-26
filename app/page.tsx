@@ -1,4 +1,4 @@
-import project from '../project.json';
-export default function Home() {
-  return <main><p>{project.name}</p><h1>Ready to build.</h1></main>;
-}
+import { Workspace } from './foundation-ui';
+// The root layout's template only applies to child route segments.
+export const metadata = { title:{ absolute:'Workspace · Claim' } };
+export default function Home() { return <Workspace/>; }

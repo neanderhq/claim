@@ -1,0 +1,159 @@
+import { retryDelivery } from './automation';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { query } from '../db/client';
+import { appOrigin } from './config';
+import { queueEmail } from './email';
+import { assertWritable } from './company-writable';
+import { transaction } from './transaction';
+import { actor, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
+const roles = ['admin','finance','manager','employee'];
+function role(value: unknown) { if (typeof value !== 'string' || !roles.includes(value)) throw new HttpError(400,'Choose a valid role.'); return value; }
+function currency(value: unknown) { const code = text(value,'Currency'); if (!Intl.supportedValuesOf('currency').includes(code)) throw new HttpError(400,'Choose an ISO currency.'); return code; }
+function threshold(value: unknown) { if (typeof value !== 'string' || !/^\d{1,15}$/.test(value)) throw new HttpError(400,'Receipt threshold must be a nonnegative integer in minor units.'); return value; }
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
+export async function bootstrap(request: Request) {
+  sameOrigin(request);
+  // Global durable limit does not trust spoofable proxy/IP headers.
+  await limit('company-bootstrap', 5);
+  const session = await identity(request), body = await jsonBody(request);
+  const expected = process.env.COMPANY_SETUP_KEY;
+  if (!expected || expected.length < 32) throw new HttpError(503,'Company setup has not been configured.');
+  const supplied = typeof body.setupKey === 'string' ? body.setupKey : '';
+  if (!timingSafeEqual(Buffer.from(hash(expected),'hex'),Buffer.from(hash(supplied),'hex'))) throw new HttpError(403,'Invalid company setup key.');
+  const name = text(body.name,'Company name'), code = currency(body.currency), receipt = threshold(body.receiptThresholdMinor ?? '0');
+  const companyId = randomUUID();
+  await transaction(async client => {
+    await client.query('INSERT INTO companies (id,name,currency) VALUES ($1,$2,$3)',[companyId,name,code]);
+    await client.query('INSERT INTO company_policy (company_id,receipt_threshold_minor) VALUES ($1,$2)',[companyId,receipt]);
+    await client.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'admin')",[randomUUID(),companyId,session.user.id]);
+    await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)',[randomUUID(),companyId,session.user.id,'company.created',companyId]);
+  });
+  return Response.json({ companyId }, { status:201 });
+}
+export async function memberships(request: Request) {
+  const session = await identity(request);
+  const result = await query('SELECT m.id,m.company_id,m.role,c.name,c.currency FROM memberships m JOIN companies c ON c.id=m.company_id WHERE m.user_id=$1 AND m.active=true ORDER BY c.name',[session.user.id]);
+  return Response.json({ user: { name:session.user.name,email:session.user.email,emailVerified:session.user.emailVerified }, companies:result.rows });
+}
+export async function settings(request: Request) {
+  const member = await actor(request);
+  const company = await query('SELECT c.id,c.name,c.currency,p.version,p.receipt_threshold_minor FROM companies c JOIN company_policy p ON p.company_id=c.id WHERE c.id=$1',[member.company_id]);
+  if (member.role !== 'admin') return Response.json({ company:company.rows[0], role:member.role });
+  const [people, teams, assignments, categories, centers, invitations, mail, deliveries] = await Promise.all([
+    query('SELECT m.id,m.role,m.active,m.version,u.name,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE company_id=$1 ORDER BY u.name',[member.company_id]),
+    query('SELECT id,name,active FROM teams WHERE company_id=$1 ORDER BY name',[member.company_id]),
+    query('SELECT team_id,member_id,manager FROM team_members WHERE company_id=$1',[member.company_id]),
+    query('SELECT id,name,active,threshold_minor FROM categories WHERE company_id=$1 ORDER BY name',[member.company_id]),
+    query('SELECT id,name,active FROM cost_centers WHERE company_id=$1 ORDER BY name',[member.company_id]),
+    query('SELECT id,email,role,team_id,expires_at,accepted_at,revoked_at FROM invitations WHERE company_id=$1 ORDER BY expires_at DESC LIMIT 100',[member.company_id]),
+    query(`SELECT count(*) FILTER (WHERE status NOT IN ('provider_accepted','cancelled','qa_blocked')) AS pending,count(*) FILTER (WHERE status IN ('retry','failed','not_configured','uncertain')) AS retrying FROM delivery_jobs WHERE company_id=$1`,[member.company_id]),
+    query('SELECT id,status,attempts,last_error,provider_id,created_at FROM delivery_jobs WHERE company_id=$1 ORDER BY created_at DESC LIMIT 100',[member.company_id])
+  ]);
+  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, deliveries:deliveries.rows, emailDelivery: { configured:Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM && process.env.EMAIL_DISPATCH_ENABLED === '1'), ...mail.rows[0] } });
+}
+export async function updateSettings(request: Request) {
+  const member = await actor(request,['admin']), body = await jsonBody(request);
+  return transaction(async client => {
+    // Every administrative mutation locks the company and rechecks authority inside the transaction.
+    await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[member.company_id]);
+    await assertWritable(client,member.company_id);
+    const current = await client.query("SELECT id FROM memberships WHERE id=$1 AND active AND role='admin'",[member.id]);
+    if (!current.rowCount) throw new HttpError(403,'Administrator access required.');
+    const action = text(body.action,'Action');
+    let target = member.company_id;
+    if (action === 'policy') {
+      const version = Number(body.version);
+      if (!Number.isSafeInteger(version)) throw new HttpError(400,'Reload settings before saving.');
+      const result = await client.query('UPDATE company_policy SET receipt_threshold_minor=$1,version=version+1 WHERE company_id=$2 AND version=$3 RETURNING company_id',[threshold(body.receiptThresholdMinor),member.company_id,version]);
+      if (!result.rowCount) throw new HttpError(409,'Settings changed. Reload and try again.');
+      await client.query('UPDATE companies SET name=$1,currency=$2 WHERE id=$3',[text(body.name,'Company name'),currency(body.currency),member.company_id]);
+    } else if (action === 'member') {
+      target = uuid(body.id);
+      const nextRole = role(body.role);
+      if (typeof body.active !== 'boolean' || !Number.isInteger(body.version)) throw new HttpError(400,'Reload members before saving.');
+      const result = await client.query('SELECT * FROM memberships WHERE company_id=$1 AND id=$2 FOR UPDATE',[member.company_id,target]);
+      const previous = result.rows[0];
+      if (!previous) throw new HttpError(404,'Member not found.');
+      if (previous.version !== body.version) throw new HttpError(409,'Member changed. Reload and try again.');
+      if (previous.active && previous.role === 'admin' && (!body.active || nextRole !== 'admin')) {
+        const admins = await client.query("SELECT id FROM memberships WHERE company_id=$1 AND active AND role='admin'",[member.company_id]);
+        if (admins.rowCount === 1) throw new HttpError(409,'The company must keep at least one active administrator.');
+      }
+      await client.query('UPDATE memberships SET role=$1,active=$2,version=version+1 WHERE id=$3',[nextRole,body.active,target]);
+      if (!body.active || !['admin','manager'].includes(nextRole)) await client.query('UPDATE team_members SET manager=false WHERE company_id=$1 AND member_id=$2',[member.company_id,target]);
+    } else if (['category','costCenter','team'].includes(action)) {
+      const table = { category:'categories', costCenter:'cost_centers', team:'teams' }[action]!;
+      if (body.id) {
+        target = uuid(body.id);
+        if (typeof body.active !== 'boolean') throw new HttpError(400,'Active status is required.');
+        const result = await client.query(`UPDATE ${table} SET name=$1,active=$2 WHERE id=$3 AND company_id=$4 RETURNING id`,[text(body.name,'Name'),body.active,target,member.company_id]);
+        if (!result.rowCount) throw new HttpError(404,'Record not found.');
+      } else { target = randomUUID(); await client.query(`INSERT INTO ${table} (id,company_id,name) VALUES ($1,$2,$3)`,[target,member.company_id,text(body.name,'Name')]); }
+    } else if (action === 'categoryThreshold') {
+      target=uuid(body.id);
+      const value=body.thresholdMinor===''?null:threshold(body.thresholdMinor);
+      const result=await client.query('UPDATE categories SET threshold_minor=$1 WHERE company_id=$2 AND id=$3 RETURNING id',[value,member.company_id,target]);
+      if(!result.rowCount)throw new HttpError(404,'Category not found.');
+    } else if (action === 'assignment') {
+      const teamId = uuid(body.teamId), memberId = uuid(body.memberId);
+      target = teamId;
+      const team = await client.query('SELECT id FROM teams WHERE company_id=$1 AND id=$2'+(body.remove === true ? '' : ' AND active'),[member.company_id,teamId]);
+      const person = await client.query('SELECT role FROM memberships WHERE company_id=$1 AND id=$2'+(body.remove === true ? '' : ' AND active'),[member.company_id,memberId]);
+      if (!team.rowCount || !person.rowCount) throw new HttpError(404,'Active team and member are required in this company.');
+      if (typeof body.manager !== 'boolean') throw new HttpError(400,'Manager assignment is required.');
+      if (body.remove !== true && body.manager && !['admin','manager'].includes(person.rows[0].role)) throw new HttpError(400,'Team managers must have the manager or admin role.');
+      if (body.remove === true) await client.query('DELETE FROM team_members WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[member.company_id,teamId,memberId]);
+      else await client.query('INSERT INTO team_members (company_id,team_id,member_id,manager) VALUES ($1,$2,$3,$4) ON CONFLICT (team_id,member_id) DO UPDATE SET manager=EXCLUDED.manager',[member.company_id,teamId,memberId,body.manager]);
+    } else if (action === 'invite') {
+      const email = text(body.email,'Email',254).toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400,'Enter a valid email.');
+      const nextRole = role(body.role), teamId = body.teamId ? uuid(body.teamId) : null;
+      if (teamId && !(await client.query('SELECT id FROM teams WHERE company_id=$1 AND id=$2'+(body.remove === true ? '' : ' AND active'),[member.company_id,teamId])).rowCount) throw new HttpError(404,'Team not found.');
+      const existing = await client.query('SELECT m.id FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND lower(u.email)=$2',[member.company_id,email]);
+      if (existing.rowCount) throw new HttpError(409,'This person is already a member. Update their membership instead.');
+      const token = randomBytes(32).toString('hex'); target = randomUUID();
+      await client.query('UPDATE invitations SET revoked_at=now() WHERE company_id=$1 AND email=$2 AND accepted_at IS NULL AND revoked_at IS NULL',[member.company_id,email]);
+      await client.query("INSERT INTO invitations (id,company_id,email,role,team_id,token_hash,invited_by,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '7 days')",[target,member.company_id,email,nextRole,teamId,hash(token),member.id]);
+      const message = { to:email, subject:'Your invitation · Claim', text:`You have been invited to Claim. Sign in or create an account with this email, verify it, then accept within 7 days: ${appOrigin()}/invitation?token=${token}` };
+      await queueEmail(message, `invitation:${target}`, client, member.company_id);
+    } else if (action === 'retryDelivery') {
+      target = uuid(body.id);
+      if (!await retryDelivery(client,target,member.company_id)) throw new HttpError(409,'Only failed or not-configured deliveries below five attempts can retry.');
+    } else if (action === 'revokeInvitation') {
+      target = uuid(body.id);
+      const result = await client.query('UPDATE invitations SET revoked_at=now() WHERE id=$1 AND company_id=$2 AND accepted_at IS NULL RETURNING id',[target,member.company_id]);
+      if (!result.rowCount) throw new HttpError(404,'Open invitation not found.');
+    } else throw new HttpError(400,'Unknown settings action.');
+    await audit(client,member,action,target);
+    return Response.json({ saved:true });
+  });
+}
+export async function acceptInvitation(request: Request) {
+  sameOrigin(request);
+  const session = await identity(request); await limit(`invite:${session.user.id}`,10);
+  if (!session.user.emailVerified) throw new HttpError(403,'Verify your email before accepting this invitation.');
+  const body = await jsonBody(request), token = text(body.token,'Invitation token',128);
+  return transaction(async client => {
+    const found = await client.query('SELECT company_id FROM invitations WHERE token_hash=$1',[hash(token)]);
+    if (!found.rowCount) throw new HttpError(400,'Invitation is invalid or expired.');
+    const companyId = found.rows[0].company_id;
+    await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyId]);
+    const result = await client.query('SELECT * FROM invitations WHERE token_hash=$1 AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL FOR UPDATE',[hash(token)]);
+    const invite = result.rows[0];
+    if (!invite || invite.email !== session.user.email.toLowerCase()) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
+    const existing = await client.query('SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2',[companyId,session.user.id]);
+    if (existing.rowCount) throw new HttpError(409,'You already belong to this company.');
+    const id = randomUUID();
+    await client.query('INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,$4)',[id,companyId,session.user.id,invite.role]);
+    if (invite.team_id) {
+      const team = await client.query('SELECT id FROM teams WHERE id=$1 AND company_id=$2 AND active',[invite.team_id,companyId]);
+      if (!team.rowCount) throw new HttpError(409,'This team is inactive. Ask for a new invitation.');
+      await client.query('INSERT INTO team_members (company_id,team_id,member_id) VALUES ($1,$2,$3)',[companyId,invite.team_id,id]);
+    }
+    await client.query('UPDATE invitations SET accepted_at=now() WHERE id=$1',[invite.id]);
+    await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)',[randomUUID(),companyId,session.user.id,'invitation.accepted',invite.id]);
+    return Response.json({ companyId });
+  });
+}
