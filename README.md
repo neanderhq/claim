@@ -125,12 +125,11 @@ identity runs:
 ```sh
 python3 scripts/repository.py create \
   --repo neanderhq/your-project \
-  --title 'Your Project' \
-  --reviewer @sourabhagrawal
+  --title 'Your Project'
 ```
 
 The tool creates a private repository, initializes its name/provenance and applies
-required CI/review settings. It does not invite collaborators. Verify green CI and
+required CI settings with no required approvals or automatic review assignments. It does not invite collaborators. Verify green CI and
 the intended account's Neander repository access before handoff. See
 [technical kickoff](docs/kickoff.md). The reusable starter itself stays private.
 
