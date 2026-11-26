@@ -1,10 +1,14 @@
+# Complete deployment recipe for this block and its prerequisites.
+# Merge with an existing recipe; retain application-specific requirements.
 services:
   web:
     build:
       context: ..
       dockerfile: .neander/Dockerfile
-    ports: ["8080:8080"]
-    secrets: [neander_environment]
+    ports:
+    - 8080:8080
+    secrets:
+    - neander_environment
     x-google-cloudrun:
       ingress-container: true
 secrets:
@@ -14,26 +18,74 @@ x-neander:
   ingress:
     service: web
     port: 8080
-    root_probe: /
+    root_probe: /api/health
   environment:
-    - DATABASE_URL
-    - DATABASE_SSL
-    - BETTER_AUTH_URL
-    - BETTER_AUTH_SECRET
-    - COMPANY_SETUP_KEY
-    - EMAIL_OUTBOX_KEY
-    - BACKUP_SIGNING_KEY
-    - RESEND_API_KEY
-    - EMAIL_FROM
-    - EMAIL_DISPATCH_ENABLED
-    - JOB_TICK_SECRET
-    - IN_PROCESS_SCHEDULER
-# PostgreSQL is an external runtime dependency. Apply node db/migrate.mjs before rollout.
-# Schedule node scripts/email-worker.mjs from this image every minute with the same secrets.
-# The worker is a finite batch command, not part of the web request lifecycle.
-# It also runs local OCR (up to three 60-second tasks per tick). Allow 240 seconds
-# and at least 1 GiB memory per worker; serialize scheduler invocations.
-# Bundled English OCR data and native canvas/sharp libraries need no remote OCR service.
+  - service: web
+    name: DATABASE_URL
+    required: true
+    source: provisioned
+    provider: Neon
+  - service: web
+    name: BETTER_AUTH_URL
+    required: true
+    source: provisioned
+    provider: Neander
+    binding: public_origin
+  - service: web
+    name: BETTER_AUTH_SECRET
+    required: true
+    source: generated
+    provider: null
+    generator: opaque-random
+  - service: web
+    name: EMAIL_OUTBOX_KEY
+    required: true
+    source: generated
+    provider: null
+    generator: opaque-random
+  - service: web
+    name: BACKUP_SIGNING_KEY
+    required: true
+    source: generated
+    provider: null
+    generator: opaque-random
+  - service: web
+    name: JOB_TICK_SECRET
+    required: true
+    source: generated
+    provider: null
+    generator: opaque-random
+  - service: web
+    name: COMPANY_SETUP_KEY
+    required: true
+    source: user
+    provider: null
+  - service: web
+    name: RESEND_API_KEY
+    required: false
+    source: user
+    provider: null
+  - service: web
+    name: EMAIL_FROM
+    required: false
+    source: user
+    provider: null
+  - service: web
+    name: EMAIL_DISPATCH_ENABLED
+    required: false
+    source: user
+    provider: null
+  - service: web
+    name: DATABASE_SSL
+    required: false
+    source: user
+    provider: null
+  - service: web
+    name: IN_PROCESS_SCHEDULER
+    required: false
+    source: user
+    provider: null
   probes:
-    - path: /api/health
-      success_status_range: 2xx
+  - path: /api/health
+    success_status_range: 2xx
+  migration: nextjs-drizzle

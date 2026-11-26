@@ -5,7 +5,7 @@ for (const [entry,outfile] of [['scripts/email-worker.ts','.next/standalone/scri
 }
 await cp('migrations','.next/standalone/migrations',{recursive:true});
 
-await cp('db/generated','.next/standalone/db/generated',{recursive:true});
+await cp('drizzle','.next/standalone/drizzle',{recursive:true});
 
 // Native libraries and Tesseract workers must remain real modules, not bundled strings.
 await cp('assets/ocr','.next/standalone/assets/ocr',{recursive:true});
