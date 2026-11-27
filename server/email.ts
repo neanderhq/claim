@@ -1,12 +1,12 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { transaction, connection, transactionState } from './transaction';
+import { transaction, connection } from './transaction';
 export type Message = { to: string; subject: string; text: string; accountId?: string; expiresAt?: number; resetIdentifier?: string; verification?: boolean };
 function key() {
   const value = process.env.EMAIL_OUTBOX_KEY;
-  if (!value || !/^[a-f\d]{64}$/i.test(value)) throw new Error('EMAIL_OUTBOX_KEY must be 32 bytes encoded as hex');
-  return Buffer.from(value, 'hex');
+  if (!value || value.length < 32) throw new Error('EMAIL_OUTBOX_KEY must contain at least 32 characters');
+  return createHash('sha256').update(value).digest();
 }
 export function seal(message: Message) {
   const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key(), iv);
@@ -22,6 +22,16 @@ export function unseal(value: string): Message {
 export async function queueEmail(message: Message, eventKey = createHash('sha256').update(JSON.stringify(message)).digest('hex'), client?: PoolClient, companyId?: string) {
   const enqueue = async (c: PoolClient) => { await c.query('INSERT INTO delivery_jobs (id,company_id,event_key,payload) VALUES ($1,$2,$3,$4) ON CONFLICT (event_key) DO NOTHING',[randomUUID(),companyId ?? null,eventKey,seal(message)]); };
   const current = client ?? connection.getStore();
-  try { if (current) await enqueue(current); else await transaction(enqueue); }
-  catch (error) { const state=transactionState.getStore(); if (state) state.deliveryFailed=true; throw error; }
+  const isolated = async (c: PoolClient, work: (c: PoolClient) => Promise<void>) => {
+    await c.query('SAVEPOINT email_queue');
+    try { await work(c); await c.query('RELEASE SAVEPOINT email_queue'); }
+    catch (error) { await c.query('ROLLBACK TO SAVEPOINT email_queue'); await c.query('RELEASE SAVEPOINT email_queue'); throw error; }
+  };
+  try { if (current) await isolated(current,enqueue); else await transaction(enqueue); }
+  catch (error) {
+    console.error('Claim email could not be queued', error);
+    const recordFailure = async (c: PoolClient) => { await c.query("INSERT INTO delivery_jobs (id,company_id,event_key,payload,status,last_error) VALUES ($1,$2,$3,'','failed',$4) ON CONFLICT (event_key) DO NOTHING",[randomUUID(),companyId ?? null,eventKey,error instanceof Error ? error.message : 'Email queue failed']); };
+    try { if (current) await isolated(current,recordFailure); else await transaction(recordFailure); }
+    catch (recordError) { console.error('Claim email failure could not be recorded',recordError); }
+  }
 }

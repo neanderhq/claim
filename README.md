@@ -18,16 +18,16 @@ require PostgreSQL and return an explicit service error when unconfigured (no de
 
 Copy `.env.example` to ignored `.env.local` and configure `DATABASE_URL`, `BETTER_AUTH_URL`,
 `BETTER_AUTH_SECRET` (32+ random characters), `COMPANY_SETUP_KEY` (32+ random characters),
-and `EMAIL_OUTBOX_KEY` (64 random hex characters). Next loads `.env.local` for the web app.
+and `EMAIL_OUTBOX_KEY` (at least 32 random characters). Next loads `.env.local` for the web app.
 CLI commands read process environment; load your ignored environment locally without printing it.
-Apply committed migrations using `pnpm db:migrate`, then create an account and use
-`/setup` with the setup key to create the company and first administrator atomically.
+Apply committed migrations using `pnpm db:migrate`, then create your account at `/sign-up`.
+Next open `/setup` and enter `COMPANY_SETUP_KEY` to create the company and first administrator atomically.
 The key deliberately permits further separate company bootstraps: restrict its distribution
 and remove it from runtime configuration when setup is complete. No existing company can be
 joined with the setup key.
 
 Email verification, password resets and invitations persist encrypted messages before returning.
-Configure `RESEND_API_KEY` and `EMAIL_FROM`; dispatch stays off unless
+Real email delivery requires `RESEND_API_KEY`, `EMAIL_FROM`, and
 `EMAIL_DISPATCH_ENABLED=1` in production. `.test` recipients are always blocked.
 Schedule `pnpm email:deliver` every minute or call `POST /api/jobs/tick` with a
 Bearer `JOB_TICK_SECRET` of at least 32 characters. Optionally set
