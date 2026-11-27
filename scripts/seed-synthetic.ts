@@ -66,7 +66,7 @@ export async function seedSyntheticCompany(){
 
 async function runCli(){
  if(!process.env.BETTER_AUTH_SECRET||process.env.BETTER_AUTH_SECRET.length<32)throw new Error('Set BETTER_AUTH_SECRET (at least 32 characters) before running seed:synthetic.');
- if(!process.env.EMAIL_OUTBOX_KEY||!/^[a-f\d]{64}$/i.test(process.env.EMAIL_OUTBOX_KEY))throw new Error('Set EMAIL_OUTBOX_KEY to 64 hex characters before running seed:synthetic.');
+ if(!process.env.EMAIL_OUTBOX_KEY||process.env.EMAIL_OUTBOX_KEY.length<32)throw new Error('Set EMAIL_OUTBOX_KEY (at least 32 characters) before running seed:synthetic.');
  const seeded=await seedSyntheticCompany();console.log(`Created ${seeded.reportIds.length} synthetic reports in company ${seeded.company}; export batch ${seeded.exportBatchId}.`);
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)){try{await runCli();}finally{await getPool().end();}}

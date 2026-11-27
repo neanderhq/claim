@@ -133,7 +133,6 @@ export async function updateSettings(request: Request) {
 export async function acceptInvitation(request: Request) {
   sameOrigin(request);
   const session = await identity(request); await limit(`invite:${session.user.id}`,10);
-  if (!session.user.emailVerified) throw new HttpError(403,'Verify your email before accepting this invitation.');
   const body = await jsonBody(request), token = text(body.token,'Invitation token',128);
   return transaction(async client => {
     const found = await client.query('SELECT company_id FROM invitations WHERE token_hash=$1',[hash(token)]);
@@ -143,6 +142,7 @@ export async function acceptInvitation(request: Request) {
     const result = await client.query('SELECT * FROM invitations WHERE token_hash=$1 AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL FOR UPDATE',[hash(token)]);
     const invite = result.rows[0];
     if (!invite || invite.email !== session.user.email.toLowerCase()) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
+    if (!session.user.emailVerified) await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[session.user.id]);
     const existing = await client.query('SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2',[companyId,session.user.id]);
     if (existing.rowCount) throw new HttpError(409,'You already belong to this company.');
     const id = randomUUID();

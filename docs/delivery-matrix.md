@@ -52,6 +52,7 @@ environment remain `Partial` or `Not run`.
 | Synthetic acceptance: all report pages unique and counts stable (§11, §15) | Pass | Same 200-person claims test reads all eight pages of 25 and asserts 200 unique IDs. |
 | Synthetic acceptance: concurrent manager and finance sessions (§4, §15) | Pass | Same 200-person claims test issues both approval-queue requests concurrently using separate authenticated sessions. |
 | Database-free production build (§2) | Pass | `timeout 900 env PATH=<pinned Node 24 and pnpm 11> DATABASE_URL= BETTER_AUTH_SECRET= COMPANY_SETUP_KEY= EMAIL_OUTBOX_KEY= EMAIL_DISPATCH_ENABLED=0 IN_PROCESS_SCHEDULER=0 pnpm build` completed successfully. |
+| First-run account and company setup | Pass | Start at `/sign-up`, then open `/setup` and provide `COMPANY_SETUP_KEY`; documented in `README.md`. Real email delivery requires `RESEND_API_KEY`, `EMAIL_FROM`, and `EMAIL_DISPATCH_ENABLED=1` in production. |
 | Real provider email delivery and inbox confirmation (§13, §15) | Not run | Integration tests capture/no-op external delivery. No provider credentials, email send, or inbox check was used. |
 | Neander runtime, deployment capacity and hosted platform behavior (§2, §14) | Blocked | No hosted runtime was inspected or changed; user access and environment details are needed. |
 | Desktop and mobile real-user workflow (§16) | Not run | Requires the coordinating chat's managed preview and authenticated browser checks. |
