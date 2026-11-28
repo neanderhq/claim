@@ -13,7 +13,7 @@ test('claims waits for session resolution before showing the signed-out message'
 });
 
 test('sign-up goes to the workspace and keeps the verification callback', () => {
-  assert.match(foundation, /callbackURL:window\.location\.origin\+'\/account' \}\); router\.push\('\/'\);/);
+  assert.match(foundation, /callbackURL:window\.location\.origin\+'\/account' \}\); router\.push\(nextPath \|\| '\/'\);/);
   assert.match(foundation, /href="\/setup">Set up a company<\/Link>/);
   assert.match(foundation, /Accept the invitation from your email/);
 });
