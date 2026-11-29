@@ -47,6 +47,8 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://claim:isolated-ci-password@127.0.0.1:5432/claim_test_ci
       - run: timeout 900 pnpm verify
+      - run: timeout 900 pnpm exec playwright install --with-deps chromium
+      - run: timeout 900 pnpm test:mobile-input-size
       - run: timeout 900 pnpm audit --prod --audit-level high
   production:
     runs-on: ubuntu-24.04

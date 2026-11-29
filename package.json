@@ -20,6 +20,7 @@
     "db:migrate": "tsx db/migrate.ts",
     "test:database": "tsx scripts/test-database.ts",
     "test:browser:followup": "node scripts/test-followup-browser.mjs",
+    "test:mobile-input-size": "node scripts/test-mobile-input-size.mjs",
     "seed:synthetic": "tsx scripts/seed-synthetic.ts",
     "email:deliver": "tsx scripts/email-worker.ts"
   },

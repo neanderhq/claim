@@ -32,13 +32,12 @@ test('a report has one submit action after its line receipt controls', () => {
   assert.ok(lineList >= 0 && receiptUpload > lineList && submit > receiptUpload && addExpense > submit);
 });
 
-test('iPhone layouts keep date fields inside cards and form controls at 16px', () => {
+test('iPhone date inputs retain constrained sizing', () => {
   assert.match(styles, /\.claim-foundation input\[type=date\]\{[^}]*-webkit-appearance:none;appearance:none;min-width:0;max-width:100%;inline-size:100%;min-height:46px;text-align:left/);
   assert.match(styles, /input\[type=date\]::-webkit-date-and-time-value\{text-align:left\}/);
   assert.match(styles, /\.claim-field\{[^}]*min-width:0/);
   assert.match(styles, /\.claim-form-grid\{[^}]*min-width:0/);
   assert.match(styles, /\.claim-stack\{[^}]*min-width:0/);
-  assert.match(styles, /@media\(max-width:800px\)\{[^}]*font-size:16px/);
   // At 390px and 320px the page uses the same touch layout; dashboard tables scroll within their wrapper.
   for (const width of [390, 320]) {
     assert.ok(width <= 800);
