@@ -7,7 +7,14 @@ const escapeHtml = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<
 const copy: Record<string, { heading: string; action: string }> = {
   reset: { heading: 'Reset your Claim password', action: 'Reset password' },
   invitation: { heading: 'Join your company on Claim', action: 'Open invitation' },
-  verification: { heading: 'Verify your Claim email', action: 'Verify email' }
+  verification: { heading: 'Verify your Claim email', action: 'Verify email' },
+  manager_review: { heading: 'A Claim report is ready for your review', action: 'Open report' },
+  finance_review: { heading: 'A Claim report is ready for finance review', action: 'Open report' },
+  changes_requested: { heading: 'Changes were requested on your Claim report', action: 'Open report' },
+  approved: { heading: 'Your Claim report was approved', action: 'Open report' },
+  comment: { heading: 'There is a new comment on a Claim report', action: 'Open report' },
+  reminder: { heading: 'A Claim report is nearing its due date', action: 'Open report' },
+  report_update: { heading: 'There is an update to a Claim report', action: 'Open report' }
 };
 
 export function renderEmail(v: { kind: string; subject: string; text: string; company?: string; brandColor?: string | null; logo?: string | null }) {
@@ -22,7 +29,7 @@ export function renderEmail(v: { kind: string; subject: string; text: string; co
   const company = v.company?.trim() || PRODUCT_NAME;
   const color = /^#[0-9a-fA-F]{6}$/.test(v.brandColor ?? "") ? v.brandColor! : "#2563eb";
   const logo = v.logo && /^(https:|data:image\/(png|jpeg|webp);base64,)/.test(v.logo) ? `<img src="${escapeHtml(v.logo)}" alt="${escapeHtml(company)}" height="32" style="display:block;height:32px;margin:0 0 16px"/>` : "";
-  const footer = `Sent by ${PRODUCT_NAME} on behalf of ${company}. This link is personal: please do not forward this email. If you were not expecting it, you can ignore it.`;
+  const footer = `Sent by ${company}. This link is personal: please do not forward this email. If you were not expecting it, you can ignore it.`;
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(v.subject)}</title></head>
 <body style="margin:0;padding:0;background:#f4f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#1f2937">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f5f7;padding:32px 12px"><tr><td align="center">

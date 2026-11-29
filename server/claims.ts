@@ -130,7 +130,7 @@ export async function mutateReport(request:Request){
       await c.query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[commentId,a.company_id,report.id,a.id,comment]);
       const recipientVisibility=visibility.replaceAll('$3','m.id').replaceAll('$4','m.role');
       const recipients=(await c.query(`SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4 WHERE m.company_id=$1 AND m.active AND m.id<>$3 AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked')) OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4)) AND ${recipientVisibility}`,[a.company_id,report.owner_id,a.id,report.id,report.revision])).rows;
-      for(const recipient of recipients)await queueEmail({to:String(recipient.email),subject:`Comment on ${report.title} · Claim`,text:`${a.name} added a comment to the Claim report “${report.title}”. Sign in to view it.`},`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
+      for(const recipient of recipients)await queueEmail({to:String(recipient.email),subject:`Comment on ${report.title} · Claim`,text:`${a.name} added a comment to the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
       await audit(c,a,'report.comment.created',String(report.id));return Response.json({commentId},{status:201});
     }
     if(body.action==='edit_comment'||body.action==='remove_comment'){
