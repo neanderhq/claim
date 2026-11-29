@@ -13,8 +13,12 @@ test('claims waits for session resolution before showing the signed-out message'
   assert.match(foundation, /Sign in<\/Link> to view your account\./);
 });
 
-test('sign-up goes to the workspace and keeps the verification callback', () => {
-  assert.match(foundation, /callbackURL:window\.location\.origin\+'\/account' \}\); router\.push\(nextPath \|\| '\/'\);/);
+test('authentication keeps a safe return path through sign-in, sign-up and verification', () => {
+  assert.match(foundation, /safeNextPath\(new URLSearchParams\(window\.location\.search\)\.get\('next'\)\)\|\|nextPath/);
+  assert.match(foundation, /callbackURL:window\.location\.origin\+\(destination\|\|'\/account'\) \}\); router\.push\(destination \|\| '\/'\);/);
+  assert.match(foundation, /authHref\('\/sign-in'\)/);
+  assert.match(foundation, /authHref\('\/sign-up'\)/);
+  assert.match(foundation, /<Suspense fallback=.*<AuthScreenContent mode=\{mode\}/);
   assert.match(foundation, /href="\/setup">Set up a company<\/Link>/);
   assert.match(foundation, /Accept the invitation from your email/);
 });

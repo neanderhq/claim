@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { safeNextPath } from './next-path';
 type Company = { company_id:string; name:string; currency:string; role:string };
 type Person = { id:string; name:string; email:string; role:string; active:boolean; version:number };
@@ -21,21 +21,23 @@ function Input({ name,label,type='text',...props }: { name:string;label:string;t
 function Role({ value='employee' }: {value?:string}) { return <label className="claim-field">Role<select name="role" defaultValue={value}>{['admin','finance','manager','employee'].map(role=><option key={role}>{role}</option>)}</select></label>; }
 function Currency({ value='EUR' }: { value?:string }) { return <label className="claim-field">Company currency<select name="currency" defaultValue={value}>{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</select></label>; }
 export function Notice({ message }: {message:string}) { return message ? <p className="claim-notice" role="status" aria-live="polite">{message}</p> : null; }
-export function AuthScreen({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) {
+function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) {
   const router=useRouter();
+  const pathname=usePathname(),searchParams=useSearchParams();
   const [message,setMessage]=useState(''),[busy,setBusy]=useState(false);
   const [invitationSession,setInvitationSession]=useState<boolean|null>(null);
   useEffect(()=>{ if(mode==='invitation') void api('/api/me').then(()=>setInvitationSession(true)).catch(error=>{ if(error instanceof ApiError && error.status===401) setInvitationSession(false); else setMessage((error as Error).message); }); },[mode]);
-  const nextPath=safeNextPath(typeof window==='undefined' ? null : new URLSearchParams(window.location.search).get('next'));
-  const invitationPath=typeof window==='undefined' ? '/invitation' : `${window.location.pathname}${window.location.search}`;
+  const nextPath=safeNextPath(searchParams.get('next'));
+  const invitationPath=safeNextPath(`${pathname}${searchParams.size?`?${searchParams}`:''}`);
   const authNext=mode==='invitation' ? safeNextPath(invitationPath) : nextPath;
   const authHref=(path:string)=>authNext ? `${path}?next=${encodeURIComponent(authNext)}` : path;
   const titles={ 'sign-in':'Welcome to Claim', 'sign-up':'Create your account', 'forgot-password':'Reset your password', 'reset-password':'Choose a new password', invitation:'Join your company',setup:'Set up your company' };
   async function submit(event:FormEvent<HTMLFormElement>) {
     const body=fields(event); setBusy(true); setMessage('');
     try {
-      if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(nextPath || '/'); }
-      if (mode==='sign-up') { await api('/api/auth/sign-up/email',{ ...body,callbackURL:window.location.origin+'/account' }); router.push(nextPath || '/'); }
+      const destination=safeNextPath(new URLSearchParams(window.location.search).get('next'))||nextPath;
+      if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
+      if (mode==='sign-up') { await api('/api/auth/sign-up/email',{ ...body,callbackURL:window.location.origin+(destination||'/account') }); router.push(destination || '/'); }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox once email delivery is configured.'); }
       if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
       if (mode==='invitation') { const result=await api('/api/invitations/accept',{token:new URLSearchParams(window.location.search).get('token')}); localStorage.setItem('claim-company',result.companyId); router.push('/'); }
@@ -47,8 +49,9 @@ export function AuthScreen({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     {['sign-in','sign-up','forgot-password'].includes(mode) && <Input name="email" label="Email address" type="email" autoComplete="email"/>}
     {['sign-in','sign-up','reset-password'].includes(mode) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
     {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units (EUR 10.00 = 1000)" defaultValue="0" pattern="[0-9]{1,15}"/><Input name="setupKey" label="Company setup key" type="password" autoComplete="off"/></>}
-    {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</button>}</form><Notice message={message}/>{mode!=='invitation' && <div className="claim-links"><Link href="/sign-in">Sign in</Link><Link href="/sign-up">Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</section></Frame>;
+    {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</button>}</form><Notice message={message}/>{mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</section></Frame>;
 }
+export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
 export function useWorkspace() {
   const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<{name:string;email:string;emailVerified:boolean}|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
   const load=useCallback(async()=>{

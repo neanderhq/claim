@@ -184,6 +184,15 @@ test('OCR uses the company currency when a text PDF has an ambiguous dollar symb
  assert.equal((await runOcrJobs(1)).ocr,1);const job=(await query<{result:{currency:{value:string|null;state:string}}}>('SELECT result FROM receipt_jobs WHERE receipt_id=$1',[receipt.id])).rows[0].result;const currencyContext=(await query('SELECT co.currency,l.company_currency FROM receipts r JOIN companies co ON co.id=r.company_id JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.id=$1',[receipt.id])).rows[0];assert.equal(job.currency.value,'CAD',JSON.stringify(currencyContext));assert.equal(job.currency.state,'uncertain');
 });
 
+test('applying OCR currency succeeds when the expense amount is still missing',async()=>{
+ const id=await create(),draft=await add(id,{amount:'',currency:'EUR'}),line=draft.lines[0];
+ const bytes=await readFile(new URL('fixtures/coffee.png',import.meta.url)),receipt=await result(await uploadBytes(id,line.id,bytes,'image/png','currency-only.png'),201);
+ await query('UPDATE receipt_jobs SET result=$1::jsonb,status=\'ok\' WHERE receipt_id=$2',[JSON.stringify({currency:{value:'USD',confidence:82,state:'ok'}}),receipt.id]);
+ const latest=await view(id);await mutate({action:'apply_ocr',reportId:id,version:latest.report.version,lineId:line.id,receiptId:receipt.id,fields:['currency']},'owner');
+ const saved=(await query('SELECT original_amount,original_minor,original_currency,original_exponent,company_minor FROM expense_lines WHERE id=$1',[line.id])).rows[0];
+ assert.equal(saved.original_amount,null);assert.equal(saved.original_minor,null);assert.equal(saved.original_currency,'USD');assert.equal(saved.original_exponent,2);assert.equal(saved.company_minor,null);
+});
+
 test('failed/uncertain extraction stays editable, scoped retries are bounded and stale leases recover',async()=>{
  const v=await view(),receipt=v.receipts[0],context={params:Promise.resolve({id:receipt.id})};
  await query("UPDATE receipt_jobs SET status='failed',attempts=1 WHERE receipt_id=$1",[receipt.id]);
