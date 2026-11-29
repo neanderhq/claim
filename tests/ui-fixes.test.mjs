@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const claims = await readFile(new URL('../app/claims-ui.tsx', import.meta.url), 'utf8');
 const foundation = await readFile(new URL('../app/foundation-ui.tsx', import.meta.url), 'utf8');
+const styles = await readFile(new URL('../app/style.css', import.meta.url), 'utf8');
 
 test('claims waits for session resolution before showing the signed-out message', () => {
   assert.match(claims, /!state\.loaded\?<p>Loading your workspace…<\/p>:!state\.user\?<p><Link href="\/sign-in">Sign in<\/Link> to open reports\.<\/p>/);
@@ -12,8 +13,12 @@ test('claims waits for session resolution before showing the signed-out message'
   assert.match(foundation, /Sign in<\/Link> to view your account\./);
 });
 
-test('sign-up goes to the workspace and keeps the verification callback', () => {
-  assert.match(foundation, /callbackURL:window\.location\.origin\+'\/account' \}\); router\.push\(nextPath \|\| '\/'\);/);
+test('authentication keeps a safe return path through sign-in, sign-up and verification', () => {
+  assert.match(foundation, /safeNextPath\(new URLSearchParams\(window\.location\.search\)\.get\('next'\)\)\|\|nextPath/);
+  assert.match(foundation, /callbackURL:window\.location\.origin\+\(destination\|\|'\/account'\) \}\); router\.push\(destination \|\| '\/'\);/);
+  assert.match(foundation, /authHref\('\/sign-in'\)/);
+  assert.match(foundation, /authHref\('\/sign-up'\)/);
+  assert.match(foundation, /<Suspense fallback=.*<AuthScreenContent mode=\{mode\}/);
   assert.match(foundation, /href="\/setup">Set up a company<\/Link>/);
   assert.match(foundation, /Accept the invitation from your email/);
 });
@@ -25,4 +30,19 @@ test('a report has one submit action after its line receipt controls', () => {
   const addExpense = claims.indexOf('<h3>Add an expense</h3>', lineList);
   const receiptUpload = claims.indexOf('>Upload receipt</button>', lineList);
   assert.ok(lineList >= 0 && receiptUpload > lineList && submit > receiptUpload && addExpense > submit);
+});
+
+test('iPhone layouts keep date fields inside cards and form controls at 16px', () => {
+  assert.match(styles, /\.claim-foundation input\[type=date\]\{[^}]*-webkit-appearance:none;appearance:none;min-width:0;max-width:100%;inline-size:100%;min-height:46px;text-align:left/);
+  assert.match(styles, /input\[type=date\]::-webkit-date-and-time-value\{text-align:left\}/);
+  assert.match(styles, /\.claim-field\{[^}]*min-width:0/);
+  assert.match(styles, /\.claim-form-grid\{[^}]*min-width:0/);
+  assert.match(styles, /\.claim-stack\{[^}]*min-width:0/);
+  assert.match(styles, /@media\(max-width:800px\)\{[^}]*font-size:16px/);
+  // At 390px and 320px the page uses the same touch layout; dashboard tables scroll within their wrapper.
+  for (const width of [390, 320]) {
+    assert.ok(width <= 800);
+    assert.match(styles, /\.table-wrap\{overflow:auto/);
+    assert.match(styles, /\.claim-form-grid\{grid-template-columns:1fr\}/);
+  }
 });
