@@ -16,6 +16,7 @@ try {
   assert.ok(ready, 'Next development server did not start');
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
+  await page.addInitScript(() => sessionStorage.setItem('claim-line:company-a:report-visible:line-x', JSON.stringify({ currency: 'USD', rate: '1', rateDate: '2026-11-20' })));
   let signedIn = false;
   let submittedCallback = '';
   await page.route('**/api/me', route => route.fulfill(signedIn
@@ -33,7 +34,7 @@ try {
   await page.route('**/api/claims**', route => {
     const url = new URL(route.request().url());
     if (url.searchParams.has('id')) {
-      if (url.searchParams.get('id') === 'report-visible') return route.fulfill({ json: { report: { id: 'report-visible', title: 'Visible email report', owner_id: 'user-a', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null }, lines: [], receipts: [], comments: [], approvals: [], exceptions: [], totalMinor: '0', totalIncomplete: false, isOwner: true, canEdit: false, canOverride: false, canDecide: false, canStartReview: false, canExport: false, canCorrect: false, canArchive: false, canRestore: false } });
+      if (url.searchParams.get('id') === 'report-visible') return route.fulfill({ json: { report: { id: 'report-visible', title: 'Visible email report', owner_id: 'user-a', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null }, lines: [{ id: 'line-x', merchant: 'Coffee', expense_date: '2026-11-20', category_id: null, purpose: 'Meeting', billable: false, cost_center_id: null, notes: '', original_amount: null, original_minor: null, original_currency: 'EUR', company_minor: null, company_currency: 'EUR', rate: '1', rate_date: null, rounding: 'half-even', entered_by: 'user-a' }], receipts: [], comments: [], approvals: [], exceptions: [], totalMinor: '0', totalIncomplete: true, isOwner: true, canEdit: true, canOverride: false, canDecide: false, canStartReview: false, canExport: false, canCorrect: false, canArchive: false, canRestore: false } });
       return route.fulfill({ status: 404, json: { error: 'Report not found.' } });
     }
     return route.fulfill({ json: { reports: [], categories: [], costCenters: [], company: { currency: 'EUR', name: 'Company A' }, count: 0, pages: 1, waitingForMeCount: 0, statusTotals: [] } });
@@ -63,6 +64,13 @@ try {
 
   await page.goto(`${origin}/claims?id=report-visible`);
   await page.getByRole('heading', { name: 'Visible email report' }).waitFor();
+  const lineForm = page.locator('article.claim-card form').first();
+  await page.waitForFunction(() => { const form = document.querySelector('article.claim-card form'); return form?.querySelector('[name="rate"]')?.value === '' && form?.querySelector('[name="rateDate"]')?.value === ''; });
+  assert.equal(await lineForm.getByLabel(/Manual rate:/).inputValue(), '');
+  assert.equal(await lineForm.getByLabel('Rate date (required for foreign currency)').inputValue(), '');
+  await lineForm.getByLabel('Original currency').selectOption('USD');
+  assert.equal(await lineForm.getByLabel(/Manual rate:/).inputValue(), '');
+  assert.equal(await lineForm.getByLabel('Rate date (required for foreign currency)').inputValue(), '');
   await page.goto(`${origin}/claims?id=report-other-company`);
   await page.getByRole('status').getByText('Report not found or you do not have access to it.').waitFor();
 
