@@ -28,7 +28,7 @@
     "test:template": "node scripts/verify-template.mjs"
   },
   "dependencies": {
-    "better-auth": "1.7.27",
+    "better-auth": "1.7.28",
     "drizzle-orm": "0.45.4",
     "next": "16.4.6",
     "nodemailer": "10.6.1",
