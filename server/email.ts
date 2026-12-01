@@ -2,7 +2,8 @@ import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { transaction, connection } from './transaction';
-export type Message = { to: string; subject: string; text: string; accountId?: string; expiresAt?: number; resetIdentifier?: string; verification?: boolean };
+import { appOrigin } from './config';
+export type Message = { to: string; subject: string; text: string; accountId?: string; expiresAt?: number; resetIdentifier?: string; verification?: boolean; templateOrigin?: string };
 function key() {
   const value = process.env.EMAIL_OUTBOX_KEY;
   if (!value || value.length < 32) throw new Error('EMAIL_OUTBOX_KEY must contain at least 32 characters');
@@ -19,8 +20,10 @@ export function unseal(value: string): Message {
   return JSON.parse(Buffer.concat([cipher.update(data.subarray(28)),cipher.final()]).toString());
 }
 // Adapted from team_esignature/server/automation.ts; private links stay encrypted.
-export async function queueEmail(message: Message, eventKey = createHash('sha256').update(JSON.stringify(message)).digest('hex'), client?: PoolClient, companyId?: string) {
-  const enqueue = async (c: PoolClient) => { await c.query('INSERT INTO delivery_jobs (id,company_id,event_key,payload) VALUES ($1,$2,$3,$4) ON CONFLICT (event_key) DO NOTHING',[randomUUID(),companyId ?? null,eventKey,seal(message)]); };
+export async function queueEmail(message: Omit<Message, 'templateOrigin'>, eventKey = createHash('sha256').update(JSON.stringify(message)).digest('hex'), client?: PoolClient, companyId?: string) {
+  // The origin also marks the new template. Older encrypted jobs keep their original
+  // rendering so Resend retries can replay the same body under the existing key.
+  const enqueue = async (c: PoolClient) => { await c.query('INSERT INTO delivery_jobs (id,company_id,event_key,payload) VALUES ($1,$2,$3,$4) ON CONFLICT (event_key) DO NOTHING',[randomUUID(),companyId ?? null,eventKey,seal({...message, templateOrigin:appOrigin()})]); };
   const current = client ?? connection.getStore();
   const isolated = async (c: PoolClient, work: (c: PoolClient) => Promise<void>) => {
     await c.query('SAVEPOINT email_queue');
