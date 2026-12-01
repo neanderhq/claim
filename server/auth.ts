@@ -57,7 +57,8 @@ function cookie(value:string,maxAge=sessionSeconds) {
 }
 async function openSession(client:PoolClient,p:Profile,request:Request) {
   const raw=randomBytes(32).toString('base64url'),id=randomUUID();
-  await client.query("INSERT INTO auth_session (id,token,user_id,expires_at,user_agent) VALUES ($1,$2,$3,now()+interval '7 days',$4)",
+  // now() would use the transaction start, before remote identity enrollment.
+  await client.query("INSERT INTO auth_session (id,token,user_id,expires_at,created_at,user_agent) VALUES ($1,$2,$3,clock_timestamp()+interval '7 days',clock_timestamp(),$4)",
     [id,digest(raw),p.id,request.headers.get('user-agent')?.slice(0,500)||null]);
   return Response.json({user:wireUser(p)}, {headers:{'Set-Cookie':cookie(raw)}});
 }
@@ -199,6 +200,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=validPassword(body.newPassword);
     return transaction(async client=>{
       const p=await resolveLink(client,action,body.token);
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[p.email.toLowerCase()]);
       const remote=await nativeUser(p.email);
       if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const uid=remote?.uid??p.id;
@@ -232,12 +234,15 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=validPassword(body.newPassword),old=body.currentPassword;
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
-    const claims=await passwordSignIn(session.user.email,old);
-    if(claims.uid!==session.uid)throw failedCredentials();
-    await tenantAuth().updateUser(session.uid,{password});
-    await tenantAuth().revokeRefreshTokens(session.uid);
-    await query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
-    await query('UPDATE auth_session SET created_at=now() WHERE id=$1',[session.session.id]);
+    await transaction(async client=>{
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[session.user.email.toLowerCase()]);
+      const claims=await passwordSignIn(session.user.email,old);
+      if(claims.uid!==session.uid)throw failedCredentials();
+      await tenantAuth().updateUser(session.uid,{password});
+      await tenantAuth().revokeRefreshTokens(session.uid);
+      await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
+      await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
+    });
     return Response.json({success:true});
   }
   throw new HttpError(404,'Unknown account action.');

@@ -260,7 +260,7 @@ test('43-character base64url outbox key supports sign-up and encrypted verificat
 
 test('authentication and invitation mutations survive email enqueue failures',async()=>{
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const admin=(await query("SELECT u.email,m.company_id FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.role='admin' AND m.active LIMIT 1")).rows[0];
+  const admin=(await query("SELECT u.email,m.company_id FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.role='admin' AND m.active AND u.email='outsider@example.test'")).rows[0];
   const cookie=await signin(String(admin.email));
   const saved=process.env.EMAIL_OUTBOX_KEY;process.env.EMAIL_OUTBOX_KEY='invalid';
   try {
