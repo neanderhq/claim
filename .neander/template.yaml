@@ -1,0 +1,34 @@
+contract_version: 1
+id: claim
+title: Claim
+description: |
+  **Bring expenses, receipts and approvals into one clear workflow.**
+
+  Claim is an expense-management application with personal reports, original receipt attachments, local OCR and assigned manager/finance approvals. Record exact currency amounts, retain the exchange rates used, request corrections and export immutable CSV/PDF batches.
+
+  Start with a fictional studio, six teammates and useful sample expense reports, including image and PDF receipts. PostgreSQL migrations and generated credentials initialize a fresh project. Optional email and reliable external scheduling require the owner's configuration; no provider account, delivery login or live expense data is included.
+category: Expense Management
+best_for: Teams collecting employee expenses and reviewing reimbursement evidence
+features:
+  - Expense reports with exact minor-unit and foreign-currency amounts
+  - Original image/PDF receipts and local OCR suggestions
+  - Assigned manager and finance approvals with frozen revisions
+  - Corrections, audit history and role-based company isolation
+  - Immutable CSV/PDF export batches and signed backup restoration
+included:
+  - Claim application and responsive expense workspace
+  - PostgreSQL migrations and session authentication
+  - Fictional teammates, expense reports and receipt bytes
+  - Local setup and optional email/scheduler configuration guides
+thumbnail: .neander/thumbnail.png
+screenshots:
+  - .neander/screenshots/review.png
+  - .neander/screenshots/receipt.png
+  - .neander/screenshots/settings.png
+commands:
+  install: [pnpm, install, --frozen-lockfile, --ignore-scripts]
+  check: [pnpm, run, check]
+  test: [pnpm, run, test]
+  verify: [pnpm, run, test:template]
+seed:
+  command: [pnpm, run, db:seed:template]

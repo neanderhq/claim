@@ -12,9 +12,9 @@
     "start": "node .next/standalone/server.js",
     "check": "tsc --noEmit",
     "lint": "eslint .",
-    "test": "tsx --test tests/*.test.mjs",
+    "test": "node scripts/run-tests.mjs",
     "test:claims": "tsx --test tests/claim-domain.test.mjs",
-    "test:policy": "python3 -m unittest discover -s tests -p \"test_*.py\"",
+    "test:policy": "python3 scripts/check_repository.py",
     "verify": "pnpm check && pnpm lint && pnpm test && pnpm test:policy && pnpm build",
     "test:production": "node scripts/verify-production.mjs",
     "db:migrate": "tsx db/migrate.ts",
@@ -22,7 +22,10 @@
     "test:browser:followup": "node scripts/test-followup-browser.mjs",
     "test:mobile-input-size": "node scripts/test-mobile-input-size.mjs",
     "seed:synthetic": "tsx scripts/seed-synthetic.ts",
-    "email:deliver": "tsx scripts/email-worker.ts"
+    "email:deliver": "tsx scripts/email-worker.ts",
+    "test:unit": "tsx --test tests/*.test.mjs",
+    "db:seed:template": "node --env-file-if-exists=.env.local --import tsx scripts/seed-template.ts",
+    "test:template": "node scripts/verify-template.mjs"
   },
   "dependencies": {
     "better-auth": "1.7.27",
@@ -53,5 +56,6 @@
     "tsx": "4.23.15",
     "typescript": "6.0.3"
   },
-  "type": "module"
+  "type": "module",
+  "license": "MIT"
 }
