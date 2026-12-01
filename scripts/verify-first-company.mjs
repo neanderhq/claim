@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { getPool } from '../db/client.ts';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -97,8 +97,9 @@ async function signup(page,email,name){
  await member.getByRole('button',{name:'Accept invitation',exact:true}).waitFor();
  // The production SDK sends signed calls into a disposable SES inbox.
  await member.goto(await queued(person,'Verify your email'));
- await member.getByRole('button',{name:'Accept invitation',exact:true}).waitFor();
- await member.getByRole('button',{name:'Accept invitation',exact:true}).focus();
+ const acceptInvitation=member.getByRole('button',{name:'Accept invitation',exact:true});
+ await expect(acceptInvitation).toBeEnabled();
+ await acceptInvitation.focus();
  await member.keyboard.press('Enter');
  await member.getByRole('link',{name:'Open expense reports',exact:false}).waitFor();
  await capture(member,'candidate-workspace-phone');
