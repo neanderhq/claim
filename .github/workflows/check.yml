@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '41 4 * * *'
 permissions:
   contents: read
 concurrency:
@@ -14,10 +16,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - run: timeout 900 python3 -m unittest discover -s tests -p 'test_*.py'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python3 scripts/check_repository.py
         env:
           REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
   app:
@@ -28,49 +33,98 @@ jobs:
         image: postgres:17
         env:
           POSTGRES_USER: claim
-          POSTGRES_PASSWORD: isolated-ci-password
-          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: claim
+          POSTGRES_DB: claim_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U claim -d claim_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NEANDER_TEMPLATE_TEST_DATABASE_URL: postgres://claim:claim@127.0.0.1:5432/claim_test
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.3
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm verify
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Verify mobile input sizing on all existing routes
+        run: pnpm test:mobile-input-size
+  production:
+    name: Runtime security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: template
+          POSTGRES_PASSWORD: template_ci_only
+          POSTGRES_DB: template_check
         ports: ['5432:5432']
         options: >-
-          --health-cmd "pg_isready -U claim -d postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24.22.3
-      - uses: pnpm/action-setup@v6
-      - run: pnpm install --frozen-lockfile
-      - run: timeout 900 pnpm test:database
-        env:
-          TEST_DATABASE_URL: postgresql://claim:isolated-ci-password@127.0.0.1:5432/claim_test_ci
-      - run: timeout 900 pnpm verify
-      - run: timeout 900 pnpm exec playwright install --with-deps chromium
-      - run: timeout 900 pnpm test:mobile-input-size
-      - run: timeout 900 pnpm audit --prod --audit-level high
-  production:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+          --health-cmd "pg_isready -U template -d template_check"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     env:
-      NEANDER_TEMPLATE_IMAGE: neander-app-starter:ci
+      NEANDER_TEMPLATE_IMAGE: claim:security
+      DATABASE_URL: postgresql://template:template_ci_only@127.0.0.1:5432/template_check
+      NEANDER_TEMPLATE_TEST_DATABASE_URL: postgresql://template:template_ci_only@127.0.0.1:5432/template_check
+      DEMO_PASSWORD: template-ci-only-claim-DEMO_PASSWORD-32-characters
+      BETTER_AUTH_SECRET: template-ci-only-claim-BETTER_AUTH_SECRET-32-characters
+      COMPANY_SETUP_KEY: template-ci-only-claim-COMPANY_SETUP_KEY-32-characters
+      JOB_TICK_SECRET: template-ci-only-claim-JOB_TICK_SECRET-32-characters
+      EMAIL_OUTBOX_KEY: template-ci-only-claim-EMAIL_OUTBOX_KEY-32-characters
+      BACKUP_SIGNING_KEY: template-ci-only-claim-BACKUP_SIGNING_KEY-32-characters
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24.22.3
-      - uses: pnpm/action-setup@v6
-      - run: pnpm install --frozen-lockfile
-      - run: timeout 900 pnpm exec playwright install --with-deps chromium
-      - run: timeout 900 docker build -f .neander/Dockerfile -t "$NEANDER_TEMPLATE_IMAGE" .
-      - run: timeout 900 python3 scripts/test_entrypoint.py
-      - run: timeout 900 pnpm test:production
-      - uses: actions/upload-artifact@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: docker build -f .neander/Dockerfile -t "$NEANDER_TEMPLATE_IMAGE" .
+      - name: Install checksum-verified Trivy
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz \
+            --output "$RUNNER_TEMP/trivy.tar.gz"
+          echo "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf  $RUNNER_TEMP/trivy.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/trivy"
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/trivy" trivy
+      - name: Scan the built runtime for vulnerabilities and secrets
+        run: >-
+          "$RUNNER_TEMP/trivy/trivy" image --image-src docker
+          --scanners vuln,secret --exit-code 1 --format json
+          --output "$RUNNER_TEMP/image-security.json" "$NEANDER_TEMPLATE_IMAGE"
+      - run: python3 scripts/test_entrypoint.py
+      - run: node .neander/migrate.mjs
+      - run: pnpm db:seed:template
+      - run: pnpm test:production
+      - name: Verify actual built image, sample data and persistent edit
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/claim-template-browser
+        run: pnpm test:template
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: boilerplate-browser-evidence
+          name: claim-browser-evidence
           path: test-results/
+          retention-days: 7
+      - name: Upload runtime security report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: runtime-security
+          path: ${{ runner.temp }}/image-security.json
+          if-no-files-found: warn
           retention-days: 7

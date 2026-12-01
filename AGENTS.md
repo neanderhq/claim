@@ -8,7 +8,7 @@
 - Update `.neander/compose.yaml` with any new runtime requirements; keep migrations
   explicit and use isolated test data when persistence is added.
 - Publish approved source through Neander without bypassing protected-main rules.
-- Keep the repository private until its owner authorizes release after acceptance.
+- This repository is a public MIT application template. Keep app CI read-only and private publisher tooling outside it.
 
 <!-- BEGIN:nextjs-agent-rules -->
 

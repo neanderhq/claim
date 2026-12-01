@@ -58,8 +58,9 @@ x-neander:
   - service: web
     name: COMPANY_SETUP_KEY
     required: true
-    source: user
+    source: generated
     provider: null
+    generator: opaque-random
   - service: web
     name: RESEND_API_KEY
     required: false
@@ -85,6 +86,12 @@ x-neander:
     required: false
     source: user
     provider: null
+  - service: web
+    name: DEMO_PASSWORD
+    required: true
+    source: generated
+    provider: null
+    generator: opaque-random
   probes:
   - path: /api/health
     success_status_range: 2xx
