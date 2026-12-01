@@ -12,7 +12,7 @@ Public source includes the app, publishing recipe, migrations, fixtures and read
 
 ## Run locally
 
-Install [mise](https://mise.jdx.dev), Docker, Python 3 and PostgreSQL client tools. Node **24.22.3** and pnpm **11.18.0** are pinned in `mise.toml`.
+Install [mise](https://mise.jdx.dev), Docker and PostgreSQL client tools. Node **24.22.3** and pnpm **11.18.0** are pinned in `mise.toml`.
 
 ```sh
 mise trust
@@ -37,6 +37,14 @@ To start empty instead, omit seeding, register at `/sign-up` and create your own
 ## Stack and checks
 
 Next.js App Router, React, TypeScript, PostgreSQL, Drizzle and Better Auth. Original receipt bytes stay in PostgreSQL with access checks and checksums. Local Tesseract/PDF.js extraction proposes values; exact minor-unit arithmetic, retained exchange rates and frozen revisions preserve report evidence. Admin, Manager, Finance and Employee roles are checked server-side.
+
+The app runs on Node/PostgreSQL. Repository verification additionally needs Python 3 and a public pinned YAML parser in a local virtualenv:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install PyYAML==6.0.3
+export PATH="$PWD/.venv/bin:$PATH"
+```
 
 ```sh
 TEST_DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/postgres mise exec -- pnpm verify

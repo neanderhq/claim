@@ -1,6 +1,6 @@
 # Verification
 
-Use the Node/pnpm versions in `mise.toml`. `pnpm verify` runs types, lint, all application tests, the public repository check and the production build. Supply `TEST_DATABASE_URL` pointing to an owned disposable loopback PostgreSQL service. The test wrapper creates a uniquely named `claim_test_*` database, runs the original database suites, and drops only that database in cleanup. It never resets the configured application database.
+Use the Node/pnpm versions in `mise.toml` and the public Python virtualenv setup in README for `test:policy` (PyYAML6.0.3). `pnpm verify` runs types, lint, all application tests, the public repository check and the production build. Supply `TEST_DATABASE_URL` pointing to an owned disposable loopback PostgreSQL service. The test wrapper creates a uniquely named `claim_test_*` database, runs the original database suites, and drops only that database in cleanup. It never resets the configured application database.
 
 `pnpm test:unit` runs the 15 pure unit checks. `pnpm test:database` retains the original 7 foundation and 25 claims database checks, including real authentication, tenant/role/Origin refusals, uploads/OCR, approval revisions, exact exports, imports and backup restoration. Its explicit local `claim_test_*` restriction remains in force. The large fictional performance seed is used only by that disposable suite.
 
