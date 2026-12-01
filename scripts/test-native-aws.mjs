@@ -2,9 +2,13 @@ import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 
-// An isolated inbox for the production AWS SDK's signed requests.
-export async function startAwsFixture() {
+/** An isolated inbox for the production AWS SDK's signed requests.
+ * @param {{ emailResponses?: number[] }} options
+ */
+export async function startAwsFixture({ emailResponses = [] } = {}) {
   const inbox=[];
+  const emailRequests=[];
+  const responses=[...emailResponses];
   const schedules=new Map();
   const server=createServer(async(request,response)=>{
     function send(status,body){
@@ -19,6 +23,13 @@ export async function startAwsFixture() {
       if(!body.Destination?.ToAddresses?.length||!body.Destination.ToAddresses.every(address=>address.endsWith('.invalid'))||
         body.FromEmailAddress!=='sender@claim.example.invalid'||body.ConfigurationSetName!=='claim-fixture'){
         return send(400,{__type:'MessageRejected',message:'Use the fixture sender, configuration set and fictional recipients'});
+      }
+      const status=responses.shift()??200;
+      emailRequests.push({status,recipients:body.Destination.ToAddresses,tags:body.EmailTags});
+      if(status===503)return send(503,{message:'Controlled unavailable response'});
+      if(status===429){
+        response.setHeader('x-amzn-errortype','TooManyRequestsException');
+        return send(429,{message:'Controlled provider throttle'});
       }
       const id=randomUUID();
       inbox.push({...body,id});
@@ -44,6 +55,6 @@ export async function startAwsFixture() {
     CLAIM_TICK_FUNCTION_ARN:'arn:aws:lambda:us-east-1:000000000000:function:claim-fixture-tick',
     CLAIM_AWS_FIXTURE_ENDPOINT:'http://127.0.0.1:'+port,
   };
-  return {inbox,schedules,environment,containerEnvironment:{...environment,CLAIM_AWS_FIXTURE_ENDPOINT:process.platform==='darwin'?'http://host.docker.internal:'+port:environment.CLAIM_AWS_FIXTURE_ENDPOINT},
+  return {inbox,emailRequests,schedules,environment,containerEnvironment:{...environment,CLAIM_AWS_FIXTURE_ENDPOINT:process.platform==='darwin'?'http://host.docker.internal:'+port:environment.CLAIM_AWS_FIXTURE_ENDPOINT},
     async close(){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}};
 }

@@ -14,6 +14,7 @@ import { POST as exportClaims } from '../app/api/export/route';
 import { unseal, queueEmail } from '../server/email';
 import { providerSend, runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
+import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
 function cookies(response:Response) {return response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');}
@@ -211,7 +212,7 @@ test('durable SES queue, dedupe, transaction rollback, claims and uncertain send
 });
 
 
-test('delivery claims commit before transport, retry caps and tick authentication',async()=>{
+test('delivery claims commit before transport, explicit 429 throttles respect the retry cap, and ticks require authentication',async()=>{
   await query('DELETE FROM delivery_attempts');await query('DELETE FROM delivery_jobs');
   const companyId=(await query('SELECT id FROM companies LIMIT 1')).rows[0].id as string;
   await queueEmail({to:'capture@example.com',subject:'Captured retry · Claim',text:'Private test message'},'retry-cap',undefined,companyId);
@@ -246,6 +247,54 @@ test('delivery claims commit before transport, retry caps and tick authenticatio
     assert.equal((await providerSend({to:'never@example.test',subject:'QA · Claim',text:'blocked'},'qa',reject)).status,'qa_blocked');
     assert.equal(calls,5);
   } finally {Object.assign(process.env,{NODE_ENV:oldMode??'test',NEANDER_EMAIL_FROM:'',AWS_SES_CONFIGURATION_SET:'',JOB_TICK_SECRET:''});}
+});
+
+test('signed SES 503 stays uncertain while a separate 429 recovers through the durable queue',async()=>{
+  await query('DELETE FROM delivery_attempts');
+  await query('DELETE FROM delivery_jobs');
+  const companyId=(await query('SELECT id FROM companies LIMIT 1')).rows[0].id as string;
+  const aws=await startAwsFixture({emailResponses:[503,429,200]});
+  const environment={...aws.environment,NODE_ENV:'production'};
+  const previous=Object.entries(environment).map(([key])=>[key,process.env[key]] as const);
+  Object.assign(process.env,environment);
+  const state=async (event:string)=>(await query<{id:string;status:string;attempts:number;provider_id:string|null}>(
+    'SELECT id,status,attempts,provider_id FROM delivery_jobs WHERE event_key=$1',[event],
+  )).rows[0];
+  const releaseBackoff=(id:string)=>query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[id]);
+  try {
+    await queueEmail({to:'uncertain@claim.example.invalid',subject:'503 fixture',text:'Fictional receipt notice'},'ses-503',undefined,companyId);
+    assert.equal((await runJobs()).processed,1);
+    const uncertain=await state('ses-503');
+    assert.deepEqual([uncertain.status,uncertain.attempts,uncertain.provider_id],['uncertain',1,null]);
+    await releaseBackoff(uncertain.id);
+    assert.equal((await runJobs()).processed,0);
+    assert.equal(await transaction(c=>retryDelivery(c,uncertain.id,companyId)),0);
+    assert.deepEqual(await state('ses-503'),uncertain);
+    assert.deepEqual(aws.emailRequests.map(request=>request.status),[503]);
+    assert.equal(aws.inbox.length,0);
+
+    await queueEmail({to:'throttled@claim.example.invalid',subject:'429 fixture',text:'Fictional receipt notice'},'ses-429',undefined,companyId);
+    assert.equal((await runJobs()).processed,1);
+    const throttle=await state('ses-429');
+    assert.deepEqual([throttle.status,throttle.attempts,throttle.provider_id],['retry',1,null]);
+    assert.equal((await runJobs()).processed,0);
+    await releaseBackoff(throttle.id);
+    assert.equal((await runJobs()).processed,1);
+    assert.deepEqual(aws.emailRequests.map(request=>request.status),[503,429,200]);
+    assert.deepEqual(aws.emailRequests[1].tags,aws.emailRequests[2].tags);
+    assert.equal(aws.inbox.length,1);
+    const recovered=await state('ses-429');
+    assert.deepEqual([recovered.status,recovered.attempts,recovered.provider_id],['provider_accepted',2,aws.inbox[0].id]);
+    for(const [id,expected] of [[uncertain.id,['uncertain']],[recovered.id,['retry','provider_accepted']]] as const) {
+      const result=await query('SELECT status FROM delivery_attempts WHERE job_id=$1 ORDER BY created_at',[id]);
+      assert.deepEqual(result.rows.map(row=>row.status),expected);
+    }
+  } finally {
+    for(const [key,value] of previous) {
+      if(value===undefined)delete process.env[key];else process.env[key]=value;
+    }
+    await aws.close();
+  }
 });
 
 test('43-character base64url outbox key supports sign-up and encrypted verification mail',async()=>{
