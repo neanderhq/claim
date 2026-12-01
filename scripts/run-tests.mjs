@@ -5,7 +5,7 @@ import { Pool } from 'pg';
 const raw=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL || process.env.TEST_DATABASE_URL;
 if(!raw)throw new Error('Set TEST_DATABASE_URL to a disposable loopback PostgreSQL service; app/database acceptance never skips.');
 const base=new URL(raw);
-if(!['127.0.0.1','localhost','[::1]'].includes(base.hostname))throw new Error('Tests require an explicitly disposable loopback PostgreSQL service.');
+if(!['127.0.0.1','localhost','[::1]'].includes(base.hostname)||base.search||base.hash)throw new Error('Tests require an explicitly disposable loopback PostgreSQL service without connection overrides.');
 const name='claim_test_template_'+randomBytes(6).toString('hex');
 const target=new URL(base);target.pathname='/'+name;
 const adminURL=new URL(base);adminURL.pathname='/postgres';
