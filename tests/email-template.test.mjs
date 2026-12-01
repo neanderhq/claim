@@ -32,3 +32,31 @@ test('every queued email kind gets matching copy and only verification says Veri
     assert.doesNotMatch(combined, /on behalf of Claim/);
   }
 });
+
+test('report links stay on Claim and long user copy remains text', () => {
+  const kind = 'comment', templateOrigin = 'https://claim.example';
+  const source = 'Mira <img src=x> & Río updated “https://evil.example and 会議”. Sign in to view it';
+  const action = reportUrl + '&detail=1';
+  const result = renderEmail({kind,templateOrigin,subject:'Comment · Claim',text:`${source}: ${action}`});
+  assert.ok(result.text.includes(source));
+  assert.ok(result.text.includes(`Open report: ${action}`));
+  assert.ok(result.html.includes('Mira &lt;img src=x&gt; &amp; Río'));
+  assert.ok(result.html.includes(`href="${reportUrl}&amp;detail=1"`));
+  assert.doesNotMatch(result.html, /<img src=x>|href="https:\/\/evil/);
+
+  for (const unsafe of ['https://evil.example/claims?id=report',templateOrigin + '/reset-password?token=unrelated']) {
+    const unlinked = renderEmail({kind,templateOrigin,subject:'Comment · Claim',text:`${source}: ${unsafe}`});
+    assert.doesNotMatch(unlinked.html,/href=/);
+    assert.ok(unlinked.text.includes(source));
+  }
+});
+
+test('reminder headings follow the actual due state without losing the title or action', () => {
+  for (const [status,heading] of [['due today','is due today'],['9 days overdue','is overdue'],['due in 7 days','is nearing its due date']]) {
+    const text = `Your Claim report “Travel is due today” is ${status}. Sign in to review it: ${reportUrl}`;
+    const result = renderEmail({kind:'reminder',templateOrigin:'https://claim.example',subject:'Your report',text});
+    assert.ok(result.html.includes(`A Claim report ${heading}</h1>`));
+    assert.ok(result.text.includes(`“Travel is due today” is ${status}`));
+    assert.ok(result.html.includes(`href="${reportUrl}"`));
+  }
+});
