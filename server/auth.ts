@@ -1,36 +1,244 @@
-import { createHash } from 'node:crypto';
-import { betterAuth } from 'better-auth';
-import { APIError, createAuthMiddleware } from 'better-auth/api';
-import { drizzleAdapter } from 'better-auth/adapters/drizzle';
-import { database } from '../db/database';
-import * as schema from '../db/schema';
-import { queueEmail } from './email';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { verifyJWT, verifyPassword } from 'better-auth/crypto';
+import type { PoolClient } from 'pg';
+import { query } from '../db/client';
+import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
-function createAuth() {
-  const origin = appOrigin();
-  const secret = process.env.BETTER_AUTH_SECRET;
-  if (!secret || secret.length < 32) throw new Error('BETTER_AUTH_SECRET must contain at least 32 characters');
-  return betterAuth({
-    appName: 'Claim', baseURL: origin, secret,
-    hooks: { before: createAuthMiddleware(async ctx => {
-      if (ctx.path === '/change-password' && typeof ctx.body?.currentPassword === 'string' && ctx.body.currentPassword === ctx.body.newPassword) {
-        throw new APIError('BAD_REQUEST',{message:'Choose a new password that differs from your current password.'});
-      }
-    }) },
-    database: drizzleAdapter(database(), { provider: 'pg', schema, transaction: false }),
-    trustedOrigins: [origin],
-    emailAndPassword: { enabled: true, minPasswordLength: 12, maxPasswordLength: 128, revokeSessionsOnPasswordReset: true,
-      sendResetPassword: async ({ user, token }) => {
-        await queueEmail({ accountId:user.id, expiresAt:Date.now()+3600000, resetIdentifier:createHash('sha256').update(`reset-password:${token}`).digest('base64url'), to: user.email, subject: 'Reset your password · Claim', text: `Reset your Claim password (expires in one hour): ${origin}/reset-password?token=${encodeURIComponent(token)}` });
-      }
-    },
-    emailVerification: { sendOnSignUp: true, sendVerificationEmail: async ({ user, url }) => { await queueEmail({ accountId:user.id, expiresAt:Date.now()+3600000, verification:true, to: user.email, subject: 'Verify your email · Claim', text: `Verify your email for Claim: ${url}` }); } },
-    verification: { storeIdentifier: 'hashed' },
-    session: { cookieCache: { enabled: false }, expiresIn: 60 * 60 * 24 * 7 },
-    rateLimit: { enabled: true, storage: 'database', window: 60, max: 40, customRules: { '/sign-in/email': { window: 60, max: 5 }, '/sign-up/email': { window: 60, max: 5 }, '/request-password-reset': { window: 60, max: 3 } } },
-    advanced: { useSecureCookies: origin.startsWith('https:'), defaultCookieAttributes: { sameSite: 'lax', httpOnly: true }, ipAddress: { ipAddressHeaders: [] } },
-    logger: { disabled: true }
-  });
+import { queueEmail } from './email';
+import { HttpError } from './http';
+import { nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
+import { transaction } from './transaction';
+
+const identityProvider='neander-identity';
+const sessionCookie='claim-session';
+const sessionSeconds=60*60*24*7;
+const tokenAge=60*60*1000;
+type Profile={id:string;name:string;email:string;email_verified:boolean;uid:string|null;legacy_password:string|null};
+const digest=(value:string)=>createHash('sha256').update(value).digest('base64url');
+const wireUser=(p:Profile)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
+
+function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Claim account.');}
+function validPassword(value:unknown) {
+  if(typeof value!=='string'||value.length<12||value.length>128)throw new HttpError(400,'Enter a password between 12 and 128 characters.');
+  return value;
 }
-// Each request resolves its transaction-bound database lazily.
-export function auth() { return createAuth(); }
+function validEmail(value:unknown) {
+  const email=typeof value==='string'?value.trim().toLowerCase():'';
+  if(email.length>254||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))throw new HttpError(400,'Enter a valid email address.');
+  return email;
+}
+function redirectPath(value:unknown,fallback:string) {
+  if(value===undefined||value==='')return fallback;
+  try {
+    const target=new URL(String(value),appOrigin());
+    if(target.origin===appOrigin())return safeNextPath(target.pathname+target.search)||fallback;
+  } catch {}
+  throw new HttpError(403,'Open Claim from its configured address and try again.');
+}
+
+async function profile(email:string, client?:PoolClient):Promise<Profile|undefined>{
+  const sql=`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,l.password AS legacy_password
+     FROM auth_user u
+     LEFT JOIN auth_account n ON n.user_id=u.id AND n.provider_id=$2
+     LEFT JOIN auth_account l ON l.user_id=u.id AND l.provider_id='credential'
+     WHERE lower(u.email)=$1 ORDER BY n.id NULLS LAST LIMIT 1`;
+  const params=[email,identityProvider];
+  return (client?await client.query<Profile>(sql,params):await query<Profile>(sql,params)).rows[0];
+}
+
+async function linkProfile(client:PoolClient,id:string,uid:string) {
+  const linked=await client.query('SELECT user_id FROM auth_account WHERE provider_id=$1 AND account_id=$2',[identityProvider,uid]);
+  if(linked.rowCount&&linked.rows[0].user_id!==id)throw new HttpError(409,'This identity already belongs to another Claim profile.');
+  if(!linked.rowCount)await client.query('INSERT INTO auth_account (id,account_id,provider_id,user_id) VALUES ($1,$2,$3,$4)',[randomUUID(),uid,identityProvider,id]);
+  await client.query("UPDATE auth_account SET password=NULL,updated_at=now() WHERE user_id=$1 AND provider_id='credential'",[id]);
+}
+function cookie(value:string,maxAge=sessionSeconds) {
+  return `${sessionCookie}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${appOrigin().startsWith('https:')?'; Secure':''}`;
+}
+async function openSession(client:PoolClient,p:Profile,request:Request) {
+  const raw=randomBytes(32).toString('base64url'),id=randomUUID();
+  await client.query("INSERT INTO auth_session (id,token,user_id,expires_at,user_agent) VALUES ($1,$2,$3,now()+interval '7 days',$4)",
+    [id,digest(raw),p.id,request.headers.get('user-agent')?.slice(0,500)||null]);
+  return Response.json({user:wireUser(p)}, {headers:{'Set-Cookie':cookie(raw)}});
+}
+
+export async function getSession(request:Request) {
+  const raw=request.headers.get('cookie')?.match(/(?:^|;\s*)claim-session=([\w-]{43})(?:;|$)/)?.[1];
+  if(!raw)return null;
+  const record=(await query<Profile&{session_id:string;started_at:Date}>(`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,s.id AS session_id,s.created_at AS started_at
+    FROM auth_session s JOIN auth_user u ON u.id=s.user_id JOIN auth_account n ON n.user_id=u.id AND n.provider_id=$2
+    WHERE s.token=$1 AND s.expires_at>now()`,[digest(raw),identityProvider])).rows[0];
+  if(!record?.uid)return null;
+  try {
+    const remote=await tenantAuth().getUser(record.uid);
+    if(remote.disabled||remote.email?.toLowerCase()!==record.email.toLowerCase()||
+      Date.parse(remote.tokensValidAfterTime??'')>record.started_at.getTime())return null;
+  } catch(error) {
+    if((error as {code?:string}).code==='auth/user-not-found')return null;
+    throw error;
+  }
+  return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid};
+}
+
+async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-password',callback:string) {
+  const token=randomBytes(32).toString('base64url');
+  const identifier=digest(kind+':'+token);
+  const expiry=new Date(Date.now()+tokenAge);
+  const target=new URL(kind==='verify-email'?'/api/auth/verify-email':'/reset-password',appOrigin());
+  target.searchParams.set('token',token);
+  if(kind==='verify-email')target.searchParams.set('callbackURL',callback);
+  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,p.id,expiry]);
+  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},undefined,client);
+  else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},undefined,client);
+}
+async function resolveLink(client:PoolClient,kind:string,token:unknown):Promise<Profile> {
+  if(typeof token!=='string'||token.length>512)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
+  const found=(await client.query<{value:string}>('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>now() RETURNING value',[digest(kind+':'+token)])).rows[0];
+  if(!found)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
+  const local=(await client.query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[found.value])).rows[0];
+  const p=local&&await profile(local.email.toLowerCase(),client);
+  if(!p)throw new HttpError(400,'This account is no longer available.');
+  return p;
+}
+export async function markMailboxVerified(client:PoolClient,id:string,uid:string) {
+  await tenantAuth().updateUser(uid,{emailVerified:true});
+  await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[id]);
+}
+export async function authGet(request:Request) {
+  const url=new URL(request.url),action=url.pathname.replace('/api/auth/','');
+  if(action==='verify-email') {
+    const next=redirectPath(url.searchParams.get('callbackURL')??undefined,'/account');
+    await transaction(async client=>{
+      const token=url.searchParams.get('token')??'';
+      if(token.length>512)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
+      if(!token.includes('.')) {
+        const p=await resolveLink(client,'verify-email',token);
+        if(!p.uid)throw new HttpError(409,'Sign in and request a new verification email.');
+        await markMailboxVerified(client,p.id,p.uid);
+        return;
+      }
+      // Honor unexpired mailbox links issued before the identity cutover.
+      const secret=process.env.BETTER_AUTH_SECRET;
+      const legacy=secret&&secret.length>=32 ? await verifyJWT(token,secret) : null;
+      const p=legacy&&typeof legacy.email==='string'&&typeof legacy.exp==='number'&&!legacy.updateTo
+        ? await profile(legacy.email.toLowerCase(),client) : undefined;
+      if(!p||legacy?.userId!==p.id)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
+      if(p.uid)await markMailboxVerified(client,p.id,p.uid);
+      else await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+    });
+    return new Response(null,{status:302,headers:{Location:appOrigin()+next}});
+  }
+  const session=await getSession(request);
+  if(action==='get-session')return Response.json(session?{user:session.user,session:session.session}:null);
+  if(action!=='list-sessions')throw new HttpError(404,'Unknown account action.');
+  if(!session)throw new HttpError(401,'Sign in to see your sessions.');
+  const rows=(await query('SELECT id,user_agent,created_at,expires_at FROM auth_session WHERE user_id=$1 AND expires_at>now() AND length(token)=43 ORDER BY created_at',[session.user.id])).rows;
+  return Response.json(rows.map(r=>({id:r.id,token:r.id,userAgent:r.user_agent,createdAt:r.created_at,expiresAt:r.expires_at})));
+}
+
+export async function authPost(request:Request,action:string,body:Record<string,unknown>) {
+  if(action==='sign-up/email'||action==='sign-in/email') {
+    const email=validEmail(body.email);
+    const password=action==='sign-up/email'?validPassword(body.password):typeof body.password==='string'?body.password:'';
+    if(!password||password.length>128)throw failedCredentials();
+    return transaction(async client=>{
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      let p=await profile(email,client);
+      if(action==='sign-up/email') {
+        const next=redirectPath(body.callbackURL,'/account');
+        if(p)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
+        const name=typeof body.name==='string'?body.name.trim().slice(0,120):'';
+        if(!name)throw new HttpError(400,'Enter your name.');
+        const signupKey=process.env.BETTER_AUTH_SECRET;
+        if(!signupKey||signupKey.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
+        const uid='claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
+        const prior=await nativeUser(email);
+        if(prior) {
+          if(prior.uid!==uid||(await passwordSignIn(email,password)).uid!==uid)throw failedCredentials();
+        } else {
+          await tenantAuth().createUser({uid,email,password,displayName:name});
+        }
+        const id=randomUUID();
+        await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,false)',[id,name,email]);
+        await linkProfile(client,id,uid);
+        p={id,name,email,uid,email_verified:false,legacy_password:null};
+        await issueLink(client,p,'verify-email',next);
+      } else {
+        if(!p)throw failedCredentials();
+        if(!p.uid) {
+          if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
+          const remote=await nativeUser(email);
+          if(remote&&remote.uid!==p.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
+          const migrated=remote??await tenantAuth().createUser({uid:p.id, email,password,displayName:p.name,emailVerified:p.email_verified});
+          const claims=await passwordSignIn(email,password);
+          if(claims.uid!==migrated.uid)throw failedCredentials();
+          await linkProfile(client,p.id,claims.uid);
+          p={...p,uid:claims.uid,legacy_password:null};
+        } else {
+          const claims=await passwordSignIn(email,password);
+          if(claims.uid!==p.uid)throw failedCredentials();
+          if(claims.email_verified&&!p.email_verified) {
+            await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+            p.email_verified=true;
+          }
+        }
+      }
+      return openSession(client,p,request);
+    });
+  }
+  if(action==='request-password-reset') {
+    redirectPath(body.redirectTo,'/reset-password');
+    const email=validEmail(body.email);
+    await transaction(async client=>{
+      const p=await profile(email,client);
+      if(p)await issueLink(client,p,'reset-password','/reset-password');
+    });
+    return Response.json({success:true});
+  }
+  if(action==='reset-password') {
+    const password=validPassword(body.newPassword);
+    return transaction(async client=>{
+      const p=await resolveLink(client,action,body.token);
+      const remote=await nativeUser(p.email);
+      if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
+      const uid=remote?.uid??p.id;
+      if(remote) {
+        await tenantAuth().updateUser(uid,{password,emailVerified:true});
+        await tenantAuth().revokeRefreshTokens(uid);
+      } else await tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true});
+      await linkProfile(client,p.id,uid);
+      await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+      await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
+      return Response.json({success:true});
+    });
+  }
+  const session=await getSession(request);
+  if(!session)throw new HttpError(401,'Sign in to continue.');
+  if(action==='send-verification-email') {
+    const next=redirectPath(body.callbackURL,'/account');
+    if(validEmail(body.email)!==session.user.email.toLowerCase())throw new HttpError(403,'Request verification for your own email address.');
+    await transaction(async client=>{
+      const p=await profile(session.user.email.toLowerCase(),client);
+      if(p&&!p.email_verified)await issueLink(client,p,'verify-email',next);
+    });
+    return Response.json({success:true});
+  }
+  if(action==='sign-out'||action==='revoke-session') {
+    const id=action==='sign-out'?session.session.id:body.token;
+    if(typeof id==='string')await query('DELETE FROM auth_session WHERE id=$1 AND user_id=$2',[id,session.user.id]);
+    return Response.json({success:true},{headers:id===session.session.id?{'Set-Cookie':cookie('',0)}:{}});
+  }
+  if(action==='change-password') {
+    const password=validPassword(body.newPassword),old=body.currentPassword;
+    if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
+    if(typeof old!=='string'||old.length>128)throw failedCredentials();
+    const claims=await passwordSignIn(session.user.email,old);
+    if(claims.uid!==session.uid)throw failedCredentials();
+    await tenantAuth().updateUser(session.uid,{password});
+    await tenantAuth().revokeRefreshTokens(session.uid);
+    await query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
+    await query('UPDATE auth_session SET created_at=now() WHERE id=$1',[session.session.id]);
+    return Response.json({success:true});
+  }
+  throw new HttpError(404,'Unknown account action.');
+}

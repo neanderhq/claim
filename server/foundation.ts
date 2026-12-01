@@ -1,4 +1,5 @@
-import { retryDelivery } from './automation';
+import { emailConfigured, retryDelivery } from './automation';
+import { markMailboxVerified } from './auth';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
@@ -51,7 +52,7 @@ export async function settings(request: Request) {
     query(`SELECT count(*) FILTER (WHERE status NOT IN ('provider_accepted','cancelled','qa_blocked')) AS pending,count(*) FILTER (WHERE status IN ('retry','failed','not_configured','uncertain')) AS retrying FROM delivery_jobs WHERE company_id=$1`,[member.company_id]),
     query('SELECT id,status,attempts,last_error,provider_id,created_at FROM delivery_jobs WHERE company_id=$1 ORDER BY created_at DESC LIMIT 100',[member.company_id])
   ]);
-  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, deliveries:deliveries.rows, emailDelivery: { configured:Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM && process.env.EMAIL_DISPATCH_ENABLED === '1'), ...mail.rows[0] } });
+  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, deliveries:deliveries.rows, emailDelivery: { configured:emailConfigured(), ...mail.rows[0] } });
 }
 export async function updateSettings(request: Request) {
   const member = await actor(request,['admin']), body = await jsonBody(request);
@@ -142,7 +143,7 @@ export async function acceptInvitation(request: Request) {
     const result = await client.query('SELECT * FROM invitations WHERE token_hash=$1 AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL FOR UPDATE',[hash(token)]);
     const invite = result.rows[0];
     if (!invite || invite.email !== session.user.email.toLowerCase()) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
-    if (!session.user.emailVerified) await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[session.user.id]);
+    if (!session.user.emailVerified) await markMailboxVerified(client,session.user.id,session.uid);
     const existing = await client.query('SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2',[companyId,session.user.id]);
     if (existing.rowCount) throw new HttpError(409,'You already belong to this company.');
     const id = randomUUID();

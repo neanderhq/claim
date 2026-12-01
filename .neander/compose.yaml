@@ -15,6 +15,18 @@ secrets:
   neander_environment:
     file: /run/neander/secrets/neander_environment
 x-neander:
+  contract_version: 2
+  managed_services:
+    web: [auth, email, scheduling]
+  functions:
+    claim-tick:
+      source: lambda
+      runtime: nodejs22.x
+      handler: claim-tick.handler
+      environment:
+        CLAIM_TICK_URL:
+          binding: public_origin
+          path: /api/jobs/tick
   ingress:
     service: web
     port: 8080
@@ -58,31 +70,17 @@ x-neander:
   - service: web
     name: COMPANY_SETUP_KEY
     required: true
-    source: generated
-    provider: null
-    generator: opaque-random
-  - service: web
-    name: RESEND_API_KEY
-    required: false
     source: user
     provider: null
   - service: web
-    name: EMAIL_FROM
-    required: false
-    source: user
-    provider: null
-  - service: web
-    name: EMAIL_DISPATCH_ENABLED
-    required: false
-    source: user
-    provider: null
+    name: CLAIM_TICK_FUNCTION_ARN
+    required: true
+    source: provisioned
+    provider: Neander
+    binding: function_arn
+    resource: claim-tick
   - service: web
     name: DATABASE_SSL
-    required: false
-    source: user
-    provider: null
-  - service: web
-    name: IN_PROCESS_SCHEDULER
     required: false
     source: user
     provider: null
@@ -92,6 +90,11 @@ x-neander:
     source: generated
     provider: null
     generator: opaque-random
+  - service: web
+    name: CLAIM_SAMPLE_DATA
+    required: false
+    source: user
+    provider: null
   probes:
   - path: /api/health
     success_status_range: 2xx

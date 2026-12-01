@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import type { SendEmailCommandInput } from '@aws-sdk/client-sesv2';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -25,7 +26,7 @@ async function mutate(cookie:string,company:string,body:unknown,status=200) {con
 async function queued(to:string,subject:string) {const rows=await query("SELECT payload AS encrypted_message FROM delivery_jobs WHERE payload<>'' ORDER BY created_at DESC");for(const row of rows.rows) {const message=unseal(String(row.encrypted_message));if(message.to===to&&message.subject.includes(subject))return message;}throw new Error('Durable email not queued');}
 after(async()=>{await getPool().end();});
 test('workspace distinguishes missing account configuration from anonymous access',async()=>{
-  for (const key of ['DATABASE_URL','BETTER_AUTH_URL','BETTER_AUTH_SECRET'] as const) {
+  for (const key of ['DATABASE_URL','BETTER_AUTH_URL','NEANDER_AUTH_PROJECT_ID','NEANDER_AUTH_TENANT_ID','NEANDER_AUTH_API_KEY'] as const) {
     const saved=process.env[key];
     try {
       process.env[key]='';
@@ -163,7 +164,7 @@ test('reset expired/used tokens, password changes and session revocation',async(
   assert.ok(attempts.includes(429),'Authentication rate limiting must reject excess attempts');
 });
 
-test('durable Resend queue, dedupe, transaction rollback, claims and uncertain sends without external mail',async()=>{
+test('durable SES queue, dedupe, transaction rollback, claims and uncertain sends without external mail',async()=>{
   await query('DELETE FROM delivery_attempts'); await query('DELETE FROM delivery_jobs');
   const message={to:'queued@example.test',subject:'Reset your password · Claim',text:'one-time-secret-test-link'};
   await assert.rejects(transaction(async client=>{await queueEmail(message,'rolled-back',client);throw new Error('rollback');}));
@@ -172,22 +173,26 @@ test('durable Resend queue, dedupe, transaction rollback, claims and uncertain s
   const pending=(await query('SELECT * FROM delivery_jobs')).rows[0];
   assert.ok(!String(pending.payload).includes(message.text));
   assert.equal((await query('SELECT count(*)::int n FROM delivery_jobs')).rows[0].n,1);
-  let calls=0; const never: typeof fetch=async()=>{calls++;throw new Error('No external mail permitted');};
+  let calls=0; const never=async()=>{calls++;throw new Error('No external mail permitted');};
   assert.equal((await providerSend(message,'qa',never)).status,'qa_blocked');
   assert.equal((await providerSend({...message,to:'real@example.com'},'missing',never)).status,'not_configured');
-  process.env.RESEND_API_KEY='isolated-fake-key';process.env.EMAIL_FROM='sender@example.com';
+  Object.assign(process.env,{NEANDER_EMAIL_FROM:'sender@example.invalid',AWS_SES_CONFIGURATION_SET:'claim-fixture',AWS_REGION:'us-east-1'});
   assert.equal((await providerSend({...message,to:'real@example.com'},'disabled',never)).status,'disabled');
   assert.equal(calls,0);
-  // Captured fetch only: verify production request without any network access.
-  const oldMode=process.env.NODE_ENV;Object.assign(process.env,{NODE_ENV:'production',EMAIL_DISPATCH_ENABLED:'1'});
-  const capture:typeof fetch=async(url,options)=>{
-    assert.equal(url,'https://api.resend.com/emails'); assert.equal(options?.redirect,'error');assert.ok(options?.signal);
-    assert.match((options?.headers as Record<string,string>)['Idempotency-Key'],/^[a-f0-9]{64}$/);
-    return Response.json({id:'captured-provider-id'});
+  const oldMode=process.env.NODE_ENV;Object.assign(process.env,{NODE_ENV:'production'});
+  const capture=async (message:SendEmailCommandInput)=>{
+    assert.equal(message.FromEmailAddress,'sender@example.invalid');
+    assert.equal(message.ConfigurationSetName,'claim-fixture');
+    assert.deepEqual(message.Destination?.ToAddresses,['real@example.com']);
+    assert.equal(message.EmailTags?.[0].Value, createHash('sha256').update('capture').digest('hex'));
+    assert.ok(message.Content?.Simple?.Body?.Text?.Data?.length);
+    return {MessageId:'captured-provider-id'};
   };
   assert.equal((await providerSend({...message,to:'real@example.com'},'capture',capture)).providerId,'captured-provider-id');
   assert.equal((await providerSend({...message,to:'real@example.com'},'unknown',never)).status,'uncertain');
-  Object.assign(process.env,{NODE_ENV:oldMode??'test',EMAIL_DISPATCH_ENABLED:'0',RESEND_API_KEY:'',EMAIL_FROM:''});
+  const unavailable=async()=>{throw Object.assign(new Error('Provider unavailable'),{$metadata:{httpStatusCode:503}});};
+  assert.equal((await providerSend({...message,to:'real@example.com'},'unavailable',unavailable)).status,'uncertain');
+  Object.assign(process.env,{NODE_ENV:oldMode??'test',NEANDER_EMAIL_FROM:'',AWS_SES_CONFIGURATION_SET:''});
   await Promise.all([runJobs(),runJobs()]);
   assert.equal((await query('SELECT status FROM delivery_jobs')).rows[0].status,'qa_blocked');
   assert.equal((await query('SELECT count(*)::int n FROM delivery_attempts')).rows[0].n,1);
@@ -211,12 +216,12 @@ test('delivery claims commit before transport, retry caps and tick authenticatio
   const companyId=(await query('SELECT id FROM companies LIMIT 1')).rows[0].id as string;
   await queueEmail({to:'capture@example.com',subject:'Captured retry · Claim',text:'Private test message'},'retry-cap',undefined,companyId);
   const oldMode=process.env.NODE_ENV;
-  Object.assign(process.env,{NODE_ENV:'production',RESEND_API_KEY:'fake-capture-only',EMAIL_FROM:'sender@example.com',EMAIL_DISPATCH_ENABLED:'1'});
+  Object.assign(process.env,{NODE_ENV:'production',NEANDER_EMAIL_FROM:'sender@example.invalid',AWS_SES_CONFIGURATION_SET:'claim-fixture',AWS_REGION:'us-east-1'});
   let calls=0;
-  const reject:typeof fetch=async()=>{
+  const reject=async()=>{
     // A separate connection sees processing: the claim is already committed.
     assert.equal((await query("SELECT status FROM delivery_jobs WHERE event_key='retry-cap'")).rows[0].status,'processing');
-    calls++;return new Response('',{status:503});
+    calls++;throw Object.assign(new Error('Definitively throttled'),{name:'TooManyRequestsException',$metadata:{httpStatusCode:429}});
   };
   try {
     for(let i=1;i<=5;i++) {
@@ -240,7 +245,7 @@ test('delivery claims commit before transport, retry caps and tick authenticatio
     assert.doesNotThrow(()=>authenticateTick(new Request(origin+'/api/jobs/tick',{headers:{authorization:`Bearer ${process.env.JOB_TICK_SECRET}`}})));
     assert.equal((await providerSend({to:'never@example.test',subject:'QA · Claim',text:'blocked'},'qa',reject)).status,'qa_blocked');
     assert.equal(calls,5);
-  } finally {Object.assign(process.env,{NODE_ENV:oldMode??'test',RESEND_API_KEY:'',EMAIL_FROM:'',EMAIL_DISPATCH_ENABLED:'0',JOB_TICK_SECRET:''});}
+  } finally {Object.assign(process.env,{NODE_ENV:oldMode??'test',NEANDER_EMAIL_FROM:'',AWS_SES_CONFIGURATION_SET:'',JOB_TICK_SECRET:''});}
 });
 
 test('43-character base64url outbox key supports sign-up and encrypted verification mail',async()=>{

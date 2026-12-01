@@ -16,17 +16,16 @@ Extracted values are suggestions and remain editable by the user.
 
 ## Email and scheduled work
 
-Transactional email uses Resend. The operator configures `RESEND_API_KEY` and
-`EMAIL_FROM`; the sender address must use a domain verified with Resend. Delivery
-is disabled until `EMAIL_DISPATCH_ENABLED=1`. Provider acceptance does not
-confirm inbox delivery. The operator is responsible for Resend account terms,
-sender-domain ownership, deliverability and any provider charges.
+Neander supplies a tenant-scoped Firebase identity service, an SES sender and
+an EventBridge Scheduler group with a Claim callback. Claim keeps company
+membership and authorization in PostgreSQL. Email delivery enters the
+transactional outbox. SES acceptance records the provider message ID
+separately from inbox delivery.
 
-The app may scale to zero, so production reminders and queued mail require an
-external cron or scheduled worker. The configured scheduler should invoke the
-email worker at least every minute and the job tick for reminders. An in-process
-scheduler is optional, but it does not replace an external scheduler when no app
-instance is running.
+The schedule wakes the runtime once a minute for reminder, delivery and OCR
+batches. An authorized user can run a longer extraction when a receipt needs
+more time. Claim retains the original receipt and manual entry through each
+extraction outcome.
 
 ## Storage and limits
 
@@ -38,7 +37,7 @@ policies with the client and configure database backups accordingly.
 
 ## Fees and client agreement
 
-No application fees are planned. Hosting, PostgreSQL, Resend and any future
+No application fees are planned. Hosting, PostgreSQL, Firebase, SES and any future
 third-party services may have charges set by their providers; the deployment
 plan and any chargeable services require client agreement before activation.
 The client should also approve the hosting region, receipt and report retention,

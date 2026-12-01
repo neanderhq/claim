@@ -1,6 +1,7 @@
 import { Pool } from 'pg';
 import { spawnSync } from 'node:child_process';
 import { migrate } from '../db/migrate';
+import { startAuthEmulator } from './test-native-auth.mjs';
 const raw = process.env.TEST_DATABASE_URL;
 if (!raw) throw new Error('TEST_DATABASE_URL is required; database acceptance never skips. Use an isolated local database named claim_test_<name>.');
 const target = new URL(raw), name = target.pathname.slice(1);
@@ -16,10 +17,12 @@ try {
 await migrate(raw);
 await migrate(raw); // Replay must be a no-op with the same migration checksums.
 const suites = process.argv.includes('--claims-only') ? ['tests/claims.integration.ts'] : ['tests/foundation.integration.ts','tests/claims.integration.ts'];
-const env = {...process.env,DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',COMPANY_SETUP_KEY:'isolated-test-company-setup-key-at-least-32',EMAIL_OUTBOX_KEY:'1'.repeat(64),RESEND_API_KEY:'',EMAIL_FROM:'',EMAIL_DISPATCH_ENABLED:'0',IN_PROCESS_SCHEDULER:'0'};
-for (const suite of suites) {
-  // Keep suites in separate, ordered processes so one suite's fixtures cannot
-  // race with or contaminate another suite's assumptions about the fresh DB.
-  const child = spawnSync(process.execPath,['--import','tsx','--test','--test-concurrency=1',suite], { timeout:840000, stdio:'inherit', env });
-  if (child.status !== 0) process.exitCode = child.status ?? 1;
-}
+const fixture = await startAuthEmulator();
+try {
+  const env:NodeJS.ProcessEnv = {...process.env,...fixture.environment,NODE_ENV:'test',DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',COMPANY_SETUP_KEY:'isolated-test-company-setup-key-at-least-32',EMAIL_OUTBOX_KEY:'1'.repeat(64),NEANDER_EMAIL_FROM:'',AWS_SES_CONFIGURATION_SET:''};
+  for (const suite of suites) {
+    // Keep suites in separate, ordered processes so their database fixtures cannot race.
+    const child = spawnSync(process.execPath,['--import','tsx','--test','--test-concurrency=1',suite], { timeout:840000, stdio:'inherit', env });
+    if (child.status !== 0) process.exitCode = child.status ?? 1;
+  }
+} finally { await fixture.close(); }
