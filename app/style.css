@@ -6,3 +6,10 @@
 .claim-report-list { list-style:none; padding:0; } .claim-report-list li { display:flex; gap:1rem; justify-content:space-between; flex-wrap:wrap; padding:.7rem 0; border-bottom:1px solid #ddd; } .claim-exception { border-left:3px solid #b7782d; padding:.5rem 1rem; margin:1rem 0; background:#fff9ef; } .claim-receipt { padding:1rem 0; border-top:1px solid #ddd; } .claim-hash { overflow-wrap:anywhere; font-size:.75rem; } .claim-check input { width:auto; } .claim-receipt dd { margin:0 0 .5rem; }
 
 @media(max-width:800px){.claim-foundation input:not([type=checkbox]),.claim-foundation select,.claim-foundation textarea,.toolbar input,.toolbar select,.modal input,.modal select,.modal textarea,.workspace select{font-size:16px}}
+
+.claim-foundation{font-family:var(--font-body)}
+.claim-collapsible summary{cursor:pointer;font-weight:650;color:#244f3e}
+.claim-collapsible[open] summary{margin-bottom:16px}
+.claim-collapsible:not([open]){padding-block:14px;margin-bottom:12px}
+.claim-auth[data-slot=card]{gap:0}
+.claim-review-dialog textarea{min-height:110px;font-size:16px}
