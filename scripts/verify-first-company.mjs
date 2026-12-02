@@ -49,9 +49,9 @@ const company='Cedar Instruments';
 const person='mira-'+id+'@cedar.example.invalid';
 async function queued(to,prefix){
   await tick();
-  const messages=aws.inbox.filter(mail=>mail.Destination.ToAddresses.includes(to)&&mail.Content.Simple.Subject.Data.startsWith(prefix));
-  assert.equal(messages.length,1,'One controlled SES message should arrive for '+prefix);
-  const url=new URL(messages[0].Content.Simple.Body.Text.Data.match(/https?:\/\/\S+/)[0]);
+  const messages=aws.inbox.filter(mail=>mail.to.includes(to)&&mail.subject.startsWith(prefix));
+  assert.equal(messages.length,1,'One controlled managed email should arrive for '+prefix);
+  const url=new URL(messages[0].text.match(/https?:\/\/\S+/)[0]);
   assert.equal(url.origin,origin);
   return url.href;
 }
@@ -95,7 +95,7 @@ async function signup(page,email,name){
  await member.getByRole('link',{name:'Create account',exact:true}).click();
  await signup(member,person,'Mira Chen');
  await member.getByRole('button',{name:'Accept invitation',exact:true}).waitFor();
- // The production SDK sends signed calls into a disposable SES inbox.
+ // The built app sends signed calls to the disposable managed email gateway.
  await member.goto(await queued(person,'Verify your email'));
  const acceptInvitation=member.getByRole('button',{name:'Accept invitation',exact:true});
  await expect(acceptInvitation).toBeEnabled();
@@ -166,6 +166,6 @@ async function signup(page,email,name){
  assert.equal(detail.rows[0].state,'changes_requested');assert.equal(detail.rows[0].revision,1);
  await desktop.close();await phone.close();
  console.log('Recording',await admin.video().path(),await member.video().path());
- console.log('PASS empty setup and policy, signed native Scheduler and SES SDK protocol, Firebase tenant, invited employee, OCR, receipt bytes, keyboard review decision and restart');
+ console.log('PASS empty setup and policy, signed native Scheduler and managed email API protocol, Firebase tenant, invited employee, OCR, receipt bytes, keyboard review decision and restart');
 }catch(error){if(admin)await capture(admin,'candidate-debug-admin').catch(()=>{});if(member)await capture(member,'candidate-debug-member').catch(()=>{});throw error;}
 finally{await browser?.close();await stop();await aws?.close();await authFixture?.close();await getPool().end();}

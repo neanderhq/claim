@@ -1,4 +1,4 @@
-import { emailConfigured, retryDelivery } from './automation';
+import { canRetryDelivery, emailConfigured, retryDelivery } from './automation';
 import { markMailboxVerified } from './auth';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
@@ -49,10 +49,10 @@ export async function settings(request: Request) {
     query('SELECT id,name,active,threshold_minor FROM categories WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT id,name,active FROM cost_centers WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT id,email,role,team_id,expires_at,accepted_at,revoked_at FROM invitations WHERE company_id=$1 ORDER BY expires_at DESC LIMIT 100',[member.company_id]),
-    query(`SELECT count(*) FILTER (WHERE status NOT IN ('provider_accepted','cancelled','qa_blocked')) AS pending,count(*) FILTER (WHERE status IN ('retry','failed','not_configured','uncertain')) AS retrying FROM delivery_jobs WHERE company_id=$1`,[member.company_id]),
-    query('SELECT id,status,attempts,last_error,provider_id,created_at FROM delivery_jobs WHERE company_id=$1 ORDER BY created_at DESC LIMIT 100',[member.company_id])
+    query(`SELECT count(*) FILTER (WHERE status IN ('pending','processing','queued','retry','not_configured','disabled')) AS pending,count(*) FILTER (WHERE status='retry') AS retrying FROM delivery_jobs WHERE company_id=$1`,[member.company_id]),
+    query<{id:string;status:string;attempts:number;last_error:string|null;provider_id:string|null;created_at:Date;managed_phase:'prepared'|'unknown'|'receipted'|null;has_payload:boolean}>("SELECT id,status,attempts,last_error,provider_id,created_at,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE company_id=$1 ORDER BY created_at DESC LIMIT 100",[member.company_id])
   ]);
-  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, deliveries:deliveries.rows, emailDelivery: { configured:emailConfigured(), ...mail.rows[0] } });
+  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, deliveries:deliveries.rows.map(({managed_phase,has_payload,...row})=>({...row,retryable:canRetryDelivery(row.status,row.attempts,managed_phase,has_payload)})), emailDelivery: { configured:emailConfigured(), ...mail.rows[0] } });
 }
 export async function updateSettings(request: Request) {
   const member = await actor(request,['admin']), body = await jsonBody(request);
@@ -121,7 +121,7 @@ export async function updateSettings(request: Request) {
       await queueEmail(message, `invitation:${target}`, client, member.company_id);
     } else if (action === 'retryDelivery') {
       target = uuid(body.id);
-      if (!await retryDelivery(client,target,member.company_id)) throw new HttpError(409,'Only failed or not-configured deliveries below five attempts can retry.');
+      if (!await retryDelivery(client,target,member.company_id)) throw new HttpError(409,'Only eligible failures with fewer than five submission attempts can retry.');
     } else if (action === 'revokeInvitation') {
       target = uuid(body.id);
       const result = await client.query('UPDATE invitations SET revoked_at=now() WHERE id=$1 AND company_id=$2 AND accepted_at IS NULL RETURNING id',[target,member.company_id]);

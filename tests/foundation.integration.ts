@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import type { SendEmailCommandInput } from '@aws-sdk/client-sesv2';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -12,7 +12,7 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
-import { providerSend, runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
@@ -165,198 +165,179 @@ test('reset expired/used tokens, password changes and session revocation',async(
   assert.ok(attempts.includes(429),'Authentication rate limiting must reject excess attempts');
 });
 
-test('durable SES queue, dedupe, transaction rollback, claims and uncertain sends without external mail',async()=>{
-  await query('DELETE FROM delivery_attempts'); await query('DELETE FROM delivery_jobs');
-  const message={to:'queued@example.test',subject:'Reset your password · Claim',text:'one-time-secret-test-link'};
-  await assert.rejects(transaction(async client=>{await queueEmail(message,'rolled-back',client);throw new Error('rollback');}));
-  assert.equal((await query('SELECT count(*)::int n FROM delivery_jobs')).rows[0].n,0);
-  await Promise.all([queueEmail(message,'dedupe'),queueEmail(message,'dedupe')]);
-  const pending=(await query('SELECT * FROM delivery_jobs')).rows[0];
-  assert.ok(!String(pending.payload).includes(message.text));
-  assert.equal((await query('SELECT count(*)::int n FROM delivery_jobs')).rows[0].n,1);
-  let calls=0; const never=async()=>{calls++;throw new Error('No external mail permitted');};
-  assert.equal((await providerSend(message,'qa',never)).status,'qa_blocked');
-  assert.equal((await providerSend({...message,to:'real@example.com'},'missing',never)).status,'not_configured');
-  Object.assign(process.env,{NEANDER_EMAIL_FROM:'sender@example.invalid',AWS_SES_CONFIGURATION_SET:'claim-fixture',AWS_REGION:'us-east-1'});
-  assert.equal((await providerSend({...message,to:'real@example.com'},'disabled',never)).status,'disabled');
-  assert.equal(calls,0);
-  const oldMode=process.env.NODE_ENV;Object.assign(process.env,{NODE_ENV:'production'});
-  const capture=async (message:SendEmailCommandInput)=>{
-    assert.equal(message.FromEmailAddress,'sender@example.invalid');
-    assert.equal(message.ConfigurationSetName,'claim-fixture');
-    assert.deepEqual(message.Destination?.ToAddresses,['real@example.com']);
-    assert.equal(message.EmailTags?.[0].Value, createHash('sha256').update('capture').digest('hex'));
-    assert.ok(message.Content?.Simple?.Body?.Text?.Data?.length);
-    return {MessageId:'captured-provider-id'};
-  };
-  assert.equal((await providerSend({...message,to:'real@example.com'},'capture',capture)).providerId,'captured-provider-id');
-  assert.equal((await providerSend({...message,to:'real@example.com'},'unknown',never)).status,'uncertain');
-  const unavailable=async()=>{throw Object.assign(new Error('Provider unavailable'),{$metadata:{httpStatusCode:503}});};
-  assert.equal((await providerSend({...message,to:'real@example.com'},'unavailable',unavailable)).status,'uncertain');
-  Object.assign(process.env,{NODE_ENV:oldMode??'test',NEANDER_EMAIL_FROM:'',AWS_SES_CONFIGURATION_SET:''});
-  await Promise.all([runJobs(),runJobs()]);
-  assert.equal((await query('SELECT status FROM delivery_jobs')).rows[0].status,'qa_blocked');
-  assert.equal((await query('SELECT count(*)::int n FROM delivery_attempts')).rows[0].n,1);
-  await query("UPDATE delivery_jobs SET status='processing',next_at=now()-interval '1 minute'");
-  await runJobs();
-  assert.equal((await query('SELECT status FROM delivery_jobs')).rows[0].status,'uncertain');
-  await runJobs();assert.equal((await query('SELECT status FROM delivery_jobs')).rows[0].status,'uncertain');
-  await queueEmail({...message,to:'restart@example.com',subject:'Restart worker fixture'},'worker-restart');const child=spawnSync(process.execPath,['--import','tsx','--input-type=module','-e',"const a=await import('./server/automation.ts');await a.runJobs();const d=await import('./db/client.ts');await d.getPool().end()"],{cwd:process.cwd(),env:process.env,encoding:'utf8',timeout:30000});assert.equal(child.status,0,child.stderr);assert.equal((await query("SELECT status FROM delivery_jobs WHERE event_key='worker-restart'")).rows[0].status,'not_configured');
-  const user=(await query("SELECT id,email FROM auth_user WHERE email='security@example.test'")).rows[0];
-  await queueEmail({...message,to:String(user.email),accountId:String(user.id),expiresAt:Date.now()-1000},'expired-account-link');
-  await queueEmail({...message,to:String(user.email),accountId:String(user.id),expiresAt:Date.now()+60000,resetIdentifier:'already-consumed'},'used-account-link');
-  await runJobs();
-  const cancelled=(await query("SELECT status FROM delivery_jobs WHERE event_key IN ('expired-account-link','used-account-link')")).rows;
-  assert.equal(cancelled.length,2);assert.ok(cancelled.every(row=>row.status==='cancelled'));
-  assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick')));
-});
-
-
-test('delivery claims commit before transport, explicit 429 throttles respect the retry cap, and ticks require authentication',async()=>{
-  await query('DELETE FROM delivery_attempts');await query('DELETE FROM delivery_jobs');
-  const companyId=(await query('SELECT id FROM companies LIMIT 1')).rows[0].id as string;
-  await queueEmail({to:'capture@example.com',subject:'Captured retry · Claim',text:'Private test message'},'retry-cap',undefined,companyId);
-  const oldMode=process.env.NODE_ENV;
-  Object.assign(process.env,{NODE_ENV:'production',NEANDER_EMAIL_FROM:'sender@example.invalid',AWS_SES_CONFIGURATION_SET:'claim-fixture',AWS_REGION:'us-east-1'});
-  let calls=0;
-  const reject=async()=>{
-    // A separate connection sees processing: the claim is already committed.
-    assert.equal((await query("SELECT status FROM delivery_jobs WHERE event_key='retry-cap'")).rows[0].status,'processing');
-    calls++;throw Object.assign(new Error('Definitively throttled'),{name:'TooManyRequestsException',$metadata:{httpStatusCode:429}});
-  };
-  try {
-    for(let i=1;i<=5;i++) {
-      await runJobs(reject);
-      const row=(await query("SELECT * FROM delivery_jobs WHERE event_key='retry-cap'")).rows[0];
-      assert.equal(row.attempts,i);assert.equal(row.status,i===5?'failed':'retry');
-      assert.ok(new Date(String(row.next_at)).getTime()>Date.now());
-      await query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[row.id]);
-    }
-    await runJobs(reject);assert.equal(calls,5);
-    const row=(await query('SELECT * FROM delivery_jobs')).rows[0];
-    assert.equal(await transaction(c=>retryDelivery(c,row.id as string,companyId)),0);
-    await query("UPDATE delivery_jobs SET attempts=1,status='uncertain' WHERE id=$1",[row.id]);
-    assert.equal(await transaction(c=>retryDelivery(c,row.id as string,companyId)),0);
-    await query("UPDATE delivery_jobs SET status='not_configured' WHERE id=$1",[row.id]);
-    assert.equal(await transaction(c=>retryDelivery(c,row.id as string,companyId)),1);
-    assert.equal(await transaction(c=>retryDelivery(c,row.id as string,'00000000-0000-0000-0000-000000000000')),0);
-    process.env.JOB_TICK_SECRET='short';assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick')));
-    process.env.JOB_TICK_SECRET='isolated-tick-secret-at-least-32-characters';
-    assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick',{headers:{authorization:'Bearer wrong'}})));
-    assert.doesNotThrow(()=>authenticateTick(new Request(origin+'/api/jobs/tick',{headers:{authorization:`Bearer ${process.env.JOB_TICK_SECRET}`}})));
-    assert.equal((await providerSend({to:'never@example.test',subject:'QA · Claim',text:'blocked'},'qa',reject)).status,'qa_blocked');
-    assert.equal(calls,5);
-  } finally {Object.assign(process.env,{NODE_ENV:oldMode??'test',NEANDER_EMAIL_FROM:'',AWS_SES_CONFIGURATION_SET:'',JOB_TICK_SECRET:''});}
-});
-
-test('signed SES 503 stays uncertain while a separate 429 recovers through the durable queue',async()=>{
+async function clearOutbox() {
   await query('DELETE FROM delivery_attempts');
   await query('DELETE FROM delivery_jobs');
-  const companyId=(await query('SELECT id FROM companies LIMIT 1')).rows[0].id as string;
-  const aws=await startAwsFixture({emailResponses:[503,429,200]});
+}
+const state=async (event:string)=>(await query<{id:string;status:string;attempts:number;provider_id:string|null;managed_request:string|null;managed_phase:string|null}>(
+  'SELECT id,status,attempts,provider_id,managed_request,managed_phase FROM delivery_jobs WHERE event_key=$1',[event],
+)).rows[0];
+const due=(id:string)=>query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[id]);
+const workerRestart=()=>promisify(execFile)(process.execPath,[
+  '--import','tsx','--input-type=module','-e',
+  "const a=await import('./server/automation.ts');await a.runJobs();const d=await import('./db/client.ts');await d.getPool().end()",
+],{cwd:process.cwd(),env:process.env,timeout:30000});
+async function mockMail(aws:Awaited<ReturnType<typeof startAwsFixture>>,testFixture:()=>Promise<void>) {
   const environment={...aws.environment,NODE_ENV:'production'};
   const previous=Object.entries(environment).map(([key])=>[key,process.env[key]] as const);
   Object.assign(process.env,environment);
-  const state=async (event:string)=>(await query<{id:string;status:string;attempts:number;provider_id:string|null}>(
-    'SELECT id,status,attempts,provider_id FROM delivery_jobs WHERE event_key=$1',[event],
-  )).rows[0];
-  const releaseBackoff=(id:string)=>query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[id]);
-  try {
-    await queueEmail({to:'uncertain@claim.example.invalid',subject:'503 fixture',text:'Fictional receipt notice'},'ses-503',undefined,companyId);
-    assert.equal((await runJobs()).processed,1);
-    const uncertain=await state('ses-503');
-    assert.deepEqual([uncertain.status,uncertain.attempts,uncertain.provider_id],['uncertain',1,null]);
-    await releaseBackoff(uncertain.id);
-    assert.equal((await runJobs()).processed,0);
-    assert.equal(await transaction(c=>retryDelivery(c,uncertain.id,companyId)),0);
-    assert.deepEqual(await state('ses-503'),uncertain);
-    assert.deepEqual(aws.emailRequests.map(request=>request.status),[503]);
-    assert.equal(aws.inbox.length,0);
-
-    await queueEmail({to:'throttled@claim.example.invalid',subject:'429 fixture',text:'Fictional receipt notice'},'ses-429',undefined,companyId);
-    assert.equal((await runJobs()).processed,1);
-    const throttle=await state('ses-429');
-    assert.deepEqual([throttle.status,throttle.attempts,throttle.provider_id],['retry',1,null]);
-    assert.equal((await runJobs()).processed,0);
-    await releaseBackoff(throttle.id);
-    assert.equal((await runJobs()).processed,1);
-    assert.deepEqual(aws.emailRequests.map(request=>request.status),[503,429,200]);
-    assert.deepEqual(aws.emailRequests[1].tags,aws.emailRequests[2].tags);
-    assert.equal(aws.inbox.length,1);
-    const recovered=await state('ses-429');
-    assert.deepEqual([recovered.status,recovered.attempts,recovered.provider_id],['provider_accepted',2,aws.inbox[0].id]);
-    for(const [id,expected] of [[uncertain.id,['uncertain']],[recovered.id,['retry','provider_accepted']]] as const) {
-      const result=await query('SELECT status FROM delivery_attempts WHERE job_id=$1 ORDER BY created_at',[id]);
-      assert.deepEqual(result.rows.map(row=>row.status),expected);
-    }
-  } finally {
+  try {await testFixture();}
+  finally {
     for(const [key,value] of previous) {
       if(value===undefined)delete process.env[key];else process.env[key]=value;
     }
     await aws.close();
   }
+}
+
+test('durable queue preserves role/link checks, transaction rollback and legacy uncertain holds',async()=>{
+  await clearOutbox();
+  const message={to:'queued@example.test',subject:'Reset your password · Claim',text:'one-time-secret-test-link'};
+  await assert.rejects(transaction(async client=>{await queueEmail(message,'rolled-back',client);throw new Error('rollback');}));
+  assert.equal((await query('SELECT count(*)::int n FROM delivery_jobs')).rows[0].n,0);
+  await Promise.all([queueEmail(message,'dedupe'),queueEmail(message,'dedupe')]);
+  assert.equal((await query('SELECT count(*)::int n FROM delivery_jobs')).rows[0].n,1);
+  assert.ok(!(await state('dedupe')).managed_request);
+  await Promise.all([runJobs(),runJobs()]);
+  assert.equal((await state('dedupe')).status,'qa_blocked');
+  const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
+  const legacy=await query<{id:string}>("INSERT INTO delivery_jobs (id,company_id,event_key,payload,status,attempts) VALUES ($1,$2,'legacy-direct',$3,'uncertain',1) RETURNING id",
+    [randomUUID(),companyId,seal({...message,to:'legacy@example.invalid'})]);
+  await mockMail(await startAwsFixture(),async()=>{
+    await due(legacy.rows[0].id);
+    const never:typeof fetch=async()=>{assert.fail('Legacy uncertainty must never make an API request');};
+    assert.equal((await runJobs(never)).processed,0);
+    assert.equal(await transaction(c=>retryDelivery(c,legacy.rows[0].id,companyId)),0);
+    assert.equal((await state('legacy-direct')).status,'uncertain');
+  });
+  await queueEmail({...message,to:'restart@example.invalid'},'worker-restart');
+  await workerRestart();
+  assert.equal((await state('worker-restart')).status,'not_configured');
+  const user=(await query("SELECT id,email FROM auth_user WHERE email='security@example.test'")).rows[0];
+  await queueEmail({...message,to:String(user.email),accountId:String(user.id),expiresAt:Date.now()-1000},'expired-account-link');
+  await queueEmail({...message,to:String(user.email),accountId:String(user.id),expiresAt:Date.now()+60000,resetIdentifier:'already-consumed'},'used-account-link');
+  await runJobs();
+  for(const event of ['expired-account-link','used-account-link'])assert.equal((await state(event)).status,'cancelled');
+  assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick')));
 });
 
-test('historical Resend retry replays its original body and new invitations keep their copy',async()=>{
-  await query('DELETE FROM auth_rate_limit');
-  await query('DELETE FROM request_limits');
-  await query('DELETE FROM delivery_attempts');
-  await query('DELETE FROM delivery_jobs');
-  const admin = await signup('dispatch-admin@example.test');
-  const companyId = await createCompany(admin,'Dispatch fixture');
-  const recipient = 'invited-worker@example.invalid';
-  await mutate(admin,companyId,{action:'invite',email:recipient,role:'employee'});
-  const {templateOrigin} = await queued(recipient,'Your invitation');
-  assert.equal(templateOrigin,origin);
-
-  const legacyKey = 'old-hash';
-  const legacyMessage = {
-    to:'recipient@example.invalid',
-    subject:'Claim report update',
-    text:'The report is available. Review the report: https://claim.example.invalid/claims?id=fictional-report'
-  };
-  // This encrypted retry predates the template marker. The provider has a receipt from its first attempt.
-  await query("INSERT INTO delivery_jobs (id,event_key,payload,status,attempts) VALUES ($1,$2,$3,'retry',1)",[
-    '4a588ec1-f0ee-43b0-bd9f-c505e27d4180',legacyKey,seal(legacyMessage)
-  ]);
-  const historicalKey = createHash('sha256').update(legacyKey).digest('hex');
-  // Request bytes captured from the baseline sender, with no company association.
-  const historicalBody = 'ded12c384dad5d3994af3c9eeb178062ee3381547eab503dc8236808969810b9';
-  const previousMode = process.env.NODE_ENV;
-  Object.assign(process.env,{NODE_ENV:'production',RESEND_API_KEY:'fixture-only',EMAIL_FROM:'sender@example.invalid',EMAIL_DISPATCH_ENABLED:'1'});
-
-  const invitations: Array<{key:string|null; body:string}> = [];
-  const capture:typeof fetch = async (url,options) => {
-    assert.equal(url,'https://api.resend.com/emails');
-    const key = new Headers(options?.headers).get('Idempotency-Key');
-    const body = String(options?.body);
-    if (key === historicalKey) {
-      const digest = createHash('sha256').update(body).digest('hex');
-      return digest === historicalBody ? Response.json({id:'previously-accepted-receipt'}) : new Response('',{status:409});
-    }
-    invitations.push({key,body});
-    return invitations.length===1 ? new Response('',{status:503}) : Response.json({id:'new-invitation-receipt'});
-  };
-  try {
-    await Promise.all([runJobs(capture),runJobs(capture)]);
-    const legacy = (await query('SELECT status,provider_id,attempts FROM delivery_jobs WHERE event_key=$1',[legacyKey])).rows[0];
-    assert.deepEqual(legacy,{status:'provider_accepted',provider_id:'previously-accepted-receipt',attempts:2});
-    assert.equal(invitations.length,1);
-    const wire = JSON.parse(invitations[0].body);
-    const invite = await queued(recipient,'Your invitation');
-    const action = invite.text.slice(invite.text.lastIndexOf(' ')+1);
+test('signed 503 and lost responses replay exactly one managed key and body across restart and concurrent claims',async()=>{
+  await clearOutbox();
+  await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
+  const owner=await signup('dispatch-admin@example.test');
+  const company=await createCompany(owner,'Dispatch fixture');
+  const recipient='invited-worker@example.invalid';
+  await mutate(owner,company,{action:'invite',email:recipient,role:'employee'});
+  const invite=await queued(recipient,'Your invitation');
+  assert.equal(invite.templateOrigin,origin);
+  const invitationId=String((await query('SELECT id FROM invitations WHERE company_id=$1 AND email=$2',[company,recipient])).rows[0].id);
+  const event='invitation:'+invitationId;
+  const aws=await startAwsFixture({emailResponses:[503,'lost'],autoAccept:false});
+  await mockMail(aws,async()=>{
+    const dispatch:typeof fetch=async(input,init)=>{
+      const row=await state(event);
+      assert.equal(row.status,'processing');
+      assert.equal(row.managed_phase,'unknown');
+      assert.ok(row.managed_request && !row.managed_request.includes(recipient));
+      return fetch(input,init);
+    };
+    await Promise.all([runJobs(dispatch),runJobs(dispatch)]);
+    const first=await state(event);
+    assert.deepEqual([first.status,first.attempts,first.provider_id],['retry',1,null]);
+    assert.equal(aws.emailRequests.length,1);
+    assert.equal(aws.receipts.size,0);
+    const wire=JSON.parse(aws.emailRequests[0].body);
     assert.deepEqual(wire.to,[recipient]);
+    const action=invite.text.slice(invite.text.lastIndexOf(' ')+1);
     assert.match(wire.html,/Sign in or create an account with this email, verify it, then accept within 7 days/);
     assert.match(wire.text,/Sign in or create an account with this email, verify it, then accept within 7 days/);
     assert.ok(wire.html.includes(`href="${action}"`));
     assert.ok(wire.text.includes(action));
-    await query("UPDATE delivery_jobs SET next_at=now() WHERE status='retry'");
-    await runJobs(capture);
-    assert.equal(invitations.length,2);
-    assert.deepEqual(invitations[0],invitations[1]);
-  } finally {
-    Object.assign(process.env,{NODE_ENV:previousMode??'test',RESEND_API_KEY:'',EMAIL_FROM:'',EMAIL_DISPATCH_ENABLED:'0'});
-  }
+    await query('UPDATE companies SET name=$2 WHERE id=$1',[company,'Renamed company after first request']);
+    await due(first.id);
+    await workerRestart();
+    assert.equal((await state(event)).status,'retry');
+    assert.equal(aws.receipts.size,1,'Lost acknowledgement follows a saved job');
+    // Model stale processing after a worker crash, then race two new processes.
+    await query("UPDATE delivery_jobs SET status='processing',next_at=now()-interval '1 second' WHERE id=$1",[first.id]);
+    await Promise.all([workerRestart(),workerRestart()]);
+    const recovered=await state(event);
+    assert.deepEqual([recovered.status,recovered.attempts,recovered.provider_id],['queued',3,null]);
+    assert.equal(recovered.managed_request,first.managed_request);
+    assert.deepEqual(aws.emailRequests.map(r=>r.status),[503,'lost',200]);
+    assert.equal(new Set(aws.emailRequests.map(r=>r.key)).size,1);
+    assert.equal(new Set(aws.emailRequests.map(r=>r.body)).size,1);
+    const key=aws.emailRequests[0].key;
+    const firstProviderId=aws.submitToSes(key,{acknowledge:false,retryAt:Math.floor(Date.now()/1000)+120});
+    await due(first.id);
+    await runJobs();
+    assert.equal((await state(event)).status,'uncertain');
+    assert.equal(await transaction(c=>retryDelivery(c,first.id,company)),0);
+
+    // Model the separate backend behavior after the two-minute feedback window.
+    aws.submitToSes(key,{acknowledge:false});
+    aws.feedback(key,firstProviderId);
+    await due(first.id);
+    await workerRestart();
+    assert.equal(aws.inbox.length,2,'Two SES copies are possible despite one managed job');
+    assert.equal(aws.emailRequests.length,3,'Receipt polling never creates another POST');
+    assert.equal(aws.receiptReads.length,2);
+    const final=await state(event);
+    assert.deepEqual([final.status,final.provider_id,final.attempts],['provider_accepted',firstProviderId,3]);
+  });
+});
+
+test('definite HTTP 429 retries recover or hit the cap, and terminal receipt states remain distinct',async()=>{
+  await clearOutbox();
+  const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
+  const aws=await startAwsFixture({emailResponses:[429,202,429,429,429,429,429],autoAccept:false});
+  await mockMail(aws,async()=>{
+    const message={to:'throttled@claim.example.invalid',subject:'429 fixture',text:'Fictional receipt notice'};
+    await queueEmail(message,'recover-throttle',undefined,companyId);
+    await runJobs();
+    const recovering=await state('recover-throttle');
+    assert.deepEqual([recovering.status,recovering.managed_phase,recovering.attempts],['retry','prepared',1]);
+    assert.equal((await runJobs()).processed,0);
+    await due(recovering.id);await runJobs();
+    assert.equal((await state('recover-throttle')).status,'queued');
+    assert.equal(aws.emailRequests[0].key,aws.emailRequests[1].key);
+    assert.equal(aws.emailRequests[0].body,aws.emailRequests[1].body);
+    const id=aws.submitToSes(aws.emailRequests[0].key);
+    await due(recovering.id);await runJobs();
+    assert.equal((await state('recover-throttle')).provider_id,id);
+    await queueEmail(message,'cap-throttle',undefined,companyId);
+    for(let i=1;i<=5;i++){
+      await runJobs();
+      const capped=await state('cap-throttle');
+      assert.equal(capped.attempts,i);assert.equal(capped.status,i===5?'failed':'retry');
+      await due(capped.id);
+    }
+    const capped=await state('cap-throttle');
+    assert.equal(await transaction(c=>retryDelivery(c,capped.id,companyId)),0);
+    assert.equal((await runJobs()).processed,0);
+    assert.deepEqual(aws.emailRequests.map(r=>r.status),[429,202,429,429,429,429,429]);
+
+    for(const status of ['rejected','expired']){
+      await queueEmail(message,status,undefined,companyId);await runJobs();
+      const job=await state(status), key='claim-'+job.id;
+      aws.receipts.get(key).receipt={status,error_code:'MessageRejected'};
+      await due(job.id);await runJobs();
+      assert.equal((await state(status)).status,status);
+      assert.equal(await transaction(c=>retryDelivery(c,job.id,companyId)),0);
+    }
+    await queueEmail(message,'retry-control',undefined,companyId);
+    const manual=await state('retry-control');
+    await query("UPDATE delivery_jobs SET status='not_configured' WHERE id=$1",[manual.id]);
+    assert.equal(await transaction(c=>retryDelivery(c,manual.id,'00000000-0000-0000-0000-000000000000')),0);
+    assert.equal(await transaction(c=>retryDelivery(c,manual.id,companyId)),1);
+    const saved=process.env.JOB_TICK_SECRET;
+    try {
+      process.env.JOB_TICK_SECRET='short';assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick')));
+      process.env.JOB_TICK_SECRET='isolated-tick-secret-at-least-32-characters';
+      assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick',{headers:{authorization:'Bearer wrong'}})));
+      assert.doesNotThrow(()=>authenticateTick(new Request(origin+'/api/jobs/tick',{headers:{authorization:`Bearer ${process.env.JOB_TICK_SECRET}`}})));
+    } finally {if(saved===undefined)delete process.env.JOB_TICK_SECRET;else process.env.JOB_TICK_SECRET=saved;}
+  });
 });
 
 test('43-character base64url outbox key supports sign-up and encrypted verification mail',async()=>{

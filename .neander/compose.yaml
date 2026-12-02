@@ -17,6 +17,7 @@ secrets:
 x-neander:
   contract_version: 2
   managed_services:
+    # Managed email recovery supplies NEANDER_EMAIL_API_URL with the runtime AWS grant.
     web: [auth, email, scheduling]
   functions:
     claim-tick:
