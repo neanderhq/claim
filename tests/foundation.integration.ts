@@ -11,7 +11,7 @@ import { GET as settings, POST as update } from '../app/api/settings/route';
 import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
-import { unseal, queueEmail } from '../server/email';
+import { seal, unseal, queueEmail } from '../server/email';
 import { providerSend, runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
@@ -294,6 +294,68 @@ test('signed SES 503 stays uncertain while a separate 429 recovers through the d
       if(value===undefined)delete process.env[key];else process.env[key]=value;
     }
     await aws.close();
+  }
+});
+
+test('historical Resend retry replays its original body and new invitations keep their copy',async()=>{
+  await query('DELETE FROM auth_rate_limit');
+  await query('DELETE FROM request_limits');
+  await query('DELETE FROM delivery_attempts');
+  await query('DELETE FROM delivery_jobs');
+  const admin = await signup('dispatch-admin@example.test');
+  const companyId = await createCompany(admin,'Dispatch fixture');
+  const recipient = 'invited-worker@example.invalid';
+  await mutate(admin,companyId,{action:'invite',email:recipient,role:'employee'});
+  const {templateOrigin} = await queued(recipient,'Your invitation');
+  assert.equal(templateOrigin,origin);
+
+  const legacyKey = 'old-hash';
+  const legacyMessage = {
+    to:'recipient@example.invalid',
+    subject:'Claim report update',
+    text:'The report is available. Review the report: https://claim.example.invalid/claims?id=fictional-report'
+  };
+  // This encrypted retry predates the template marker. The provider has a receipt from its first attempt.
+  await query("INSERT INTO delivery_jobs (id,event_key,payload,status,attempts) VALUES ($1,$2,$3,'retry',1)",[
+    '4a588ec1-f0ee-43b0-bd9f-c505e27d4180',legacyKey,seal(legacyMessage)
+  ]);
+  const historicalKey = createHash('sha256').update(legacyKey).digest('hex');
+  // Request bytes captured from the baseline sender, with no company association.
+  const historicalBody = 'ded12c384dad5d3994af3c9eeb178062ee3381547eab503dc8236808969810b9';
+  const previousMode = process.env.NODE_ENV;
+  Object.assign(process.env,{NODE_ENV:'production',RESEND_API_KEY:'fixture-only',EMAIL_FROM:'sender@example.invalid',EMAIL_DISPATCH_ENABLED:'1'});
+
+  const invitations: Array<{key:string|null; body:string}> = [];
+  const capture:typeof fetch = async (url,options) => {
+    assert.equal(url,'https://api.resend.com/emails');
+    const key = new Headers(options?.headers).get('Idempotency-Key');
+    const body = String(options?.body);
+    if (key === historicalKey) {
+      const digest = createHash('sha256').update(body).digest('hex');
+      return digest === historicalBody ? Response.json({id:'previously-accepted-receipt'}) : new Response('',{status:409});
+    }
+    invitations.push({key,body});
+    return invitations.length===1 ? new Response('',{status:503}) : Response.json({id:'new-invitation-receipt'});
+  };
+  try {
+    await Promise.all([runJobs(capture),runJobs(capture)]);
+    const legacy = (await query('SELECT status,provider_id,attempts FROM delivery_jobs WHERE event_key=$1',[legacyKey])).rows[0];
+    assert.deepEqual(legacy,{status:'provider_accepted',provider_id:'previously-accepted-receipt',attempts:2});
+    assert.equal(invitations.length,1);
+    const wire = JSON.parse(invitations[0].body);
+    const invite = await queued(recipient,'Your invitation');
+    const action = invite.text.slice(invite.text.lastIndexOf(' ')+1);
+    assert.deepEqual(wire.to,[recipient]);
+    assert.match(wire.html,/Sign in or create an account with this email, verify it, then accept within 7 days/);
+    assert.match(wire.text,/Sign in or create an account with this email, verify it, then accept within 7 days/);
+    assert.ok(wire.html.includes(`href="${action}"`));
+    assert.ok(wire.text.includes(action));
+    await query("UPDATE delivery_jobs SET next_at=now() WHERE status='retry'");
+    await runJobs(capture);
+    assert.equal(invitations.length,2);
+    assert.deepEqual(invitations[0],invitations[1]);
+  } finally {
+    Object.assign(process.env,{NODE_ENV:previousMode??'test',RESEND_API_KEY:'',EMAIL_FROM:'',EMAIL_DISPATCH_ENABLED:'0'});
   }
 });
 
