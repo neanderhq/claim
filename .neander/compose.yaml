@@ -32,6 +32,7 @@ x-neander:
     service: web
     port: 8080
     root_probe: /api/health
+    startup_probe: /ready
   environment:
   - service: web
     name: DATABASE_URL
