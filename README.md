@@ -58,7 +58,7 @@ The test runner creates and removes only its own `claim_test_*` database on the 
 
 ## Transactional email and background work
 
-Claim uses the Neander-provisioned managed email API and AWS runtime credentials. Its schedule sends pending mail to Neander's queue, reads delivery receipts, creates reminders and processes receipts. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. A scan that exceeds the scheduled time budget can run for up to 60 seconds through the authorized Retry local extraction action. Manual entry remains available. Claim excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
+Claim uses the Neander-provisioned managed email API and AWS runtime credentials. Its mail schedule sends pending mail to Neander's queue, reads delivery receipts and creates reminders. A separate schedule processes one receipt per callback with a 60-second extraction limit. Authorized foreground retry and manual entry remain available. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. Claim excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
 
 ## License
 

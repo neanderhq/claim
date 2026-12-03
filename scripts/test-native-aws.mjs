@@ -81,6 +81,7 @@ export async function startAwsFixture({ emailResponses = [], autoAccept = true }
     NEANDER_EMAIL_API_URL:url,CLAIM_AWS_FIXTURE_ENDPOINT:url,
     AWS_SCHEDULER_GROUP:'claim-fixture',AWS_SCHEDULER_EXECUTION_ROLE_ARN:'arn:aws:iam::000000000000:role/claim-fixture',
     CLAIM_TICK_FUNCTION_ARN:'arn:aws:lambda:us-east-1:000000000000:function:claim-fixture-tick',
+    CLAIM_OCR_FUNCTION_ARN:'arn:aws:lambda:us-east-1:000000000000:function:claim-fixture-ocr',
   };
   return {inbox,emailRequests,receiptReads,receipts,submitToSes,feedback,schedules,environment,
     containerEnvironment:{...environment,CLAIM_AWS_FIXTURE_ENDPOINT:containerUrl,NEANDER_EMAIL_API_URL:containerUrl},

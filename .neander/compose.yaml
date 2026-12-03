@@ -28,6 +28,15 @@ x-neander:
         CLAIM_TICK_URL:
           binding: public_origin
           path: /api/jobs/tick
+    claim-ocr:
+      source: lambda-ocr
+      runtime: nodejs22.x
+      handler: claim-ocr.handler
+      timeout_seconds: 75
+      environment:
+        CLAIM_OCR_URL:
+          binding: public_origin
+          path: /api/jobs/ocr
   ingress:
     service: web
     port: 8080
@@ -80,6 +89,13 @@ x-neander:
     provider: Neander
     binding: function_arn
     resource: claim-tick
+  - service: web
+    name: CLAIM_OCR_FUNCTION_ARN
+    required: true
+    source: provisioned
+    provider: Neander
+    binding: function_arn
+    resource: claim-ocr
   - service: web
     name: DATABASE_SSL
     required: false

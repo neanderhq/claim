@@ -230,9 +230,9 @@ export async function runTick() {
 export async function runManagedTick() {
   // Independent bounded batches fit within the function callback window.
   // Database claims and leases deduplicate work across overlapping invocations.
-  const [due,ocr,...delivery]=await Promise.all([
-    queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
+  const [due,...delivery]=await Promise.all([
+    queueDueReminders(20),
     ...Array.from({length:4},()=>runJobs(undefined,2)),
   ]);
-  return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
+  return {...due,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }
