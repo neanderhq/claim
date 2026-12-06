@@ -57,7 +57,7 @@ function rewrite(table:Table,row:RecoveryRow,newCompany:string,m:Record<string,M
  }
  if(table==='export_batches'&&Array.isArray(v.report_revision_ids))v.report_revision_ids=(v.report_revision_ids as unknown[]).map(value=>{const revision=object(value);if('reportId'in revision)revision.reportId=mapped(m,'expense_reports',revision.reportId);if('revisionId'in revision)revision.revisionId=mapped(m,'report_revisions',revision.revisionId);return revision;});
  if(table==='report_audit_links'||table==='foundation_audit'){const mapId=(value:unknown)=>{for(const byTable of Object.values(m))if(byTable.has(String(value)))return byTable.get(String(value));return value;};if(table==='foundation_audit'&&typeof v.target==='string')v.target=mapId(v.target);if(table==='report_audit_links'&&typeof v.detail==='string')v.detail=v.detail.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi,id=>String(mapId(id)));}
- if(table==='delivery_jobs'){v.status='cancelled';v.event_key=`restored:${newCompany}:${v.id}`;}
+ if(table==='delivery_jobs'){v.status='cancelled';v.event_key=`restored:${newCompany}:${v.id}`;v.managed_request=null;v.managed_phase=null;}
  return v;
 }
 async function insertRow(c:PoolClient,table:Table,row:RecoveryRow,restorerId:string,columnCache:Map<Table,Set<string>>){

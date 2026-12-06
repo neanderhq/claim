@@ -6,7 +6,7 @@ description: |
 
   Claim is an expense-management application with personal reports, original receipt attachments, local OCR and assigned manager/finance approvals. Record exact currency amounts, retain the exchange rates used, request corrections and export immutable CSV/PDF batches.
 
-  Start with a fictional studio, six teammates and useful sample expense reports, including image and PDF receipts. PostgreSQL migrations and generated credentials initialize a fresh project. Optional email and reliable external scheduling require the owner's configuration; no provider account, delivery login or live expense data is included.
+  Create a company, configure its expense policy and invite your team. Neander provides account identity, transactional email and scheduled processing. A separate fictional studio fixture includes six teammates and sample expense reports for verification and demonstrations.
 category: Expense Management
 best_for: Teams collecting employee expenses and reviewing reimbursement evidence
 features:
@@ -17,9 +17,9 @@ features:
   - Immutable CSV/PDF export batches and signed backup restoration
 included:
   - Claim application and responsive expense workspace
-  - PostgreSQL migrations and session authentication
+  - PostgreSQL migrations and Neander-managed identity
   - Fictional teammates, expense reports and receipt bytes
-  - Local setup and optional email/scheduler configuration guides
+  - Neander-managed transactional email and scheduled jobs
 thumbnail: .neander/thumbnail.png
 screenshots:
   - .neander/screenshots/review.png
@@ -31,4 +31,4 @@ commands:
   test: [pnpm, run, test]
   verify: [pnpm, run, test:template]
 seed:
-  command: [pnpm, run, db:seed:template]
+  command: [pnpm, run, db:seed:template, --initial-publish]
