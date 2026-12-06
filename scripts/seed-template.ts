@@ -51,5 +51,24 @@ export async function seedTemplate(client:Client,password:string|undefined){
  await client.query("INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,'template.initialized','claim-template-v1')",[fixtureId('initialized'),companyId,people[0].id]);
  return 'initialized';
 }
-async function main(){if(!process.env.DATABASE_URL)throw new Error('DATABASE_URL is required.');const client=new Client({connectionString:process.env.DATABASE_URL});await client.connect();try{await client.query('BEGIN');const result=await seedTemplate(client,process.env.DEMO_PASSWORD);await client.query('COMMIT');console.info('Claim template: '+result);}catch(error){await client.query('ROLLBACK');throw error;}finally{await client.end();}}
+async function main(){
+ if(!process.env.DATABASE_URL)throw new Error('DATABASE_URL is required.');
+ const database=new URL(process.env.DATABASE_URL);
+ const verification=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL===database.href&&['127.0.0.1','localhost','[::1]'].includes(database.hostname);
+ if(process.argv.includes('--initial-publish')&&process.env.CLAIM_SAMPLE_DATA!=='1'&&!verification){
+   console.info('Claim template: ready for company setup after migrations');
+   return;
+ }
+ const client=new Client({connectionString:database.href});
+ await client.connect();
+ try {
+   await client.query('BEGIN');
+   const result=await seedTemplate(client,process.env.DEMO_PASSWORD);
+   await client.query('COMMIT');
+   console.info('Claim template: '+result);
+ } catch(error) {
+   await client.query('ROLLBACK');
+   throw error;
+ } finally { await client.end(); }
+}
 if(process.argv[1]===fileURLToPath(import.meta.url))main().catch(()=>{console.error('Claim template initialization failed; no changes committed. Check generated credentials and migrations.');process.exitCode=1;});

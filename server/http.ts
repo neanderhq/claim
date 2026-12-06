@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { auth } from './auth';
+import { getSession } from './auth';
 import { appOrigin } from './config';
 import { query } from '../db/client';
 export class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
@@ -12,7 +12,7 @@ export async function limit(key: string, max = 60) {
   if (Number(result.rows[0].count) > max) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
 }
 export async function identity(request: Request) {
-  const session = await auth().api.getSession({ headers: request.headers });
+  const session = await getSession(request);
   if (!session) throw new HttpError(401, 'Sign in to Claim to continue.');
   return session;
 }

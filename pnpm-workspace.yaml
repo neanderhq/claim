@@ -1,4 +1,15 @@
+allowBuilds:
+  '@firebase/util': false
+  protobufjs: false
+  re2: false
 # CI and publishing install without dependency lifecycle scripts.
 overrides:
+  cross-spawn: "7.1.2"
   source-map-js: '1.2.2'
   esbuild: '0.28.2'
+  'firebase-tools>@google-cloud/pubsub': '6.4.1'
+  'gaxios>uuid@<11.1.1': '11.1.1'
+  'glob@>=9.0.0 <14.0.6': '14.0.6'
+  'minimatch@>=7.0.0 <11.0.1': '11.0.1'
+  'firebase-tools>tar': '8.0.4'
+  'node-gyp>tar': '8.0.4'
