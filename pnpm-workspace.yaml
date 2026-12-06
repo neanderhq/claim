@@ -4,6 +4,7 @@ allowBuilds:
   re2: false
 # CI and publishing install without dependency lifecycle scripts.
 overrides:
+  "minimatch@>=11.0.6 <11.0.10": "11.0.10"
   cross-spawn: "7.1.2"
   source-map-js: '1.2.2'
   esbuild: '0.28.2'
