@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { getPool, query } from '../db/client';
@@ -49,6 +49,7 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await me(request('/api/me'))).status,401);
   assert.equal((await setup(request('/api/setup',{name:'Wrong',currency:'EUR',setupKey:'wrong'},adminCookie))).status,403);
   assert.equal((await setup(request('/api/setup',{},adminCookie,'',{Origin:'https://attacker.test'}))).status,403);
+  for(let i=0;i<6;i++)assert.equal((await setup(request('/api/setup',{}))).status,401);
   const companyA=await createCompany(adminCookie,'Company A'),companyB=await createCompany(otherCookie,'Company B');
   const a=await snapshot(adminCookie,companyA),b=await snapshot(otherCookie,companyB);
   assert.equal(a.people.length,1);assert.equal(b.people.length,1);
@@ -161,8 +162,28 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const unknown=await auth('request-password-reset',{email:'absent@example.test'});const known=await auth('request-password-reset',{email});assert.deepEqual(await unknown.json(),await known.json());
   assert.equal((await auth('request-password-reset',{email,redirectTo:'https://evil.test'})).status,403);
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
-  const attempts=[];for(let i=0;i<7;i++)attempts.push((await auth('sign-in/email',{email,password:'incorrect-password-12345'})).status);
-  assert.ok(attempts.includes(429),'Authentication rate limiting must reject excess attempts');
+  const saved=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  const secret=randomBytes(32).toString('hex');
+  process.env.CLAIM_EDGE_REQUESTER_SECRET=secret;
+  const requesterA=randomBytes(32).toString('hex'),requesterB=randomBytes(32).toString('hex');
+  const from=(requester:string,action:string,body:unknown)=>{
+    const signal=`${Math.floor(Date.now()/1000)}.${requester}`;
+    const signature=createHmac('sha256',secret).update(signal).digest('hex');
+    return authPOST(request('/api/auth/'+action,body,'','',{'x-claim-edge-requester':`${signal}.${signature}`}));
+  };
+  try {
+    assert.equal((await auth('sign-in/email',{email})).status,403);
+    for(let i=0;i<5;i++)assert.equal((await from(requesterA,'sign-in/email',{email})).status,401);
+    assert.equal((await from(requesterA,'sign-in/email',{email})).status,429);
+    assert.equal((await from(requesterB,'sign-in/email',{email})).status,401);
+
+    for(let i=0;i<3;i++)assert.equal((await from(requesterA,'request-password-reset',{email})).status,200);
+    assert.equal((await from(requesterA,'request-password-reset',{email})).status,429);
+    assert.equal((await from(requesterB,'request-password-reset',{email})).status,200);
+  } finally {
+    if(saved===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+    else process.env.CLAIM_EDGE_REQUESTER_SECRET=saved;
+  }
 });
 
 async function clearOutbox() {

@@ -16,9 +16,10 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
 export async function bootstrap(request: Request) {
   sameOrigin(request);
-  // Global durable limit does not trust spoofable proxy/IP headers.
-  await limit('company-bootstrap', 5);
-  const session = await identity(request), body = await jsonBody(request);
+  const session = await identity(request);
+  await limit(`company-bootstrap:${session.user.id}`,5);
+  await limit('company-bootstrap',60);
+  const body = await jsonBody(request);
   const expected = process.env.COMPANY_SETUP_KEY;
   if (!expected || expected.length < 32) throw new HttpError(503,'Company setup has not been configured.');
   const supplied = typeof body.setupKey === 'string' ? body.setupKey : '';

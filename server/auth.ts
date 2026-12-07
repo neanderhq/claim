@@ -1,11 +1,11 @@
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
-import { HttpError } from './http';
+import { HttpError, limit, takeLimit } from './http';
 import { nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
 
@@ -16,6 +16,25 @@ const tokenAge=60*60*1000;
 type Profile={id:string;name:string;email:string;email_verified:boolean;uid:string|null;legacy_password:string|null};
 const digest=(value:string)=>createHash('sha256').update(value).digest('base64url');
 const wireUser=(p:Profile)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
+const publicLimits=new Map([
+  ['sign-in/email',5], ['sign-up/email',5], ['request-password-reset',3], ['reset-password',40],
+]);
+const sessionActions=new Set(['send-verification-email','sign-out','revoke-session','change-password']);
+
+function edgeRequester(request:Request) {
+  const secret=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  if(!secret)return;
+  if(secret.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
+  const invalidSignal=new HttpError(403,'Open Claim from its configured address and try again.');
+  // The edge overwrites this header with a stable requester ID and an epoch-second timestamp signed with a dedicated key.
+  const signal=request.headers.get('x-claim-edge-requester')?.match(/^(\d{10})\.([a-f0-9]{64})\.([a-f0-9]{64})$/);
+  if(!signal)throw invalidSignal;
+  const [,timestamp,requester,signature]=signal;
+  if(Math.abs(Date.now()-Number(timestamp)*1000)>60_000)throw invalidSignal;
+  const expected=createHmac('sha256',secret).update(`${timestamp}.${requester}`).digest();
+  if(!timingSafeEqual(expected,Buffer.from(signature,'hex')))throw invalidSignal;
+  return requester;
+}
 
 function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Claim account.');}
 function validPassword(value:unknown) {
@@ -138,6 +157,12 @@ export async function authGet(request:Request) {
 }
 
 export async function authPost(request:Request,action:string,body:Record<string,unknown>) {
+  const max=publicLimits.get(action);
+  if(max!==undefined) {
+    const requester=edgeRequester(request);
+    if(requester)await limit(`auth:requester:${action}:${requester}`,max);
+    await limit(`auth:public:${action}`,400);
+  }
   if(action==='sign-up/email'||action==='sign-in/email') {
     const email=validEmail(body.email);
     const password=action==='sign-up/email'?validPassword(body.password):typeof body.password==='string'?body.password:'';
@@ -192,7 +217,8 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const email=validEmail(body.email);
     await transaction(async client=>{
       const p=await profile(email,client);
-      if(p)await issueLink(client,p,'reset-password','/reset-password');
+      // A mailbox cooldown limits new mail while leaving issued links usable.
+      if(p&&await takeLimit(`auth:recovery-mail:${p.id}`,3,client))await issueLink(client,p,'reset-password','/reset-password');
     });
     return Response.json({success:true});
   }
@@ -216,6 +242,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
   }
   const session=await getSession(request);
   if(!session)throw new HttpError(401,'Sign in to continue.');
+  if(sessionActions.has(action))await limit(`auth:session:${action}:${session.user.id}`,40);
   if(action==='send-verification-email') {
     const next=redirectPath(body.callbackURL,'/account');
     if(validEmail(body.email)!==session.user.email.toLowerCase())throw new HttpError(403,'Request verification for your own email address.');
