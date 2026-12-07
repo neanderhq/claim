@@ -9,6 +9,7 @@ import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
+import { reportVisibility } from './report-visibility';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
 type Job = {
@@ -67,7 +68,27 @@ async function eligibleEmail(job: Job, message: Message) {
       return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
     });
   }
-  if (!job.event_key.startsWith('invitation:')) return true;
+  const reminder = job.event_key.startsWith('report-due:');
+  if (message.report) {
+    const {id, recipientId, approvalId, role} = message.report;
+    return transaction(async c => Boolean((await c.query(`
+      SELECT 1 FROM expense_reports r
+      JOIN memberships m ON m.company_id=r.company_id AND m.id=$3
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE r.company_id=$1 AND r.id=$2 AND m.active AND lower(u.email)=lower($4)
+        AND ${reportVisibility('m.id','m.role')}
+        AND ($5::text IS NULL OR m.role=$5)
+        AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
+          SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
+            AND ap.approver_id=m.id AND ap.revision=r.revision AND ap.decision='pending'
+            AND m.role IN ('admin',ap.stage) AND ($6::uuid IS NULL OR ap.id=$6)
+        ))
+    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder])).rowCount));
+  }
+  if (!job.event_key.startsWith('invitation:')) {
+    // Old report jobs lack a trustworthy recipient binding.
+    return !/^(report-due|report-comment|approval|decision):/.test(job.event_key) && !message.text.includes('/claims?id=');
+  }
   return transaction(async c => Boolean((await c.query(
     "SELECT i.id FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by WHERE i.id=$1 AND i.company_id=$2 AND i.email=$3 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>now() AND m.active AND m.role='admin'",
     [job.event_key.slice(11),job.company_id,message.to],
@@ -80,7 +101,12 @@ async function deliver(job: Job, transport: typeof fetch) {
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
   if (message && !await eligibleEmail(job,message)) {
-    if (!mayHaveSubmitted) return {status:'cancelled',detail:'Account or invitation link is no longer eligible'};
+    if (!mayHaveSubmitted) return {
+      status:'cancelled',
+      detail:message.accountId || job.event_key.startsWith('invitation:')
+        ? 'Account or invitation link is no longer eligible'
+        : 'Report recipient is no longer eligible',
+    };
     lookup = true;
   }
   if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
@@ -213,9 +239,9 @@ async function queueDueReminders(max:number) {
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query('INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING report_id',[report.company_id,report.id,report.due_date,threshold]);if(!inserted.rowCount)continue;
-      const recipients=(await client.query("SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$3 AND decision='pending'))",[report.company_id,report.owner_id,report.id])).rows;
+      const recipients=(await client.query("SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$3 AND decision='pending'))",[report.company_id,report.owner_id,report.id])).rows;
       const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
-      for(const recipient of recipients){const email=String(recipient.email);await queueEmail({to:email,subject:`Claim report due date reminder · ${report.title}`,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-due:${report.id}:${report.due_date}:${threshold}:${email}`,client,report.company_id);queued++;}
+      for(const recipient of recipients){const email=String(recipient.email);await queueEmail({report:{id:report.id,recipientId:recipient.id},to:email,subject:`Claim report due date reminder · ${report.title}`,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-due:${report.id}:${report.due_date}:${threshold}:${email}`,client,report.company_id);queued++;}
     }
     return {queued};
   });

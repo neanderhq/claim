@@ -12,7 +12,7 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
-import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, runTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
@@ -219,6 +219,35 @@ test('durable queue preserves role/link checks, transaction rollback and legacy 
   await runJobs();
   for(const event of ['expired-account-link','used-account-link'])assert.equal((await state(event)).status,'cancelled');
   assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick')));
+});
+
+test('queued report reminders submit only for recipients who retain access',async()=>{
+  await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
+  const ownerEmail='reminder-owner@example.invalid',reviewerEmail='reminder-reviewer@example.invalid';
+  const ownerCookie=await signup(ownerEmail);
+  await signup(reviewerEmail);
+  const company=await createCompany(ownerCookie,'Reminder fixture');
+  const owner=(await snapshot(ownerCookie,company)).people[0].id;
+  const reviewer=randomUUID(),report=randomUUID();
+  await query("INSERT INTO memberships(id,company_id,user_id,role) SELECT $1,$2,id,'manager' FROM auth_user WHERE email=$3",[reviewer,company,reviewerEmail]);
+  await query("INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date) VALUES($1,$2,$3,'Monthly expenses','EUR','submitted',1,current_date)",[report,company,owner]);
+  await query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,1,'manager',$4)",[randomUUID(),company,report,reviewer]);
+  await clearOutbox();
+  await runTick();
+  const jobs=(await query<{event_key:string;status:string;payload:string}>('SELECT event_key,status,payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-due:${report}:%`])).rows;
+  assert.deepEqual(jobs.map(job=>unseal(job.payload).to).sort(),[ownerEmail,reviewerEmail]);
+  assert.ok(jobs.every(job=>job.status==='pending'));
+  await query('UPDATE memberships SET active=false WHERE id=$1 AND company_id=$2',[reviewer,company]);
+
+  const aws=await startAwsFixture();
+  await mockMail(aws,async()=>{
+    await runJobs();
+    const denied=await state(jobs.find(job=>unseal(job.payload).to===reviewerEmail)!.event_key);
+    const allowed=await state(jobs.find(job=>unseal(job.payload).to===ownerEmail)!.event_key);
+    assert.deepEqual([denied.status,denied.attempts],['cancelled',0]);
+    assert.equal(allowed.status,'provider_accepted');
+    assert.deepEqual(aws.emailRequests.map(request=>request.recipients),[[ownerEmail]]);
+  });
 });
 
 test('signed 503 and lost responses replay exactly one managed key and body across restart and concurrent claims',async()=>{
