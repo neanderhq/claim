@@ -147,23 +147,38 @@ export async function authPost(request:Request,action:string,body:Record<string,
       let p=await profile(email,client);
       if(action==='sign-up/email') {
         const next=redirectPath(body.callbackURL,'/account');
-        if(p)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
         const name=typeof body.name==='string'?body.name.trim().slice(0,120):'';
         if(!name)throw new HttpError(400,'Enter your name.');
         const signupKey=process.env.BETTER_AUTH_SECRET;
         if(!signupKey||signupKey.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
+        const accepted=Response.json({success:true});
+        if(p) {
+          await issueLink(client,p,'reset-password','/reset-password');
+          return accepted;
+        }
         const uid='claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
         const prior=await nativeUser(email);
         if(prior) {
-          if(prior.uid!==uid||(await passwordSignIn(email,password)).uid!==uid)throw failedCredentials();
+          if(prior.uid!==uid)return accepted;
+          try {
+            if((await passwordSignIn(email,password)).uid!==uid)return accepted;
+          } catch(error) {
+            if(error instanceof HttpError&&(error.status===401||error.status===429))return accepted;
+            throw error;
+          }
         } else {
-          await tenantAuth().createUser({uid,email,password,displayName:name});
+          try {
+            await tenantAuth().createUser({uid,email,password,displayName:name});
+          } catch(error) {
+            if((error as {code?:string}).code==='auth/email-already-exists')return accepted;
+            throw error;
+          }
         }
         const id=randomUUID();
         await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,false)',[id,name,email]);
         await linkProfile(client,id,uid);
-        p={id,name,email,uid,email_verified:false,legacy_password:null};
-        await issueLink(client,p,'verify-email',next);
+        await issueLink(client,{id,name,email,uid,email_verified:false,legacy_password:null},'verify-email',next);
+        return accepted;
       } else {
         if(!p)throw failedCredentials();
         if(!p.uid) {

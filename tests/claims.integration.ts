@@ -50,7 +50,10 @@ before(async()=>{
  for(const [key,role,tenant] of [['owner','employee',company],['peer','employee',company],['manager','manager',company],['unassigned','manager',company],['finance','finance',company],['financePeer','finance',company],['admin','admin',company],['adminPeer','admin',company],['foreign','finance',second],['foreignAdmin','admin',second]]){
   // Each fixture identity is an independent onboarding event, not a burst test.
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const response=await authPOST(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:`batch-b-${key}@example.test`,name:`B ${key}`,password:'Synthetic-claims-password-123'})}));
+  const credentials={email:`batch-b-${key}@example.test`,password:randomUUID()};
+  const auth=(action:string,body:unknown)=>authPOST(new Request(`${origin}/api/auth/${action}`,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify(body)}));
+  await result(await auth('sign-up/email',{...credentials,name:`B ${key}`}));
+  const response=await auth('sign-in/email',credentials);
   const cookie=response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; '),body=await result(response);
   const id=key==='financePeer'?'ffffffff-ffff-4fff-8fff-ffffffffffff':randomUUID();people[key]={id,userId:body.user.id,cookie,company:tenant};await query('UPDATE auth_user SET email_verified=true WHERE id=$1',[body.user.id]);await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,body.user.id,role]);
  }

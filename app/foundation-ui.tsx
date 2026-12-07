@@ -41,7 +41,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     try {
       const destination=safeNextPath(new URLSearchParams(window.location.search).get('next'))||nextPath;
       if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
-      if (mode==='sign-up') { await api('/api/auth/sign-up/email',{ ...body,callbackURL:window.location.origin+(destination||'/account') }); router.push(destination || '/'); }
+      if (mode==='sign-up') { await api('/api/auth/sign-up/email',{ ...body,callbackURL:window.location.origin+(destination||'/account') }); setMessage('Check your email for instructions to continue with Claim.'); }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox.'); }
       if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
       if (mode==='invitation') { const result=await api('/api/invitations/accept',{token:new URLSearchParams(window.location.search).get('token')}); localStorage.setItem('claim-company',result.companyId); router.push('/'); }

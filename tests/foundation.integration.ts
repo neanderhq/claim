@@ -19,7 +19,7 @@ const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
 function cookies(response:Response) {return response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');}
 async function auth(path:string,body?:unknown,cookie='') {return (body===undefined?authGET:authPOST)(request('/api/auth/'+path,body,cookie));}
-async function signup(email:string) {const response=await auth('sign-up/email',{email,name:email.split('@')[0],password});assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return cookies(response);}
+async function signup(email:string) {const response=await auth('sign-up/email',{email,name:email.split('@')[0],password});assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return signin(email);}
 async function signin(email:string,pass=password) {const response=await auth('sign-in/email',{email,password:pass});assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return cookies(response);}
 async function createCompany(cookie:string,name:string) {const response=await setup(request('/api/setup',{name,currency:'EUR',setupKey:process.env.COMPANY_SETUP_KEY,receiptThresholdMinor:'1000'},cookie));assert.equal(response.status,201,JSON.stringify(await response.clone().json()));return (await response.json()).companyId as string;}
 async function snapshot(cookie:string,company:string) {const response=await settings(request('/api/settings',undefined,cookie,company));assert.equal(response.status,200);return response.json();}
@@ -123,6 +123,18 @@ test('empty-install migrations, real authentication, company administration and 
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409]);
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
+});
+test('signup acknowledges new and registered addresses uniformly',async()=>{
+  const email='signup-response@example.test',body={email,name:'Signup fixture',password};
+  const fresh=await auth('sign-up/email',body);
+  const existing=await auth('sign-up/email',body);
+  for(const response of [fresh,existing]) {
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{success:true});
+    assert.equal(response.headers.get('set-cookie'),null);
+  }
+  assert.equal((await queued(email,'Verify')).verification,true);
+  assert.ok((await queued(email,'Reset')).resetIdentifier);
 });
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
