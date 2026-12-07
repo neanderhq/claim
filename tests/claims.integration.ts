@@ -358,6 +358,42 @@ test('three 9.9 MB receipts are backed up once each and restore under the size l
  const backedUp=performance.now(),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));console.log(`Large receipt backup+restore: ${backupBytes.length} bytes, ${(performance.now()-started).toFixed(0)} ms total; backup ${(backedUp-started).toFixed(0)} ms`);
 });
 
+test('the company receipt allowance includes retained originals and concurrent uploads', async () => {
+ const who = 'foreignAdmin';
+ const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).png().toBuffer();
+ const hash = createHash('sha256').update(bytes).digest('hex');
+ const fields = { categoryId: '', costCenterId: '', currency: 'CAD' };
+ const report = await create(who);
+ const retained = await add(report, fields, who);
+ const retainedLine = retained.lines[0].id;
+ await mutate({ action: 'remove_line', reportId: report, version: retained.report.version, lineId: retainedLine }, who);
+ const first = await add(report, fields, who);
+ const otherReport = await create(who);
+ const other = await add(otherReport, fields, who);
+
+ await query(`
+   INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'retained.png','image/png',$3,$4,$5,$6
+   FROM generate_series(1, 999 - (SELECT count(*)::int FROM receipts WHERE company_id=$1))
+ `, [second, retainedLine, bytes.length, hash, bytes, people[who].userId]);
+ const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
+   SELECT count(*)::int AS receipts, sum(octet_length(original))::int AS bytes,
+          (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
+   FROM receipts WHERE company_id=$1
+ `, [second])).rows[0];
+ const before = await usage();
+ assert.equal(before.receipts, 999);
+ const uploads = await Promise.all([
+  uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'first.png', who),
+  uploadBytes(otherReport, other.lines[0].id, bytes, 'image/png', 'second.png', who),
+ ]);
+ assert.deepEqual(uploads.map(response => response.status).sort(), [201, 413]);
+ const full = { receipts: 1000, bytes: before.bytes + bytes.length, jobs: before.jobs + 1 };
+ assert.deepEqual(await usage(), full);
+ await result(await uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'next.png', who), 413);
+ assert.deepEqual(await usage(), full);
+});
+
 test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async()=>{
  const configuredDatabase=process.env.DATABASE_URL;try{process.env.DATABASE_URL='postgresql://example.invalid/not_safe';await assert.rejects(seedSyntheticCompany(),/Refusing synthetic seed/);}finally{if(configuredDatabase===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=configuredDatabase;}const synthetic=await seedSyntheticCompany(),scaleCompany=synthetic.company,reportIds=synthetic.reportIds,scaleAdmin=synthetic.actors[0],scaleManager=synthetic.actors[1],scaleFinance=synthetic.actors[9];await query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[randomUUID(),scaleCompany,reportIds[1],scaleManager.id,'Synthetic manager review comment.']);
  for(const [key,actor] of [['syntheticAdmin',scaleAdmin],['syntheticManager',scaleManager],['syntheticFinance',scaleFinance],['syntheticFinancePeer',synthetic.actors[10]]] as const)people[key]={id:actor.id,userId:actor.userId,cookie:actor.cookie,company:scaleCompany};
