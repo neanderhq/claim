@@ -1,8 +1,8 @@
-import { authGet, authPost } from '../../../../server/auth';
+import { authGet, authPost, withPublicIdentity } from '../../../../server/auth';
 import { handle, sameOrigin, limit, jsonBody } from '../../../../server/http';
 export const dynamic = 'force-dynamic';
-export function GET(request: Request) { return handle(() => authGet(request)); }
-export function POST(request: Request) { return handle(async () => {
+export function GET(request: Request) { return handle(() => withPublicIdentity(() => authGet(request))); }
+export function POST(request: Request) { return handle(() => withPublicIdentity(async () => {
   sameOrigin(request);
   const body = await jsonBody(request);
   const path = new URL(request.url).pathname;
@@ -10,4 +10,4 @@ export function POST(request: Request) { return handle(async () => {
   await limit(`auth:${path}`,400);
   await limit(`auth:${path}:${email}`,path.endsWith('/request-password-reset')?3:path.endsWith('/sign-in/email')||path.endsWith('/sign-up/email')?5:40);
   return authPost(request,path.replace('/api/auth/',''),body);
-}); }
+})); }

@@ -1,5 +1,6 @@
 import { canRetryDelivery, emailConfigured, retryDelivery } from './automation';
 import { markMailboxVerified } from './auth';
+import { tenantAuth } from './managed-auth';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
@@ -135,15 +136,19 @@ export async function acceptInvitation(request: Request) {
   sameOrigin(request);
   const session = await identity(request); await limit(`invite:${session.user.id}`,10);
   const body = await jsonBody(request), token = text(body.token,'Invitation token',128);
+  const tokenHash=hash(token);
+  const email=session.user.email.toLowerCase();
+  const pending=await query(`SELECT company_id FROM invitations WHERE token_hash=$1 AND email=$2
+    AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL`,[tokenHash,email]);
+  const companyId=pending.rows[0]?.company_id;
+  if(!companyId)throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
+  if(!session.user.emailVerified)await tenantAuth().updateUser(session.uid,{emailVerified:true});
   return transaction(async client => {
-    const found = await client.query('SELECT company_id FROM invitations WHERE token_hash=$1',[hash(token)]);
-    if (!found.rowCount) throw new HttpError(400,'Invitation is invalid or expired.');
-    const companyId = found.rows[0].company_id;
     await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyId]);
-    const result = await client.query('SELECT * FROM invitations WHERE token_hash=$1 AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL FOR UPDATE',[hash(token)]);
+    const result = await client.query('SELECT * FROM invitations WHERE token_hash=$1 AND email=$2 AND company_id=$3 AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL FOR UPDATE',[tokenHash,email,companyId]);
     const invite = result.rows[0];
-    if (!invite || invite.email !== session.user.email.toLowerCase()) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
-    if (!session.user.emailVerified) await markMailboxVerified(client,session.user.id,session.uid);
+    if (!invite) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
+    if (!session.user.emailVerified) await markMailboxVerified(client,session.user.id);
     const existing = await client.query('SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2',[companyId,session.user.id]);
     if (existing.rowCount) throw new HttpError(409,'You already belong to this company.');
     const id = randomUUID();

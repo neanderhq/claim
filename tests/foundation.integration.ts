@@ -3,6 +3,8 @@ import { test, after } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { tenantAuth } from '../server/managed-auth';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -123,6 +125,38 @@ test('empty-install migrations, real authentication, company administration and 
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409]);
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
+});
+test('pending identity enrollment leaves database connections available and links a profile once',async t=>{
+  const adminCookie=await signin('admin@example.test');
+  const email='enrollment@example.test', otherEmail='other-enrollment@example.test';
+  const provider=tenantAuth();
+  const lookup=provider.getUserByEmail.bind(provider);
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let pending=0;
+  t.mock.method(provider,'getUserByEmail',async (address:string)=>{
+    if(address===email||address===otherEmail) {
+      if(++pending===2)started.resolve();
+      await release.promise;
+    }
+    return lookup(address);
+  });
+  const enroll=(address:string)=>auth('sign-up/email',{email:address,name:'Enrollment fixture',password});
+  const attempts=[enroll(email),enroll(otherEmail)];
+  const deadline=delay(5000,undefined,{ref:false}).then(()=>{throw new Error('Timed out waiting for independent work');});
+  try {
+    await Promise.race([started.promise,deadline]);
+    const response=await Promise.race([me(request('/api/me',undefined,adminCookie)),deadline]);
+    assert.equal(response.status,200);
+    assert.equal(getPool().idleCount,getPool().totalCount,'Pending identity calls must release database connections');
+    attempts.push(enroll(email));
+  } finally {
+    release.resolve();
+    await Promise.allSettled(attempts);
+  }
+  assert.deepEqual((await Promise.all(attempts)).map(response=>response.status).sort(),[200,200,409]);
+  const links=await query(`SELECT a.account_id FROM auth_account a JOIN auth_user u ON u.id=a.user_id
+    WHERE u.email=$1 AND a.provider_id='neander-identity'`,[email]);
+  assert.equal(links.rowCount,1);
 });
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
