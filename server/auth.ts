@@ -16,6 +16,23 @@ const tokenAge=60*60*1000;
 type Profile={id:string;name:string;email:string;email_verified:boolean;uid:string|null;legacy_password:string|null};
 const digest=(value:string)=>createHash('sha256').update(value).digest('base64url');
 const wireUser=(p:Profile)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
+// Existing reset links have no version until the account first changes its password.
+const resetVersionMatches=`split_part(v.id, ':', 2)=COALESCE((
+  SELECT value FROM auth_verification WHERE identifier='password-version:'||v.value
+),'')`;
+
+function lockIdentity(client:PoolClient,email:string) {
+  return client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email.toLowerCase()]);
+}
+function advancePasswordVersion(client:PoolClient,id:string) {
+  return client.query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
+    VALUES ($1,'password-version:'||$2,$1,'infinity')
+    ON CONFLICT (identifier) DO UPDATE SET value=EXCLUDED.value`,[randomUUID(),id]);
+}
+export async function eligibleResetLink(client:PoolClient,identifier:string,id:string) {
+  return Boolean((await client.query(`SELECT id FROM auth_verification v
+    WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier,id])).rowCount);
+}
 
 function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Claim account.');}
 function validPassword(value:unknown) {
@@ -88,17 +105,33 @@ async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-
   const target=new URL(kind==='verify-email'?'/api/auth/verify-email':'/reset-password',appOrigin());
   target.searchParams.set('token',token);
   if(kind==='verify-email')target.searchParams.set('callbackURL',callback);
-  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,p.id,expiry]);
+  const id=randomUUID();
+  if(kind==='reset-password') {
+    await client.query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
+      VALUES ($1||':'||COALESCE((SELECT value FROM auth_verification WHERE identifier='password-version:'||$3),''),$2,$3,$4)`,[id,identifier,p.id,expiry]);
+  } else await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[id,identifier,p.id,expiry]);
   if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},undefined,client);
   else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},undefined,client);
 }
-async function resolveLink(client:PoolClient,kind:string,token:unknown):Promise<Profile> {
-  if(typeof token!=='string'||token.length>512)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
-  const found=(await client.query<{value:string}>('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>now() RETURNING value',[digest(kind+':'+token)])).rows[0];
-  if(!found)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
+async function resolveLink(client:PoolClient,kind:'verify-email'|'reset-password',token:unknown):Promise<Profile> {
+  const invalid=()=>new HttpError(400,'This link is invalid or expired. Request a new email.');
+  if(typeof token!=='string'||token.length>512)throw invalid();
+  const identifier=digest(kind+':'+token);
+  if(kind==='reset-password') {
+    // Find the lock key without consuming the challenge before the lock is held.
+    const owner=(await client.query<{email:string}>(`SELECT u.email FROM auth_verification v
+      JOIN auth_user u ON u.id=v.value WHERE v.identifier=$1 AND v.expires_at>clock_timestamp()`,[identifier])).rows[0];
+    if(!owner)throw invalid();
+    await lockIdentity(client,owner.email);
+  }
+  const eligible=kind==='reset-password'?`expires_at>clock_timestamp() AND ${resetVersionMatches}`:'expires_at>now()';
+  const found=(await client.query<{value:string}>(`DELETE FROM auth_verification v
+    WHERE identifier=$1 AND ${eligible}
+    RETURNING value`,[identifier])).rows[0];
+  if(!found)throw invalid();
   const local=(await client.query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[found.value])).rows[0];
   const p=local&&await profile(local.email.toLowerCase(),client);
-  if(!p)throw new HttpError(400,'This account is no longer available.');
+  if(!p||(kind==='reset-password'&&p.id!==found.value))throw new HttpError(400,'This account is no longer available.');
   return p;
 }
 export async function markMailboxVerified(client:PoolClient,id:string,uid:string) {
@@ -143,7 +176,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=action==='sign-up/email'?validPassword(body.password):typeof body.password==='string'?body.password:'';
     if(!password||password.length>128)throw failedCredentials();
     return transaction(async client=>{
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      await lockIdentity(client,email);
       let p=await profile(email,client);
       if(action==='sign-up/email') {
         const next=redirectPath(body.callbackURL,'/account');
@@ -191,6 +224,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     redirectPath(body.redirectTo,'/reset-password');
     const email=validEmail(body.email);
     await transaction(async client=>{
+      await lockIdentity(client,email);
       const p=await profile(email,client);
       if(p)await issueLink(client,p,'reset-password','/reset-password');
     });
@@ -200,10 +234,10 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=validPassword(body.newPassword);
     return transaction(async client=>{
       const p=await resolveLink(client,action,body.token);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[p.email.toLowerCase()]);
       const remote=await nativeUser(p.email);
       if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const uid=remote?.uid??p.id;
+      await advancePasswordVersion(client,p.id);
       if(remote) {
         await tenantAuth().updateUser(uid,{password,emailVerified:true});
         await tenantAuth().revokeRefreshTokens(uid);
@@ -235,9 +269,10 @@ export async function authPost(request:Request,action:string,body:Record<string,
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
     await transaction(async client=>{
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[session.user.email.toLowerCase()]);
+      await lockIdentity(client,session.user.email);
       const claims=await passwordSignIn(session.user.email,old);
       if(claims.uid!==session.uid)throw failedCredentials();
+      await advancePasswordVersion(client,session.user.id);
       await tenantAuth().updateUser(session.uid,{password});
       await tenantAuth().revokeRefreshTokens(session.uid);
       await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);

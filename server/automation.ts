@@ -1,6 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { eligibleResetLink } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -64,7 +65,7 @@ async function eligibleEmail(job: Job, message: Message) {
       const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
       if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
       if (!message.resetIdentifier) return true;
-      return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
+      return eligibleResetLink(c,message.resetIdentifier,message.accountId);
     });
   }
   if (!job.event_key.startsWith('invitation:')) return true;

@@ -128,9 +128,20 @@ test('reset expired/used tokens, password changes and session revocation',async(
   // Clear rate state only in this isolated test DB between independent scenarios.
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
   const email='security@example.test',cookie1=await signup(email),cookie2=await signin(email),securityCompany=await createCompany(cookie1,'Security sole admin');
+  async function requestReset() {
+    assert.equal((await auth('request-password-reset',{email,redirectTo:origin+'/reset-password'})).status,200);
+    const message=await queued(email,'Reset');
+    const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+    assert.ok(token);
+    assert.ok(message.resetIdentifier);
+    return {token,identifier:message.resetIdentifier};
+  }
+  const redeem=(token:string,newPassword='Reset-password-12345')=>auth('reset-password',{token,newPassword});
+  const beforeChange=await requestReset();
   const listing=await auth('list-sessions',undefined,cookie1);assert.equal(listing.status,200);const sessions=await listing.json();assert.equal(sessions.length,2);
   const same=await auth('change-password',{currentPassword:password,newPassword:password,revokeOtherSessions:false},cookie1);assert.equal(same.status,400);const changed=await auth('change-password',{currentPassword:password,newPassword:'New-password-123456',revokeOtherSessions:false},cookie1);
   assert.equal(changed.status,200,JSON.stringify(await changed.clone().json()));const updatedCookie=cookies(changed)||cookie1;
+  assert.equal((await redeem(beforeChange.token)).status,400);
   assert.equal((await me(request('/api/me',undefined,cookie2))).status,401);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,200);
   assert.equal((await auth('sign-in/email',{email,password})).status,401);
@@ -140,14 +151,15 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const other=list.find((s:{token:string})=>s.token!==current.session.token);assert.ok(other);
   assert.equal((await auth('revoke-session',{token:other.token},updatedCookie)).status,200);
   assert.equal((await me(request('/api/me',undefined,fresh))).status,401);
-  const reset=await auth('request-password-reset',{email,redirectTo:origin+'/reset-password'});assert.equal(reset.status,200);
-  const resetMessage=await queued(email,'Reset');let token=new URL(resetMessage.text.split(' ').at(-1)!).searchParams.get('token');assert.ok(token);
-  await query("UPDATE auth_verification SET expires_at=now()-interval '1 minute' WHERE value=(SELECT id FROM auth_user WHERE email=$1)",[email]);
-  assert.equal((await auth('reset-password',{token,newPassword:'Reset-password-12345'})).status,400);
-  const requested=await auth('request-password-reset',{email});assert.equal(requested.status,200);
-  token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
-  const result=await auth('reset-password',{token,newPassword:'Reset-password-12345'});assert.equal(result.status,200,JSON.stringify(await result.clone().json()));
-  assert.equal((await auth('reset-password',{token,newPassword:'Replay-password-12345'})).status,400);
+  await query('DELETE FROM request_limits');
+  const expired=await requestReset();
+  await query("UPDATE auth_verification SET expires_at=now()-interval '1 minute' WHERE identifier=$1",[expired.identifier]);
+  assert.equal((await redeem(expired.token)).status,400);
+  const {token}=await requestReset(), second=await requestReset();
+  assert.notEqual(token,second.token);
+  const results=await Promise.all([redeem(token),redeem(second.token)]);
+  assert.deepEqual(results.map(result=>result.status).sort(),[200,400]);
+  for(const earlier of [token,second.token])assert.equal((await redeem(earlier,'Replay-password-12345')).status,400);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,401);
   const resetCookie=await signin(email,'Reset-password-12345');assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND user_id=(SELECT id FROM auth_user WHERE email=$2) AND active AND role='admin'",[securityCompany,email])).rows[0].n),1);
   const secretAuditRows=JSON.stringify((await query('SELECT action,target FROM foundation_audit WHERE company_id=$1',[securityCompany])).rows);for(const secret of [password,'New-password-123456','Reset-password-12345','Replay-password-12345',token!,other.token,current.session.token,cookie1,cookie2])assert.ok(!secretAuditRows.includes(secret),`foundation audit leaked credential material`);
