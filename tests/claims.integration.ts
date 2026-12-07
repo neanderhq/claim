@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
+import { registerHooks } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { query, getPool } from '../db/client';
-import { POST as authPOST } from '../app/api/auth/[...all]/route';
+import { completeFixtureSignup } from './signup-fixture';
 import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
 import { GET as download } from '../app/api/receipts/[id]/route';
@@ -21,7 +22,17 @@ import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 import { parseCsv } from '../lib/csv';
 import { unseal } from '../server/email';
-import { seedSyntheticCompany } from '../scripts/seed-synthetic';
+const seedScript=new URL('../scripts/seed-synthetic.ts',import.meta.url).href;
+const seedHook=registerHooks({
+ resolve(specifier,context,nextResolve) {
+  // Give the unchanged scale fixture access to its disposable test outbox.
+  if(context.parentURL===seedScript&&specifier==='../app/api/auth/[...all]/route') {
+   return nextResolve(new URL('./signup-fixture.ts',import.meta.url).href,context);
+  }
+  return nextResolve(specifier,context);
+ },
+});
+const {seedSyntheticCompany}=await import('../scripts/seed-synthetic').finally(()=>seedHook.deregister());
 const origin='http://127.0.0.1:3000';
 process.env.BACKUP_SIGNING_KEY??='test-only-backup-signing-key-32-bytes-minimum';
 const stableJson=(value:unknown):string=>value instanceof Date?JSON.stringify(value.toISOString()):Array.isArray(value)?`[${value.map(stableJson).join(',')}]`:value&&typeof value==='object'?`{${Object.entries(value as Record<string,unknown>).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`:JSON.stringify(value)??'null';
@@ -50,9 +61,9 @@ before(async()=>{
  for(const [key,role,tenant] of [['owner','employee',company],['peer','employee',company],['manager','manager',company],['unassigned','manager',company],['finance','finance',company],['financePeer','finance',company],['admin','admin',company],['adminPeer','admin',company],['foreign','finance',second],['foreignAdmin','admin',second]]){
   // Each fixture identity is an independent onboarding event, not a burst test.
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const response=await authPOST(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:`batch-b-${key}@example.test`,name:`B ${key}`,password:'Synthetic-claims-password-123'})}));
+  const response=await completeFixtureSignup(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:`batch-b-${key}@example.test`,name:`B ${key}`,password:'Synthetic-claims-password-123'})}));
   const cookie=response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; '),body=await result(response);
-  const id=key==='financePeer'?'ffffffff-ffff-4fff-8fff-ffffffffffff':randomUUID();people[key]={id,userId:body.user.id,cookie,company:tenant};await query('UPDATE auth_user SET email_verified=true WHERE id=$1',[body.user.id]);await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,body.user.id,role]);
+  const id=key==='financePeer'?'ffffffff-ffff-4fff-8fff-ffffffffffff':randomUUID();people[key]={id,userId:body.user.id,cookie,company:tenant};await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,body.user.id,role]);
  }
  await query('INSERT INTO categories(id,company_id,name,threshold_minor) VALUES($1,$2,$3,$4)',[category,company,'Meals','5000']);
  await query('INSERT INTO cost_centers(id,company_id,name) VALUES($1,$2,$3)',[center,company,'Client services']);

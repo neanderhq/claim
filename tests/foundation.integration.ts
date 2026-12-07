@@ -19,12 +19,24 @@ const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
 function cookies(response:Response) {return response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');}
 async function auth(path:string,body?:unknown,cookie='') {return (body===undefined?authGET:authPOST)(request('/api/auth/'+path,body,cookie));}
-async function signup(email:string) {const response=await auth('sign-up/email',{email,name:email.split('@')[0],password});assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return cookies(response);}
+async function signup(email:string) {
+  const pending=await auth('sign-up/email',{email});
+  assert.equal(pending.status,200);
+  const response=await auth('complete-sign-up',{token:await enrollmentToken(email),name:email.split('@')[0],password});
+  assert.equal(response.status,200,JSON.stringify(await response.clone().json()));
+  return cookies(response);
+}
 async function signin(email:string,pass=password) {const response=await auth('sign-in/email',{email,password:pass});assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return cookies(response);}
 async function createCompany(cookie:string,name:string) {const response=await setup(request('/api/setup',{name,currency:'EUR',setupKey:process.env.COMPANY_SETUP_KEY,receiptThresholdMinor:'1000'},cookie));assert.equal(response.status,201,JSON.stringify(await response.clone().json()));return (await response.json()).companyId as string;}
 async function snapshot(cookie:string,company:string) {const response=await settings(request('/api/settings',undefined,cookie,company));assert.equal(response.status,200);return response.json();}
 async function mutate(cookie:string,company:string,body:unknown,status=200) {const response=await update(request('/api/settings',body,cookie,company));assert.equal(response.status,status,JSON.stringify(await response.clone().json()));return response;}
 async function queued(to:string,subject:string) {const rows=await query("SELECT payload AS encrypted_message FROM delivery_jobs WHERE payload<>'' ORDER BY created_at DESC");for(const row of rows.rows) {const message=unseal(String(row.encrypted_message));if(message.to===to&&message.subject.includes(subject))return message;}throw new Error('Durable email not queued');}
+async function enrollmentToken(email:string) {
+  const mail=await queued(email,'Verify');
+  const url=new URL(mail.text.split(' ').at(-1)!);
+  assert.equal(url.pathname,'/sign-up');
+  return url.searchParams.get('token');
+}
 after(async()=>{await getPool().end();});
 test('workspace distinguishes missing account configuration from anonymous access',async()=>{
   for (const key of ['DATABASE_URL','BETTER_AUTH_URL','NEANDER_AUTH_PROJECT_ID','NEANDER_AUTH_TENANT_ID','NEANDER_AUTH_API_KEY'] as const) {
@@ -78,11 +90,6 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,200);
   assert.equal((await me(request('/api/me',undefined,employeeCookie))).status,200);
   assert.equal((await (await auth('get-session',undefined,employeeCookie)).json()).user.emailVerified,true);
-  const verificationMail=await queued(employeeEmail,'Verify');
-  const verificationURL=new URL(verificationMail.text.split(' ').at(-1)!);
-  const verified=await authGET(new Request(verificationURL,{headers:{cookie:employeeCookie}}));assert.ok([200,302].includes(verified.status));
-  const outsiderVerification=new URL((await queued(outsiderEmail,'Verify')).text.split(' ').at(-1)!);
-  assert.ok([200,302].includes((await authGET(new Request(outsiderVerification))).status));
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,400);
   await mutate(adminCookie,companyA,{action:'invite',email:outsiderEmail,role:'finance'});
   let outsiderToken=new URL((await queued(outsiderEmail,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
@@ -340,13 +347,31 @@ test('definite HTTP 429 retries recover or hit the cap, and terminal receipt sta
   });
 });
 
-test('43-character base64url outbox key supports sign-up and encrypted verification mail',async()=>{
+test('only the mailbox holder chooses credentials and receives the first session',async()=>{
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const saved=process.env.EMAIL_OUTBOX_KEY;process.env.EMAIL_OUTBOX_KEY='A'.repeat(43);
   try {
-    const cookie=await signup('opaque-key@example.test');assert.ok(cookie);
-    const verification=await queued('opaque-key@example.test','Verify');
-    assert.equal(verification.verification,true);
+    const email='enrollment@example.test', otherPassword=randomUUID(), ownerPassword=randomUUID();
+    const pending=await auth('sign-up/email',{email,name:'Unconfirmed name',password:otherPassword});
+    assert.equal(pending.status,200);
+    assert.equal(cookies(pending),'');
+    assert.deepEqual(await pending.json(),{success:true});
+    assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[email])).rowCount,0);
+    assert.equal((await auth('sign-in/email',{email,password:otherPassword})).status,401);
+    const token=await enrollmentToken(email);
+    const repeated=await auth('sign-up/email',{email});
+    assert.equal(repeated.status,200);
+    assert.equal(cookies(repeated),'');
+    assert.equal((await auth('complete-sign-up',{name:'Mailbox Holder',password:ownerPassword})).status,400);
+    const completed=await auth('complete-sign-up',{token,name:'Mailbox Holder',password:ownerPassword});
+    assert.equal(completed.status,200);
+    const cookie=cookies(completed);assert.ok(cookie);
+    const {user}=await (await auth('get-session',undefined,cookie)).json();
+    assert.equal(user.emailVerified,true);
+    assert.equal(user.name,'Mailbox Holder');
+    assert.equal((await auth('sign-in/email',{email,password:otherPassword})).status,401);
+    assert.ok(await signin(email,ownerPassword));
+    assert.equal((await auth('complete-sign-up',{token,name:'Mailbox Holder',password:ownerPassword})).status,400);
   } finally {process.env.EMAIL_OUTBOX_KEY=saved;}
 });
 
@@ -356,18 +381,18 @@ test('authentication and invitation mutations survive email enqueue failures',as
   const cookie=await signin(String(admin.email));
   const saved=process.env.EMAIL_OUTBOX_KEY;process.env.EMAIL_OUTBOX_KEY='invalid';
   try {
-    const result=await auth('sign-up/email',{email:'queue-failure@example.test',name:'Queue failure',password});
+    const result=await auth('sign-up/email',{email:'queue-failure@example.test'});
     assert.equal(result.status,200,JSON.stringify(await result.clone().json()));
-    assert.equal((await query("SELECT count(*)::int n FROM auth_user WHERE email='queue-failure@example.test'")).rows[0].n,1);
+    assert.equal((await query("SELECT count(*)::int n FROM auth_verification WHERE value='queue-failure@example.test'")).rows[0].n,1);
     assert.ok(Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n)>=1);
     const invitation=await update(request('/api/settings',{action:'invite',email:'rollback-invite@example.test',role:'employee'},cookie,String(admin.company_id)));
     assert.equal(invitation.status,200);
     assert.equal((await query("SELECT count(*)::int n FROM invitations WHERE email='rollback-invite@example.test'")).rows[0].n,1);
     assert.ok((await snapshot(cookie,String(admin.company_id))).deliveries.some((job:{status:string})=>job.status==='failed'));
-    const before=Number((await query("SELECT count(*)::int n FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email='queue-failure@example.test')")).rows[0].n);
+    const before=Number((await query('SELECT count(*)::int n FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email=$1)',[admin.email])).rows[0].n);
     const failedBeforeReset=Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n);
-    assert.equal((await auth('request-password-reset',{email:'queue-failure@example.test'})).status,200);
-    assert.ok(Number((await query("SELECT count(*)::int n FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email='queue-failure@example.test')")).rows[0].n)>before);
+    assert.equal((await auth('request-password-reset',{email:admin.email})).status,200);
+    assert.ok(Number((await query('SELECT count(*)::int n FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email=$1)',[admin.email])).rows[0].n)>before);
     assert.ok(Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n)>failedBeforeReset);
   } finally {process.env.EMAIL_OUTBOX_KEY=saved;}
 });

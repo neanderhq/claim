@@ -59,6 +59,12 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
 }
 
 async function eligibleEmail(job: Job, message: Message) {
+  if (message.enrollmentIdentifier) {
+    return transaction(async c => Boolean((await c.query(
+      'SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now() AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)',
+      [message.enrollmentIdentifier,message.to],
+    )).rowCount));
+  }
   if (message.accountId) {
     return transaction(async c => {
       const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
