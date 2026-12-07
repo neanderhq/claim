@@ -1,6 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { query } from '../db/client';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -220,7 +221,12 @@ async function queueDueReminders(max:number) {
     return {queued};
   });
 }
+function pruneRequestLimits() {
+  return query('DELETE FROM request_limits WHERE expires_at < now()');
+}
+
 export async function runTick() {
+  await pruneRequestLimits();
   const delivery=await runJobs();
   const due=await queueDueReminders(200);
   const ocr=await runOcrJobs();
@@ -230,8 +236,8 @@ export async function runTick() {
 export async function runManagedTick() {
   // Independent bounded batches fit within the function callback window.
   // Database claims and leases deduplicate work across overlapping invocations.
-  const [due,ocr,...delivery]=await Promise.all([
-    queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
+  const [,due,ocr,...delivery]=await Promise.all([
+    pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     ...Array.from({length:4},()=>runJobs(undefined,2)),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
