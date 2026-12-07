@@ -9,6 +9,7 @@ import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
+import { reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
 type Job = {
@@ -213,7 +214,7 @@ async function queueDueReminders(max:number) {
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query('INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING report_id',[report.company_id,report.id,report.due_date,threshold]);if(!inserted.rowCount)continue;
-      const recipients=(await client.query("SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$3 AND decision='pending'))",[report.company_id,report.owner_id,report.id])).rows;
+      const recipients=(await client.query(`SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$2 WHERE m.company_id=$1 AND m.active AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role',true)})`,[report.company_id,report.id])).rows;
       const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
       for(const recipient of recipients){const email=String(recipient.email);await queueEmail({to:email,subject:`Claim report due date reminder · ${report.title}`,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-due:${report.id}:${report.due_date}:${threshold}:${email}`,client,report.company_id);queued++;}
     }

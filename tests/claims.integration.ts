@@ -266,6 +266,49 @@ test('withdrawal, changes requested and inactive approver reassignment create au
  const selfOwned=await create('manager');v=await view(selfOwned,'manager');await mutate({action:'line',reportId:selfOwned,version:v.report.version,merchant:'Synthetic cafe',expenseDate:'2026-11-23',categoryId:category,purpose:'Self approval check',amount:'2.00',currency:'EUR'},'manager');v=await view(selfOwned,'manager');await mutate({action:'submit',reportId:selfOwned,version:v.report.version},'manager');v=await view(selfOwned,'manager');await mutate({action:'start_review',reportId:selfOwned,version:v.report.version,revision:1},'manager',403);
 });
 
+test('reviewer access follows the current report assignment',async()=>{
+ const id=await create(),draft=await add(id,{amount:'3.00'});
+ const image=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(237).png().toBuffer();
+ const receipt=await result(await uploadBytes(id,draft.lines[0].id,image,'image/png','review-receipt.png'),201);
+ const downloadReceipt=(who:string)=>download(request('/api/receipts/'+receipt.id,who),{params:Promise.resolve({id:receipt.id})});
+ const listed=async(who:string)=>{
+  const listing=await result(await GET(request('/api/claims?size=100',who)));
+  return listing.reports.some((report:{id:string})=>report.id===id);
+ };
+ const assertNoAccess=async(who:string)=>{
+  assert.equal(await listed(who),false);
+  assert.equal((await GET(request('/api/claims?id='+id,who))).status,404);
+  await mutate({action:'comment',reportId:id,body:'Review note'},who,404);
+  assert.equal((await downloadReceipt(who)).status,404);
+ };
+ await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
+ await query('UPDATE team_members SET manager=false WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ try{
+  const originalComment=await mutate({action:'comment',reportId:id,body:'Review note'},'manager',201);
+  const submitted=await view(id),approval=submitted.approvals.find((item:{stage:string})=>item.stage==='manager');
+  await query('UPDATE memberships SET active=false WHERE id=$1',[people.manager.id]);
+  await mutate({action:'reassign',reportId:id,version:submitted.report.version,approvalId:approval.id,approverId:people.unassigned.id},'admin');
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await assertNoAccess('manager');
+  assert.equal(await listed('unassigned'),true);
+  const current=await view(id,'unassigned');
+  assert.ok(current.comments.some((comment:{id:string})=>comment.id===originalComment.commentId));
+  assert.equal((await downloadReceipt('unassigned')).status,200);
+  const reply=await mutate({action:'comment',reportId:id,body:'Owner reply'},'owner',201);
+  const notices=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-comment:${reply.commentId}:%`]);
+  assert.deepEqual(notices.rows.map(row=>unseal(row.payload).to),['batch-b-unassigned@example.test']);
+  await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.unassigned.id]);
+  await assertNoAccess('unassigned');
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  await mutate({action:'withdraw',reportId:id,version:current.report.version});
+  await assertNoAccess('unassigned');
+ }finally{
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  await query('UPDATE team_members SET manager=true WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ }
+});
+
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
  const id=await create();const added=await add(id,{amount:'5.00'});lineId=added.lines[0].id;let v=await view(id);
  const today=String((await query('SELECT current_date::text AS day')).rows[0].day);
