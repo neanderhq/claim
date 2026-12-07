@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { transaction } from './transaction';
-import { actor, boundedText, HttpError } from './http';
+import { actor, boundedText, HttpError, type Actor } from './http';
 import { stableJson } from '../lib/expense-money';
 import { currentDecisionIds as findCurrentDecisionIds, refreshExceptionEvidenceForDecisions } from './claims';
 
@@ -12,30 +12,142 @@ type ReceiptSummary={table:'receipts';id:string;sha256:string;bytes:number};
 function signingKey(){const value=process.env.BACKUP_SIGNING_KEY;if(!value||value.length<32)throw new HttpError(503,'BACKUP_SIGNING_KEY must contain at least 32 characters.');return value;}
 const sign=(v:unknown)=>createHmac('sha256',signingKey()).update(JSON.stringify(v)).digest('hex');
 const ids=(rows:RecoveryRow[])=>rows.map(r=>String(r.id??r.report_id??r.company_id));
-function byteText(value:unknown){return Buffer.isBuffer(value)?value.toString('base64'):Buffer.from(String(value).replace(/^\\x/,''),'hex').toString('base64');}
 function object(value:unknown):RecoveryRow{return value&&typeof value==='object'&&!Array.isArray(value)?value as RecoveryRow:{ };}
 function digestBytes(value:Buffer){return createHash('sha256').update(value).digest('hex');}
 
+const backupBudget=64*1024*1024;
+const maxConcurrentBackups=2;
+let activeBackups=0;
+
+// Stage bounded JSON fragments in the same snapshot as the size check and binary reads.
+export async function stageCompanyBackup(c:PoolClient,a:Actor){
+ await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+ const tenant=[a.company_id];
+ const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active",[a.id,a.company_id,a.user_id])).rowCount;
+ if(!active)throw new HttpError(403,'Administrator access is no longer active.');
+
+ // Count base64 bytes with padding for each file. Receipt size is constrained in PostgreSQL.
+ const projection=await c.query<{bytes:string}>(`SELECT
+   (SELECT COALESCE(sum(4 * ((size::bigint + 2) / 3)), 0) FROM receipts WHERE company_id=$1) +
+   (SELECT COALESCE(sum(4 * ((octet_length(csv_bytes)::bigint + 2) / 3 +
+                            (octet_length(pdf_bytes)::bigint + 2) / 3)), 0)
+    FROM export_batches WHERE company_id=$1) AS bytes`,tenant);
+ let projectedBytes=Number(projection.rows[0].bytes);
+ const chunks:string[]=[];
+ function append(chunk:string){
+  projectedBytes+=Buffer.byteLength(chunk);
+  if(projectedBytes>backupBudget)throw new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
+  chunks.push(chunk);
+ }
+ append('{"format":"claim-company-backup-v1"');
+ const company=(await c.query('SELECT * FROM companies WHERE id=$1',tenant)).rows[0];
+ append(`,"company":${JSON.stringify(company)},"companyId":${JSON.stringify(a.company_id)},"createdAt":${JSON.stringify(new Date().toISOString())},"tables":{`);
+
+ const manifest:ReceiptSummary[]=[];
+ const currentDecisionIds:string[]=[];
+ const exportSlots:{id:string;csv:number;pdf:number}[]=[];
+ for(const [tableIndex,table] of tables.entries()){
+  // Project binary-free rows before converting to JSON.
+  const columns=table==='receipts'?'id,company_id,line_id,filename,mime,size,sha256,uploaded_by,created_at'
+   :table==='export_batches'?'id,company_id,version,created_by,created_at,report_revision_ids,csv_sha256,pdf_sha256':'*';
+  const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';
+  const order=table==='receipts'?'ORDER BY id':'';
+  await c.query(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT to_jsonb(t) AS row FROM (SELECT ${columns} FROM "${table}" WHERE ${where} ${order}) t`,tenant);
+  append(`${tableIndex?',':''}"${table}":[`);
+  let first=true;
+  while(true){
+   const {rows}=await c.query<{row:RecoveryRow}>('FETCH FORWARD 64 FROM backup_rows');
+   for(const {row} of rows){
+    if(!first)append(',');
+    first=false;
+    if(table==='export_batches'){
+     // Reserve space in the output sequence for files already counted in the projection.
+     append(JSON.stringify(row).slice(0,-1)+',"csv_bytes_base64":"');
+     const csv=chunks.push('')-1;
+     append('","pdf_bytes_base64":"');
+     const pdf=chunks.push('')-1;
+     append('"}');
+     exportSlots.push({id:String(row.id),csv,pdf});
+    }else{
+     append(JSON.stringify(row));
+     if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
+     if(table==='expense_reports')currentDecisionIds.push(...await findCurrentDecisionIds(c,a,row));
+    }
+   }
+   if(rows.length<64)break;
+  }
+  await c.query('CLOSE backup_rows');
+  append(']');
+ }
+ append('},"manifest":[');
+ for(const [index,receipt] of manifest.entries())append(`${index?',':''}${JSON.stringify(receipt)}`);
+ append('],"bytes":[');
+ const receiptSlots:number[]=[];
+ for(const [index,receipt] of manifest.entries()){
+  append(`${index?',':''}${JSON.stringify(receipt).slice(0,-1)},"base64":"`);
+  receiptSlots.push(chunks.push('')-1);
+  append('"}');
+ }
+ append('],"currentDecisionIds":[');
+ for(const [index,id] of currentDecisionIds.entries())append(`${index?',':''}${JSON.stringify(id)}`);
+ append(']');
+
+ const hmac=createHmac('sha256',signingKey());
+ for(const {id,csv,pdf} of exportSlots){
+  const {rows:[batch]}=await c.query<{csv_bytes:Buffer;pdf_bytes:Buffer}>('SELECT csv_bytes,pdf_bytes FROM export_batches WHERE company_id=$1 AND id=$2',[a.company_id,id]);
+  chunks[csv]=batch.csv_bytes.toString('base64');
+  chunks[pdf]=batch.pdf_bytes.toString('base64');
+ }
+ for(const [index,receipt] of manifest.entries()){
+  const {rows:[row]}=await c.query<{original:Buffer}>('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[a.company_id,receipt.id]);
+  if(digestBytes(row.original)!==receipt.sha256||row.original.length!==receipt.bytes)throw new HttpError(409,'A stored receipt failed its checksum.');
+  chunks[receiptSlots[index]]=row.original.toString('base64');
+ }
+ for(const chunk of chunks)hmac.update(chunk);
+ const signature=hmac.update('}').digest('hex');
+ await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
+ chunks.push(`,"signature":"${signature}"}`);
+ return chunks;
+}
+
 export async function backupCompany(request:Request){
  const a=await actor(request,['admin']);
- return transaction(async c=>{
-  await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-  const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active",[a.id,a.company_id,a.user_id])).rowCount;if(!active)throw new HttpError(403,'Administrator access is no longer active.');
-  const data={} as Data;
-  for(const table of tables){const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';data[table]=(await c.query(`SELECT to_jsonb(t) AS row FROM "${table}" t WHERE ${where} ORDER BY 1::text`,[a.company_id])).rows.map(r=>r.row);}
-  const company=(await c.query('SELECT * FROM companies WHERE id=$1',[a.company_id])).rows[0];
-  const receipts=(await c.query('SELECT id,original,sha256,size FROM receipts WHERE company_id=$1 ORDER BY id',[a.company_id])).rows;
-  const manifests:ReceiptBytes[]=receipts.map(r=>{const bytes=Buffer.isBuffer(r.original)?r.original:Buffer.from(String(r.original).replace(/^\\x/,''),'hex');if(digestBytes(bytes)!==r.sha256||bytes.length!==Number(r.size))throw new HttpError(409,'A stored receipt failed its checksum.');return {table:'receipts',id:String(r.id),sha256:String(r.sha256),bytes:bytes.length,base64:bytes.toString('base64')};});
-  for(const row of data.receipts)delete row.original;
-  for(const row of data.export_batches){for(const key of ['csv_bytes','pdf_bytes']){const v=row[key];row[`${key}_base64`]=Buffer.isBuffer(v)?v.toString('base64'):byteText(v);delete row[key];}}
-  const manifest:ReceiptSummary[]=manifests.map(m=>({table:m.table,id:m.id,sha256:m.sha256,bytes:m.bytes}));
-  const currentDecisionIds:string[]=[];
-  for(const report of data.expense_reports)currentDecisionIds.push(...await findCurrentDecisionIds(c,a,report));
-  const payload={format:'claim-company-backup-v1',company,companyId:a.company_id,createdAt:new Date().toISOString(),tables:data,manifest,bytes:manifests,currentDecisionIds};
-  const serialized=JSON.stringify(payload);if(Buffer.byteLength(serialized)>64*1024*1024)throw new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
-  const signature=sign(payload);await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
-  return Response.json({...payload,signature},{headers:{'Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
- });
+ if(activeBackups>=maxConcurrentBackups)throw new HttpError(503,'Company backups are busy. Try again shortly.');
+ activeBackups++;
+ let release=()=>{activeBackups--;};
+ try{
+  const chunks=(await transaction(c=>stageCompanyBackup(c,a))).reverse();
+  const {signal}=request;
+  let finished=false;
+  let abort:()=>void;
+  release=()=>{
+   if(finished)return;
+   finished=true;
+   chunks.length=0;
+   signal.removeEventListener('abort',abort);
+   activeBackups--;
+  };
+  const body=new ReadableStream<Uint8Array>({
+   start(controller){
+    abort=()=>{controller.error(signal.reason);release();};
+    signal.addEventListener('abort',abort,{once:true});
+    if(signal.aborted)abort();
+   },
+   pull(controller){
+    while(chunks.length){
+     const chunk=chunks.pop();
+     if(chunk){controller.enqueue(Buffer.from(chunk));return;}
+    }
+    controller.close();
+    release();
+   },
+   cancel:release
+  });
+  return new Response(body,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
+ }catch(error){
+  release();
+  throw error;
+ }
 }
 
 function maps(data:Data){const result:Record<string,Map<string,string>>={};for(const table of tables){result[table]=new Map();for(const id of ids(data[table]??[]))result[table].set(id,randomUUID());}return result;}

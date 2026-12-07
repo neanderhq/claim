@@ -5,6 +5,8 @@ import { canViewClaim, canExport } from '../lib/permissions.ts';
 import { approvalAllowed, assertTransition } from '../lib/lifecycle.ts';
 import { duplicateKey } from '../lib/duplicates.ts';
 import { toCsv } from '../lib/csv.ts';
+import { stageCompanyBackup } from '../server/claim-recovery.ts';
+import { handle } from '../server/http.ts';
 
 test('money uses exact minor units and half-even rounding', () => {
   assert.equal(parseMinor('10.005', 2), 1000n);
@@ -34,4 +36,27 @@ test('CSV escapes spreadsheet formulas and quotes', () => {
   const csv = toCsv([{ merchant: '=HYPERLINK("https://bad")', note: 'a,b' }]);
   assert.match(csv, /'=HYPERLINK/);
   assert.match(csv, /"a,b"/);
+});
+
+test('backup rejects an oversized projection before reading payload rows', async () => {
+  const actor = { id: 'admin', company_id: 'company', user_id: 'user', role: 'admin' };
+  const queries = [];
+  const client = {
+    async query(sql, params) {
+      queries.push(sql);
+      if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') return {};
+      if (sql.startsWith('SELECT id FROM memberships')) return { rowCount: 1 };
+      assert.match(sql, /sum\(4 \* \(\(size::bigint \+ 2\) \/ 3\)\)/);
+      assert.deepEqual(params, [actor.company_id]);
+      return { rows: [{ bytes: String(64 * 1024 * 1024 + 4) }] };
+    },
+  };
+
+  const response = await handle(async () => {
+    await stageCompanyBackup(client, actor);
+    assert.fail('An oversized backup was staged');
+  });
+  assert.equal(response.status, 413);
+  assert.match((await response.json()).error, /Backup exceeds 64 MB/);
+  assert.equal(queries.length, 3);
 });
