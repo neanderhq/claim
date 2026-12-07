@@ -11,6 +11,7 @@ import { GET as settings, POST as update } from '../app/api/settings/route';
 import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
+import { POST as importEmployees } from '../app/api/import/route';
 import { seal, unseal, queueEmail } from '../server/email';
 import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
@@ -169,6 +170,37 @@ async function clearOutbox() {
   await query('DELETE FROM delivery_attempts');
   await query('DELETE FROM delivery_jobs');
 }
+
+test('employee imports and individual invitations share a company budget and recovery is processed first',async()=>{
+  await clearOutbox();
+  await query('DELETE FROM request_limits');
+  const admin=await signin('admin@example.test');
+  const company=await createCompany(admin,'Invitation budget');
+  const invite={action:'invite',email:'individual-budget@example.test',role:'employee'};
+  const apply=(count:number)=>importEmployees(request('/api/import',{
+    action:'apply',type:'employees',csv:['email,role,team_id',...Array.from({length:count},(_,i)=>`budget-${i}@example.test,employee,`)].join('\n'),
+  },admin,company,{'Idempotency-Key':randomUUID()}));
+  const countJobs=async()=>(await query('SELECT count(*)::int AS n FROM delivery_jobs WHERE company_id=$1',[company])).rows[0].n;
+  await mutate(admin,company,invite);
+  await query("UPDATE delivery_jobs SET status='qa_blocked' WHERE company_id=$1",[company]);
+  assert.equal((await apply(100)).status,429);
+  assert.equal(await countJobs(),1);
+  assert.equal((await query('SELECT count(*)::int AS n FROM invitations WHERE company_id=$1',[company])).rows[0].n,1);
+  await query("UPDATE delivery_jobs SET status='pending' WHERE company_id=$1",[company]);
+  assert.equal((await apply(99)).status,200);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours',next_at=now()-interval '1 minute' WHERE company_id=$1",[company]);
+  await mutate(admin,company,{...invite,email:'next-budget@example.test'},429);
+  assert.equal(await countJobs(),100);
+
+  const email='security@example.test';
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  assert.ok((await queued(email,'Reset')).resetIdentifier);
+  const noDispatch:typeof fetch=async()=>assert.fail('Synthetic recipients do not dispatch');
+  assert.equal((await runJobs(noDispatch,1)).processed,1);
+  assert.deepEqual((await query('SELECT status FROM delivery_jobs WHERE company_id IS NULL')).rows,[{status:'qa_blocked'}]);
+  assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE company_id=$1 AND status='pending'",[company])).rows[0].n,100);
+});
+
 const state=async (event:string)=>(await query<{id:string;status:string;attempts:number;provider_id:string|null;managed_request:string|null;managed_phase:string|null}>(
   'SELECT id,status,attempts,provider_id,managed_request,managed_phase FROM delivery_jobs WHERE event_key=$1',[event],
 )).rows[0];

@@ -9,6 +9,7 @@ import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
+import { assertInvitationCapacity } from './invitation-budget';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
 type Job = {
@@ -144,13 +145,15 @@ export function canRetryDelivery(status:string,attempts:number,phase:Phase|null,
 
 export async function retryDelivery(client: PoolClient, id: string, companyId: string) {
   const row=(await client.query(
-    "SELECT status,attempts,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE id=$1 AND company_id=$2 FOR UPDATE",
+    "SELECT event_key,status,attempts,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE id=$1 AND company_id=$2 FOR UPDATE",
     [id,companyId],
   )).rows[0];
   if (!row || !canRetryDelivery(row.status,row.attempts,row.managed_phase,row.has_payload)) return 0;
+  if (row.status==='failed' && row.event_key.startsWith('invitation:')) await assertInvitationCapacity(client,companyId,0,1);
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
+// Account verification and recovery mail have no company and take the first due slots.
 export async function runJobs(transport: typeof fetch=fetch, max=20) {
   await transaction(async client => {
     const stale=await client.query(`
@@ -170,7 +173,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
         )
-        ORDER BY next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        ORDER BY (company_id IS NOT NULL),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
