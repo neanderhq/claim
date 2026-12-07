@@ -84,6 +84,12 @@ test('empty-install migrations, real authentication, company administration and 
   const outsiderVerification=new URL((await queued(outsiderEmail,'Verify')).text.split(' ').at(-1)!);
   assert.ok([200,302].includes((await authGET(new Request(outsiderVerification))).status));
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,400);
+  const joined=await snapshot(adminCookie,companyA);
+  const employeeMemberships=joined.people.filter((p:{email:string})=>p.email===employeeEmail);
+  assert.equal(employeeMemberships.length,1);
+  assert.equal(employeeMemberships[0].role,'employee');
+  assert.deepEqual(joined.assignments.filter((a:{member_id:string})=>a.member_id===employeeMemberships[0].id),
+    [{team_id:first.teams[0].id,member_id:employeeMemberships[0].id,manager:false}]);
   await mutate(adminCookie,companyA,{action:'invite',email:outsiderEmail,role:'finance'});
   let outsiderToken=new URL((await queued(outsiderEmail,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
   await query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE email=$1",[outsiderEmail]);
@@ -105,8 +111,7 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await exportClaims(request('/api/export',report,employeeCookie,companyA,{'x-claim-role':'finance'}))).status,403);
   const noAdminExports=await exportClaims(request('/api/export',report,adminCookie,companyA));assert.equal(noAdminExports.status,409);assert.equal((await noAdminExports.json()).error,'There are no approved, unexported reports to export.');
   assert.equal((await update(request('/api/settings',{action:'category',name:'Bad'},adminCookie,companyA,{Origin:'https://evil.test'}))).status,403);
-  // A second administrator allows changes, but simultaneous demotions retain one.
-  const employeeId=(await snapshot(adminCookie,companyA)).people.find((p:{email:string})=>p.email===employeeEmail).id;
+  const employeeId=employeeMemberships[0].id;
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'manager',active:true,version:1});
   await mutate(employeeCookie,companyA,{action:'category',name:'Not allowed'},403);
   assert.equal((await exportClaims(request('/api/export',{},employeeCookie,companyA))).status,403);
@@ -119,7 +124,18 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await settings(request('/api/settings',undefined,employeeCookie,companyA))).status,403);
   await mutate(adminCookie,companyA,{action:'assignment',teamId:first.teams[0].id,memberId:employeeId,manager:false,remove:true});
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:4});
-  const outcomes=await Promise.all([update(request('/api/settings',{action:'member',id:first.people[0].id,role:'employee',active:true,version:1},adminCookie,companyA)),update(request('/api/settings',{action:'member',id:employeeId,role:'employee',active:true,version:5},employeeCookie,companyA))]);
+  await mutate(employeeCookie,companyA,{action:'invite',email:outsiderEmail,role:'manager',teamId:first.teams[0].id});
+  const pendingToken=new URL((await queued(outsiderEmail,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(pendingToken);
+  await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'employee',active:true,version:5});
+  const beforeAcceptance=await snapshot(adminCookie,companyA);
+  assert.equal((await accept(request('/api/invitations/accept',{token:pendingToken},otherCookie))).status,400);
+  const afterAcceptance=await snapshot(adminCookie,companyA);
+  assert.equal(afterAcceptance.people.some((p:{email:string})=>p.email===outsiderEmail),false);
+  assert.equal(afterAcceptance.assignments.length,beforeAcceptance.assignments.length);
+  await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:6});
+  // Simultaneous demotions must retain one active administrator.
+  const outcomes=await Promise.all([update(request('/api/settings',{action:'member',id:first.people[0].id,role:'employee',active:true,version:1},adminCookie,companyA)),update(request('/api/settings',{action:'member',id:employeeId,role:'employee',active:true,version:7},employeeCookie,companyA))]);
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409]);
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
