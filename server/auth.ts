@@ -101,8 +101,8 @@ async function resolveLink(client:PoolClient,kind:string,token:unknown):Promise<
   if(!p)throw new HttpError(400,'This account is no longer available.');
   return p;
 }
-export async function markMailboxVerified(client:PoolClient,id:string,uid:string) {
-  await tenantAuth().updateUser(uid,{emailVerified:true});
+export async function markMailboxVerified(client:PoolClient,id:string) {
+  // Claim records the proof from its own email link or invitation.
   await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[id]);
 }
 export async function authGet(request:Request) {
@@ -115,7 +115,7 @@ export async function authGet(request:Request) {
       if(!token.includes('.')) {
         const p=await resolveLink(client,'verify-email',token);
         if(!p.uid)throw new HttpError(409,'Sign in and request a new verification email.');
-        await markMailboxVerified(client,p.id,p.uid);
+        await markMailboxVerified(client,p.id);
         return;
       }
       // Honor unexpired mailbox links issued before the identity cutover.
@@ -124,8 +124,7 @@ export async function authGet(request:Request) {
       const p=legacy&&typeof legacy.email==='string'&&typeof legacy.exp==='number'&&!legacy.updateTo
         ? await profile(legacy.email.toLowerCase(),client) : undefined;
       if(!p||legacy?.userId!==p.id)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
-      if(p.uid)await markMailboxVerified(client,p.id,p.uid);
-      else await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+      await markMailboxVerified(client,p.id);
     });
     return new Response(null,{status:302,headers:{Location:appOrigin()+next}});
   }

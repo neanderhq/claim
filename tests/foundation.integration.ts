@@ -14,6 +14,7 @@ import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
 import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
+import { nativeUser } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
@@ -123,6 +124,24 @@ test('empty-install migrations, real authentication, company administration and 
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409]);
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
+});
+test('a single-use Claim email link verifies the bound profile without changing the identity tenant',async()=>{
+  const email='verification@example.test';
+  const cookie=await signup(email);
+  const first=await auth('get-session',undefined,cookie);
+  assert.equal((await first.json()).user.emailVerified,false);
+  const message=await queued(email,'Verify your email');
+  const link=message.text.match(/https?:\/\/[^\s]+/)?.[0];
+  assert.ok(link);
+  const url=new URL(link);
+  assert.equal(url.origin,origin);
+  assert.equal(url.pathname,'/api/auth/verify-email');
+  const verification=await auth('verify-email'+url.search);
+  assert.equal(verification.status,302);
+  const verified=await auth('get-session',undefined,cookie);
+  assert.equal((await verified.json()).user.emailVerified,true);
+  assert.equal((await nativeUser(email))?.emailVerified,false);
+  assert.equal((await auth('verify-email'+url.search)).status,400);
 });
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
