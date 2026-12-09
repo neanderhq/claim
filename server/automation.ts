@@ -153,7 +153,6 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-// Account verification and recovery mail have no company and take the first due slots.
 export async function runJobs(transport: typeof fetch=fetch, max=20) {
   await transaction(async client => {
     const stale=await client.query(`
@@ -166,6 +165,8 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
+    // Reserve the second claim for due company work. Other claims prioritize account sends over receipt lookups.
+    const preferCompany = i===1;
     const job = await transaction(async client => (await client.query<Job>(`
       WITH due AS (
         SELECT id,status FROM delivery_jobs
@@ -173,13 +174,18 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
         )
-        ORDER BY (company_id IS NOT NULL),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        ORDER BY CASE
+          WHEN $1::boolean AND company_id IS NOT NULL THEN 0
+          WHEN company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
+            AND managed_phase IS DISTINCT FROM 'unknown' AND managed_phase IS DISTINCT FROM 'receipted' THEN 1
+          ELSE 2
+        END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,
         (SELECT name FROM companies WHERE id=j.company_id) AS company_name
-    `)).rows[0]);
+    `,[preferCompany])).rows[0]);
     if (!job) break;
     let result: Delivery | null;
     try {

@@ -199,11 +199,63 @@ test('employee imports and individual invitations share a company budget and rec
   assert.equal((await runJobs(noDispatch,1)).processed,1);
   assert.deepEqual((await query('SELECT status FROM delivery_jobs WHERE company_id IS NULL')).rows,[{status:'qa_blocked'}]);
   assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE company_id=$1 AND status='pending'",[company])).rows[0].n,100);
+
+  const [failed, released]=(await query<{id:string}>(
+    'SELECT id FROM delivery_jobs WHERE company_id=$1 ORDER BY id LIMIT 2',[company],
+  )).rows;
+  await query('UPDATE delivery_jobs SET created_at=now() WHERE company_id=$1 AND id<>$2',[company,failed.id]);
+  await query("UPDATE delivery_jobs SET status='failed',managed_phase='prepared',attempts=1 WHERE id=$1",[failed.id]);
+  await mutate(admin,company,{...invite,email:'next-budget@example.test'});
+  const retry={action:'retryDelivery',id:failed.id};
+  await mutate(admin,company,retry,429);
+  assert.equal((await query('SELECT status FROM delivery_jobs WHERE id=$1',[failed.id])).rows[0].status,'failed');
+  await query("UPDATE delivery_jobs SET status='qa_blocked' WHERE id=$1",[released.id]);
+  const dailyLimit=await mutate(admin,company,{...invite,email:'daily-budget@example.test'},429);
+  assert.match((await dailyLimit.json()).error,/recipients in 24 hours/);
+  await mutate(admin,company,retry);
+  assert.equal((await query('SELECT status FROM delivery_jobs WHERE id=$1',[failed.id])).rows[0].status,'retry');
+
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours' WHERE company_id=$1",[company]);
+  const [unknown, receipted]=(await query<{id:string;event_key:string}>(
+    "SELECT id,event_key FROM delivery_jobs WHERE company_id=$1 AND status='pending' ORDER BY id LIMIT 2",[company],
+  )).rows;
+  await query("UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown' WHERE id=$1",[unknown.id]);
+  await query("UPDATE delivery_jobs SET status='queued',managed_phase='receipted' WHERE id=$1",[receipted.id]);
+  const replacement={...invite,email:'expired-budget@example.test'};
+  await mutate(admin,company,replacement,429);
+  await query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE company_id=$1 AND id IN ($2,$3)",
+    [company,unknown.event_key.slice(11),receipted.event_key.slice(11)]);
+  await mutate(admin,company,replacement);
+  await mutate(admin,company,{...replacement,email:'expired-budget-second@example.test'});
+  await mutate(admin,company,{...replacement,email:'expired-budget-third@example.test'},429);
+  assert.equal((await state(unknown.event_key)).status,'uncertain');
+  assert.equal((await state(receipted.event_key)).status,'queued');
+  await mutate(admin,company,{action:'retryDelivery',id:unknown.id},409);
+  await mutate(admin,company,{action:'retryDelivery',id:receipted.id},409);
 });
 
 const state=async (event:string)=>(await query<{id:string;status:string;attempts:number;provider_id:string|null;managed_request:string|null;managed_phase:string|null}>(
   'SELECT id,status,attempts,provider_id,managed_request,managed_phase FROM delivery_jobs WHERE event_key=$1',[event],
 )).rows[0];
+
+test('a bounded delivery batch reserves a company claim when older account receipts are due',async()=>{
+  await clearOutbox();
+  const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
+  const message={to:'queued@example.test',subject:'Queue fixture',text:'Fictional queue notice'};
+  await queueEmail(message,'reset:poll-first');
+  await queueEmail(message,'reset:poll-second');
+  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',
+    next_at=now()-interval '1 minute' WHERE company_id IS NULL`);
+  await queueEmail(message,'company-mail',undefined,companyId);
+  await queueEmail({...message,resetIdentifier:'queue-fixture'},'reset:new-send');
+  const unavailableReceipt:typeof fetch=async()=>new Response(null,{status:404});
+  assert.equal((await runJobs(unavailableReceipt,1)).processed,1);
+  assert.equal((await state('reset:new-send')).status,'qa_blocked');
+  assert.equal((await runJobs(unavailableReceipt,2)).processed,2);
+  assert.equal((await state('company-mail')).status,'qa_blocked');
+  assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE status='uncertain' AND next_at<=now()")).rows[0].n,1);
+});
+
 const due=(id:string)=>query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[id]);
 const workerRestart=()=>promisify(execFile)(process.execPath,[
   '--import','tsx','--input-type=module','-e',
