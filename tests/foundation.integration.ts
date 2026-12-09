@@ -13,6 +13,7 @@ import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
 import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { authPost } from '../server/auth';
 import { transaction } from '../server/transaction';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
@@ -49,8 +50,23 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await me(request('/api/me'))).status,401);
   assert.equal((await setup(request('/api/setup',{name:'Wrong',currency:'EUR',setupKey:'wrong'},adminCookie))).status,403);
   assert.equal((await setup(request('/api/setup',{},adminCookie,'',{Origin:'https://attacker.test'}))).status,403);
+  const sharedSetupKey=createHash('sha256').update('company-bootstrap').digest('hex');
+  const sharedSetupCount=async()=>Number((await query('SELECT count FROM request_limits WHERE key=$1',[sharedSetupKey])).rows[0]?.count??0);
+  const beforeAnonymous=await sharedSetupCount();
+  assert.equal(beforeAnonymous,1);
   for(let i=0;i<6;i++)assert.equal((await setup(request('/api/setup',{}))).status,401);
+  assert.equal(await sharedSetupCount(),beforeAnonymous);
   const companyA=await createCompany(adminCookie,'Company A'),companyB=await createCompany(otherCookie,'Company B');
+  for(let i=0;i<3;i++)assert.equal((await setup(request('/api/setup',{},adminCookie))).status,403);
+  // A remote identity check would reject the changed email before returning the quota error.
+  const changedEmail='setup-quota@example.test';
+  await query('UPDATE auth_user SET email=$1 WHERE email=$2',[changedEmail,adminEmail]);
+  try {
+    assert.equal((await me(request('/api/me',undefined,adminCookie))).status,401);
+    assert.equal((await setup(request('/api/setup',{},adminCookie))).status,429);
+  } finally {
+    await query('UPDATE auth_user SET email=$1 WHERE email=$2',[adminEmail,changedEmail]);
+  }
   const a=await snapshot(adminCookie,companyA),b=await snapshot(otherCookie,companyB);
   assert.equal(a.people.length,1);assert.equal(b.people.length,1);
   assert.equal((await settings(request('/api/settings',undefined,adminCookie,companyB,{'x-claim-role':'admin'}))).status,403);
@@ -125,6 +141,19 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
 });
+test('production sign-in requires an edge signing secret',async()=>{
+  const savedEnvironment=process.env.NODE_ENV, savedSecret=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  process.env.NODE_ENV='production';
+  delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  try {
+    await assert.rejects(authPost(request('/api/auth/sign-in/email',{}),'sign-in/email',{}),{status:503});
+  } finally {
+    if(savedEnvironment===undefined)delete process.env.NODE_ENV;
+    else process.env.NODE_ENV=savedEnvironment;
+    if(savedSecret===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+    else process.env.CLAIM_EDGE_REQUESTER_SECRET=savedSecret;
+  }
+});
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
@@ -147,7 +176,8 @@ test('reset expired/used tokens, password changes and session revocation',async(
   assert.equal((await auth('reset-password',{token,newPassword:'Reset-password-12345'})).status,400);
   const requested=await auth('request-password-reset',{email});assert.equal(requested.status,200);
   token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
-  const result=await auth('reset-password',{token,newPassword:'Reset-password-12345'});assert.equal(result.status,200,JSON.stringify(await result.clone().json()));
+  const resetPassword='Reset-password-12345';
+  const result=await auth('reset-password',{token,newPassword:resetPassword});assert.equal(result.status,200,JSON.stringify(await result.clone().json()));
   assert.equal((await auth('reset-password',{token,newPassword:'Replay-password-12345'})).status,400);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,401);
   const resetCookie=await signin(email,'Reset-password-12345');assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND user_id=(SELECT id FROM auth_user WHERE email=$2) AND active AND role='admin'",[securityCompany,email])).rows[0].n),1);
@@ -166,20 +196,35 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const secret=randomBytes(32).toString('hex');
   process.env.CLAIM_EDGE_REQUESTER_SECRET=secret;
   const requesterA=randomBytes(32).toString('hex'),requesterB=randomBytes(32).toString('hex');
-  const from=(requester:string,action:string,body:unknown)=>{
-    const signal=`${Math.floor(Date.now()/1000)}.${requester}`;
-    const signature=createHmac('sha256',secret).update(signal).digest('hex');
+  const from=(requester:string,action:string,body:unknown,{age=0,invalidSignature=false}={})=>{
+    const signal=`${Math.floor(Date.now()/1000)-age}.${requester}`;
+    const signed=createHmac('sha256',secret).update(signal).digest('hex');
+    const signature=invalidSignature?(signed[0]==='0'?'1':'0')+signed.slice(1):signed;
     return authPOST(request('/api/auth/'+action,body,'','',{'x-claim-edge-requester':`${signal}.${signature}`}));
   };
   try {
     assert.equal((await auth('sign-in/email',{email})).status,403);
+    assert.equal((await from(requesterA,'sign-in/email',{email},{invalidSignature:true})).status,403);
+    assert.equal((await from(requesterA,'sign-in/email',{email},{age:120})).status,403);
     for(let i=0;i<5;i++)assert.equal((await from(requesterA,'sign-in/email',{email})).status,401);
     assert.equal((await from(requesterA,'sign-in/email',{email})).status,429);
     assert.equal((await from(requesterB,'sign-in/email',{email})).status,401);
+    assert.equal((await from(requesterB,'sign-in/email',{email,password:resetPassword})).status,200);
 
-    for(let i=0;i<3;i++)assert.equal((await from(requesterA,'request-password-reset',{email})).status,200);
+    const recoveryCounts=async()=>(await query<{jobs:number;tokens:number}>(`SELECT
+      (SELECT count(*)::int FROM delivery_jobs) AS jobs,
+      (SELECT count(*)::int FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email=$1)) AS tokens`,[email])).rows[0];
+    const beforeRecovery=await recoveryCounts();
+    assert.equal((await from(requesterA,'request-password-reset',{email})).status,200);
+    const firstReset=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+    assert.ok(firstReset);
+    for(let i=0;i<2;i++)assert.equal((await from(requesterA,'request-password-reset',{email})).status,200);
+    const atMailboxCap=await recoveryCounts();
+    assert.deepEqual(atMailboxCap,{jobs:beforeRecovery.jobs+3,tokens:beforeRecovery.tokens+3});
     assert.equal((await from(requesterA,'request-password-reset',{email})).status,429);
     assert.equal((await from(requesterB,'request-password-reset',{email})).status,200);
+    assert.deepEqual(await recoveryCounts(),atMailboxCap);
+    assert.equal((await from(requesterB,'reset-password',{token:firstReset,newPassword:'Capped-reset-password-12345'})).status,200);
   } finally {
     if(saved===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
     else process.env.CLAIM_EDGE_REQUESTER_SECRET=saved;

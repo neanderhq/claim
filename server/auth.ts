@@ -23,6 +23,7 @@ const sessionActions=new Set(['send-verification-email','sign-out','revoke-sessi
 
 function edgeRequester(request:Request) {
   const secret=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  if(!secret&&process.env.NODE_ENV==='production')throw new HttpError(503,'Claim account services are not configured yet.');
   if(!secret)return;
   if(secret.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
   const invalidSignal=new HttpError(403,'Open Claim from its configured address and try again.');
@@ -82,13 +83,14 @@ async function openSession(client:PoolClient,p:Profile,request:Request) {
   return Response.json({user:wireUser(p)}, {headers:{'Set-Cookie':cookie(raw)}});
 }
 
-export async function getSession(request:Request) {
+export async function getSession(request:Request,beforeLookup?:(userId:string)=>Promise<void>) {
   const raw=request.headers.get('cookie')?.match(/(?:^|;\s*)claim-session=([\w-]{43})(?:;|$)/)?.[1];
   if(!raw)return null;
   const record=(await query<Profile&{session_id:string;started_at:Date}>(`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,s.id AS session_id,s.created_at AS started_at
     FROM auth_session s JOIN auth_user u ON u.id=s.user_id JOIN auth_account n ON n.user_id=u.id AND n.provider_id=$2
     WHERE s.token=$1 AND s.expires_at>now()`,[digest(raw),identityProvider])).rows[0];
   if(!record?.uid)return null;
+  await beforeLookup?.(record.id);
   try {
     const remote=await tenantAuth().getUser(record.uid);
     if(remote.disabled||remote.email?.toLowerCase()!==record.email.toLowerCase()||

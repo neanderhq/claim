@@ -7,7 +7,7 @@ import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
 import { transaction } from './transaction';
-import { actor, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
+import { actor, assertLimitAvailable, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
 const roles = ['admin','finance','manager','employee'];
 function role(value: unknown) { if (typeof value !== 'string' || !roles.includes(value)) throw new HttpError(400,'Choose a valid role.'); return value; }
 function currency(value: unknown) { const code = text(value,'Currency'); if (!Intl.supportedValuesOf('currency').includes(code)) throw new HttpError(400,'Choose an ISO currency.'); return code; }
@@ -16,9 +16,16 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
 export async function bootstrap(request: Request) {
   sameOrigin(request);
-  const session = await identity(request);
-  await limit(`company-bootstrap:${session.user.id}`,5);
-  await limit('company-bootstrap',60);
+  const accountLimit = 5;
+  const sharedLimit = 60;
+  const session = await identity(request, async userId => {
+    // A locally recognized session can spend lookup attempts before remote verification.
+    await assertLimitAvailable(`company-bootstrap:${userId}`,accountLimit);
+    await assertLimitAvailable('company-bootstrap',sharedLimit);
+    await limit(`company-bootstrap-lookup:${userId}`,accountLimit);
+  });
+  await limit(`company-bootstrap:${session.user.id}`,accountLimit);
+  await limit('company-bootstrap',sharedLimit);
   const body = await jsonBody(request);
   const expected = process.env.COMPANY_SETUP_KEY;
   if (!expected || expected.length < 32) throw new HttpError(503,'Company setup has not been configured.');

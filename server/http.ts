@@ -15,8 +15,13 @@ export async function takeLimit(key: string, max: number, client?: PoolClient) {
 export async function limit(key: string, max = 60) {
   if (!await takeLimit(key, max)) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
 }
-export async function identity(request: Request) {
-  const session = await getSession(request);
+export async function assertLimitAvailable(key: string, max: number) {
+  const hash = createHash('sha256').update(key).digest('hex');
+  const result = await query('SELECT 1 FROM request_limits WHERE key=$1 AND expires_at>=now() AND count>=$2', [hash,max]);
+  if (result.rowCount) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
+}
+export async function identity(request: Request, beforeLookup?: (userId: string) => Promise<void>) {
+  const session = await getSession(request,beforeLookup);
   if (!session) throw new HttpError(401, 'Sign in to Claim to continue.');
   return session;
 }
