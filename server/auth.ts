@@ -6,7 +6,7 @@ import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { HttpError, limit } from './http';
-import { nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
+import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
 
 const identityProvider='neander-identity';
@@ -159,10 +159,9 @@ async function lockActiveSession(client:PoolClient,session:NonNullable<Awaited<R
   const active=await client.query('SELECT id FROM auth_session WHERE id=$1 AND expires_at>clock_timestamp()',[session.session.id]);
   if(!active.rowCount)throw new HttpError(401,'Sign in to continue.');
 }
-export async function markMailboxVerified(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
+export async function requireVerifiedSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
   await lockActiveSession(client,session);
-  await tenantAuth().updateUser(session.uid,{emailVerified:true});
-  await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[session.user.id]);
+  if(!session.user.emailVerified)throw new HttpError(403,'Verify your email before accepting this invitation.');
 }
 export async function authGet(request:Request) {
   const url=new URL(request.url),action=url.pathname.replace('/api/auth/','');
@@ -201,7 +200,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const emailQueued=await transaction(async client=>{
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
-      const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},undefined,client);
+      const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},`enrollment:${identifier}`,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
       return queued;
     });
@@ -236,11 +235,13 @@ export async function authPost(request:Request,action:string,body:Record<string,
       const uid=p?.uid??p?.id??'claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
       const remote=await nativeUser(email);
       if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-      const attributes={password,displayName:name,emailVerified:true};
       if(remote) {
-        await tenantAuth().updateUser(uid,attributes);
+        await tenantAuth().updateUser(uid,{password,displayName:name});
         await tenantAuth().revokeRefreshTokens(uid);
-      } else await tenantAuth().createUser({uid,email,...attributes});
+      } else {
+        const claims=await enrollPassword({uid,email,password,displayName:name,emailVerified:true});
+        if(claims.uid!==uid)throw failedCredentials();
+      }
       const id=p?.id??randomUUID();
       if(p) {
         await client.query('UPDATE auth_user SET name=$2,email_verified=true,updated_at=now() WHERE id=$1',[id,name]);
@@ -263,9 +264,9 @@ export async function authPost(request:Request,action:string,body:Record<string,
         if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
         const remote=await nativeUser(email);
         if(remote&&remote.uid!==p.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-        const migrated=remote??await tenantAuth().createUser({uid:p.id, email,password,displayName:p.name,emailVerified:p.email_verified});
-        const claims=await passwordSignIn(email,password);
-        if(claims.uid!==migrated.uid)throw failedCredentials();
+        const claims=remote?await passwordSignIn(email,password):
+          await enrollPassword({uid:p.id,email,password,displayName:p.name,emailVerified:p.email_verified});
+        if(claims.uid!==p.id)throw failedCredentials();
         await linkProfile(client,p.id,claims.uid);
         p={...p,uid:claims.uid,legacy_password:null};
       } else {
@@ -311,7 +312,10 @@ export async function authPost(request:Request,action:string,body:Record<string,
       if(remote) {
         await tenantAuth().updateUser(uid,{password,emailVerified:true});
         await tenantAuth().revokeRefreshTokens(uid);
-      } else await tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true});
+      } else {
+        const claims=await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true});
+        if(claims.uid!==uid)throw failedCredentials();
+      }
       await linkProfile(client,p.id,uid);
       await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
       await finishRecovery(client,p.id);

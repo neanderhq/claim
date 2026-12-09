@@ -1,5 +1,5 @@
 import { canRetryDelivery, emailConfigured, retryDelivery } from './automation';
-import { markMailboxVerified } from './auth';
+import { requireVerifiedSession } from './auth';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
@@ -140,10 +140,17 @@ export async function acceptInvitation(request: Request) {
     if (!found.rowCount) throw new HttpError(400,'Invitation is invalid or expired.');
     const companyId = found.rows[0].company_id;
     await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyId]);
-    const result = await client.query('SELECT * FROM invitations WHERE token_hash=$1 AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL FOR UPDATE',[hash(token)]);
+    const result = await client.query(
+      `SELECT i.* FROM invitations i
+       JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
+       WHERE i.token_hash=$1 AND i.company_id=$2 AND i.expires_at>now() AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+         AND m.active AND m.role='admin'
+       FOR UPDATE OF i`,
+      [hash(token),companyId],
+    );
     const invite = result.rows[0];
     if (!invite || invite.email !== session.user.email.toLowerCase()) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
-    if (!session.user.emailVerified) await markMailboxVerified(client,session);
+    await requireVerifiedSession(client,session);
     const existing = await client.query('SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2',[companyId,session.user.id]);
     if (existing.rowCount) throw new HttpError(409,'You already belong to this company.');
     const id = randomUUID();
