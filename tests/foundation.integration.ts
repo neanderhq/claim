@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hashPassword } from 'better-auth/crypto';
@@ -437,6 +437,40 @@ test('verification survives repeated opens and recovery failures without keeping
   assert.ok(await signin(email,newPassword));
 });
 
+test('enrollment from a legacy verification link expires at the original deadline',async context=>{
+  const id=randomUUID(),email='legacy-enrollment@example.test';
+  await query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Existing profile',email]);
+
+  const secret=process.env.BETTER_AUTH_SECRET;
+  assert.ok(secret);
+  const exp=Math.floor(Date.now()/1000)-60;
+  const header=Buffer.from(JSON.stringify({alg:'HS256'})).toString('base64url');
+  const payload=Buffer.from(JSON.stringify({email,userId:id,iat:exp-3600,exp})).toString('base64url');
+  const signed=`${header}.${payload}`;
+  const legacyToken=`${signed}.${createHmac('sha256',secret).update(signed).digest('base64url')}`;
+
+  // Set the application clock before the deadline for the exchange. PostgreSQL stays on wall time.
+  context.mock.timers.enable({apis:['Date'],now:(exp-60)*1000});
+  let verification:Response;
+  try {verification=await auth(`verify-email?token=${legacyToken}`);}
+  finally {context.mock.timers.reset();}
+  assert.equal(verification.status,302);
+  assert.equal(cookies(verification),'');
+  const enrollmentURL=new URL(verification.headers.get('location')!);
+  assert.equal(enrollmentURL.pathname,'/sign-up');
+  const token=enrollmentURL.searchParams.get('token');
+  assert.ok(token);
+  const {rows}=await query<{expires_at:Date}>('SELECT expires_at FROM auth_verification WHERE value=$1',[email]);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].expires_at.getTime(),exp*1000);
+
+  const completion=await auth('complete-sign-up',{token,name:'Updated profile',password:randomUUID()});
+  assert.equal(completion.status,400);
+  assert.equal(cookies(completion),'');
+  assert.deepEqual((await query('SELECT name,email_verified FROM auth_user WHERE id=$1',[id])).rows,
+    [{name:'Existing profile',email_verified:false}]);
+});
+
 test('only the mailbox holder chooses credentials and receives the first session',async()=>{
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const saved=process.env.EMAIL_OUTBOX_KEY;process.env.EMAIL_OUTBOX_KEY='A'.repeat(43);
@@ -447,6 +481,8 @@ test('only the mailbox holder chooses credentials and receives the first session
     assert.equal(cookies(pending),'');
     assert.deepEqual(await pending.json(),{success:true});
     assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[email])).rowCount,0);
+    const provider=tenantAuth();
+    await assert.rejects(provider.getUserByEmail(email),{code:'auth/user-not-found'});
     assert.equal((await auth('sign-in/email',{email,password:otherPassword})).status,401);
     const token=await enrollmentToken(email);
     const repeated=await auth('sign-up/email',{email});
@@ -459,6 +495,7 @@ test('only the mailbox holder chooses credentials and receives the first session
     const {user}=await (await auth('get-session',undefined,cookie)).json();
     assert.equal(user.emailVerified,true);
     assert.equal(user.name,'Mailbox Holder');
+    assert.equal((await provider.getUserByEmail(email)).emailVerified,true);
     assert.equal((await auth('sign-in/email',{email,password:otherPassword})).status,401);
     assert.ok(await signin(email,ownerPassword));
     assert.equal((await auth('complete-sign-up',{token,name:'Mailbox Holder',password:ownerPassword})).status,400);

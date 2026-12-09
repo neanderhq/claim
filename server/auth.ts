@@ -111,10 +111,10 @@ async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-
   if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},undefined,client);
   else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},undefined,client);
 }
-async function enrollmentLink(client:PoolClient,email:string,next:string) {
+async function enrollmentLink(client:PoolClient,email:string,next:string,expiresBy=Infinity) {
   const token=randomBytes(32).toString('base64url');
   const identifier=digest('complete-sign-up:'+token);
-  const expiresAt=Date.now()+tokenAge;
+  const expiresAt=Math.min(Date.now()+tokenAge,expiresBy);
   const target=enrollmentTarget(token,next);
   await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,email,new Date(expiresAt)]);
   return {target,identifier,expiresAt};
@@ -179,10 +179,10 @@ export async function authGet(request:Request) {
       // Honor unexpired mailbox links issued before the identity cutover.
       const secret=process.env.BETTER_AUTH_SECRET;
       const legacy=secret&&secret.length>=32 ? await verifyJWT(token,secret) : null;
-      const p=legacy&&typeof legacy.email==='string'&&typeof legacy.exp==='number'&&!legacy.updateTo
-        ? await profile(legacy.email.toLowerCase(),client) : undefined;
-      if(!p||legacy?.userId!==p.id)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
-      return p.email_verified ? appOrigin()+next : (await enrollmentLink(client,p.email.toLowerCase(),next)).target.href;
+      if(!legacy||typeof legacy.email!=='string'||typeof legacy.exp!=='number'||legacy.updateTo)throw invalidLink();
+      const p=await profile(legacy.email.toLowerCase(),client);
+      if(!p||legacy.userId!==p.id)throw invalidLink();
+      return p.email_verified ? appOrigin()+next : (await enrollmentLink(client,p.email.toLowerCase(),next,legacy.exp*1000)).target.href;
     });
     return new Response(null,{status:302,headers:{Location:location,'Referrer-Policy':'no-referrer'}});
   }
