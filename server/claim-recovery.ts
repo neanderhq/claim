@@ -17,7 +17,12 @@ function digestBytes(value:Buffer){return createHash('sha256').update(value).dig
 
 const backupBudget=64*1024*1024;
 const maxConcurrentBackups=2;
+const backupIdleMs=30_000;
 let activeBackups=0;
+
+function backupTooLarge(){
+ return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
+}
 
 // Stage bounded JSON fragments in the same snapshot as the size check and binary reads.
 export async function stageCompanyBackup(c:PoolClient,a:Actor){
@@ -32,49 +37,62 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
    (SELECT COALESCE(sum(4 * ((octet_length(csv_bytes)::bigint + 2) / 3 +
                             (octet_length(pdf_bytes)::bigint + 2) / 3)), 0)
     FROM export_batches WHERE company_id=$1) AS bytes`,tenant);
- let projectedBytes=Number(projection.rows[0].bytes);
+ const signatureBytes=Buffer.byteLength(',"signature":""}')+64;
+ let projectedBytes=Number(projection.rows[0].bytes)+signatureBytes;
  const chunks:string[]=[];
  function append(chunk:string){
   projectedBytes+=Buffer.byteLength(chunk);
-  if(projectedBytes>backupBudget)throw new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
+  if(projectedBytes>backupBudget)throw backupTooLarge();
   chunks.push(chunk);
  }
  append('{"format":"claim-company-backup-v1"');
- const company=(await c.query('SELECT * FROM companies WHERE id=$1',tenant)).rows[0];
+ const {rows:[companyResult]}=await c.query<{row:RecoveryRow|null}>(`SELECT
+   CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $2 THEN to_jsonb(t) END AS row
+   FROM companies t WHERE id=$1`,[a.company_id,backupBudget-projectedBytes]);
+ if(!companyResult)throw new HttpError(404,'Current company no longer exists.');
+ const company=companyResult.row;
+ if(company===null)throw backupTooLarge();
  append(`,"company":${JSON.stringify(company)},"companyId":${JSON.stringify(a.company_id)},"createdAt":${JSON.stringify(new Date().toISOString())},"tables":{`);
 
  const manifest:ReceiptSummary[]=[];
  const currentDecisionIds:string[]=[];
  const exportSlots:{id:string;csv:number;pdf:number}[]=[];
+ const csvField=',"csv_bytes_base64":"';
+ const pdfField='","pdf_bytes_base64":"';
  for(const [tableIndex,table] of tables.entries()){
   // Project binary-free rows before converting to JSON.
   const columns=table==='receipts'?'id,company_id,line_id,filename,mime,size,sha256,uploaded_by,created_at'
    :table==='export_batches'?'id,company_id,version,created_by,created_at,report_revision_ids,csv_sha256,pdf_sha256':'*';
   const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';
-  const order=table==='receipts'?'ORDER BY id':'';
-  await c.query(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT to_jsonb(t) AS row FROM (SELECT ${columns} FROM "${table}" WHERE ${where} ${order}) t`,tenant);
   append(`${tableIndex?',':''}"${table}":[`);
+  const order=table==='receipts'?'ORDER BY t.id ':'';
+  const rowOverhead=table==='export_batches'?1+Buffer.byteLength(csvField+pdfField+'"'):1;
+  // The cursor sends no payload once this table exceeds the remaining metadata budget.
+  await c.query(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT
+    CASE WHEN sum(octet_length(convert_to(to_jsonb(t)::text,'UTF8'))::bigint + $3)
+      OVER (${order}ROWS UNBOUNDED PRECEDING) <= $2 THEN to_jsonb(t) END AS row
+    FROM (SELECT ${columns} FROM "${table}" WHERE ${where}) t ${order}`,[a.company_id,backupBudget-projectedBytes,rowOverhead]);
   let first=true;
   while(true){
-   const {rows}=await c.query<{row:RecoveryRow}>('FETCH FORWARD 64 FROM backup_rows');
-   for(const {row} of rows){
-    if(!first)append(',');
-    first=false;
-    if(table==='export_batches'){
-     // Reserve space in the output sequence for files already counted in the projection.
-     append(JSON.stringify(row).slice(0,-1)+',"csv_bytes_base64":"');
-     const csv=chunks.push('')-1;
-     append('","pdf_bytes_base64":"');
-     const pdf=chunks.push('')-1;
-     append('"}');
-     exportSlots.push({id:String(row.id),csv,pdf});
-    }else{
-     append(JSON.stringify(row));
-     if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
-     if(table==='expense_reports')currentDecisionIds.push(...await findCurrentDecisionIds(c,a,row));
-    }
+   const {rows:[result]}=await c.query<{row:RecoveryRow|null}>('FETCH FORWARD 1 FROM backup_rows');
+   if(!result)break;
+   const {row}=result;
+   if(row===null)throw backupTooLarge();
+   if(!first)append(',');
+   first=false;
+   if(table==='export_batches'){
+    // Reserve space in the output sequence for files already counted in the projection.
+    append(JSON.stringify(row).slice(0,-1)+csvField);
+    const csv=chunks.push('')-1;
+    append(pdfField);
+    const pdf=chunks.push('')-1;
+    append('"}');
+    exportSlots.push({id:String(row.id),csv,pdf});
+   }else{
+    append(JSON.stringify(row));
+    if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
+    if(table==='expense_reports')currentDecisionIds.push(...await findCurrentDecisionIds(c,a,row));
    }
-   if(rows.length<64)break;
   }
   await c.query('CLOSE backup_rows');
   append(']');
@@ -110,39 +128,63 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
  return chunks;
 }
 
-export async function backupCompany(request:Request){
- const a=await actor(request,['admin']);
- if(activeBackups>=maxConcurrentBackups)throw new HttpError(503,'Company backups are busy. Try again shortly.');
- activeBackups++;
- let release=()=>{activeBackups--;};
- try{
-  const chunks=(await transaction(c=>stageCompanyBackup(c,a))).reverse();
-  const {signal}=request;
-  let finished=false;
-  let abort:()=>void;
-  release=()=>{
-   if(finished)return;
-   finished=true;
-   chunks.length=0;
-   signal.removeEventListener('abort',abort);
-   activeBackups--;
-  };
-  const body=new ReadableStream<Uint8Array>({
+export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSlot:()=>void,idleMs=backupIdleMs){
+ chunks.reverse();
+ let finished=false;
+ let abort:()=>void;
+ let idleTimer:ReturnType<typeof setTimeout>|undefined;
+ function release(){
+  if(finished)return;
+  finished=true;
+  clearTimeout(idleTimer);
+  chunks.length=0;
+  signal.removeEventListener('abort',abort);
+  releaseSlot();
+ }
+ function resetIdleDeadline(controller:ReadableStreamDefaultController<Uint8Array>){
+  clearTimeout(idleTimer);
+  idleTimer=setTimeout(()=>{
+   controller.error(new Error('Company backup download timed out.'));
+   release();
+  },idleMs);
+ }
+ return new ReadableStream<Uint8Array>({
    start(controller){
     abort=()=>{controller.error(signal.reason);release();};
     signal.addEventListener('abort',abort,{once:true});
     if(signal.aborted)abort();
+    else resetIdleDeadline(controller);
    },
    pull(controller){
     while(chunks.length){
      const chunk=chunks.pop();
-     if(chunk){controller.enqueue(Buffer.from(chunk));return;}
+     if(chunk){
+      controller.enqueue(Buffer.from(chunk));
+      if(chunks.length)resetIdleDeadline(controller);
+      else {controller.close();release();}
+      return;
+     }
     }
     controller.close();
     release();
    },
    cancel:release
-  });
+ });
+}
+
+export async function backupCompany(request:Request){
+ const a=await actor(request,['admin']);
+ if(activeBackups>=maxConcurrentBackups)throw new HttpError(503,'Company backups are busy. Try again shortly.');
+ activeBackups++;
+ let released=false;
+ function release(){
+  if(released)return;
+  released=true;
+  activeBackups--;
+ }
+ try{
+  const chunks=await transaction(c=>stageCompanyBackup(c,a));
+  const body=streamCompanyBackup(chunks,request.signal,release);
   return new Response(body,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
  }catch(error){
   release();
@@ -182,7 +224,11 @@ async function insertRow(c:PoolClient,table:Table,row:RecoveryRow,restorerId:str
  const json=JSON.stringify(v);try{await c.query(`INSERT INTO "${table}" SELECT * FROM jsonb_populate_record(NULL::"${table}",$1::jsonb)`,[json]);}catch(e){throw new Error(`Recovery insert failed for ${table}: ${(e as Error).message}`);}
 }
 export async function restoreCompany(request:Request){
- const a=await actor(request,['admin']);let raw:string;try{raw=await boundedText(request,80*1024*1024); }catch(e){throw e;}
+ const a=await actor(request,['admin']);
+ return restoreCompanyBackup(a,await boundedText(request,80*1024*1024));
+}
+
+export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=transaction){
  let parsed:unknown;try{parsed=JSON.parse(raw);}catch{throw new HttpError(400,'Provide a valid Claim backup JSON file.');}
  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new HttpError(400,'Provide a valid Claim backup JSON file.');
  const backup=parsed as RecoveryRow,supplied=backup.signature;delete backup.signature;if(backup.format!=='claim-company-backup-v1'||typeof supplied!=='string'||! /^[0-9a-f]{64}$/.test(supplied))throw new HttpError(400,'Backup signature is invalid.');const expected=Buffer.from(sign(backup),'hex'),actual=Buffer.from(supplied,'hex');if(expected.length!==actual.length||!timingSafeEqual(expected,actual))throw new HttpError(400,'Backup signature is invalid.');
@@ -194,7 +240,7 @@ export async function restoreCompany(request:Request){
  const manifestById=new Map<string,ReceiptSummary>(summaryRows.map(r=>[String(r.id),r]));
  for(const r of data.receipts){const manifest=receiptManifest.get(String(r.id)),summary=manifestById.get(String(r.id));if(!manifest||!summary||typeof manifest.base64!=='string')throw new HttpError(400,'Backup is missing receipt bytes.');const b=Buffer.from(manifest.base64,'base64');if(digestBytes(b)!==manifest.sha256||manifest.sha256!==summary.sha256||manifest.table!=='receipts'||manifest.bytes!==summary.bytes||summary.bytes!==Number(r.size)||manifest.sha256!==r.sha256||b.length!==manifest.bytes||b.length!==Number(r.size))throw new HttpError(400,'Receipt SHA256 verification failed.');}
  const companyId=randomUUID(),m=maps(data),restoredCounts:Record<string,number>={},restoredRevisions:Array<{revisionId:string;sourceSha256:string;restoredSha256:string}>=[],sourceTotal=data.expense_lines.reduce((n,row)=>n+BigInt(String(row.company_minor??0)),0n).toString();
- await transaction(async c=>{
+ await runTransaction(async c=>{
   const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active FOR SHARE",[a.id,a.company_id,a.user_id])).rowCount;if(!active)throw new HttpError(403,'Administrator access is no longer active.');
   const source=(await c.query('SELECT name,currency FROM companies WHERE id=$1',[a.company_id])).rows[0];if(!source)throw new HttpError(404,'Current company no longer exists.');
   const sourceUsers=new Set((await c.query('SELECT user_id FROM memberships WHERE company_id=$1',[a.company_id])).rows.map(r=>String(r.user_id)));if(data.memberships.some(row=>!sourceUsers.has(String(row.user_id))))throw new HttpError(400,'Backup contains a membership that was not part of the source company.');
