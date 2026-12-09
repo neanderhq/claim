@@ -176,7 +176,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
         )
-        ORDER BY next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        ORDER BY (event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id

@@ -13,7 +13,7 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
-import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { tenantAuth } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
@@ -574,4 +574,42 @@ test('signup requires a queued email while invitations and password reset record
   const retry=await auth('sign-up/email',{email});
   assert.equal(retry.status,200);
   assert.ok(await enrollmentToken(email));
+});
+
+test('deferred enrollment keeps password reset and invitation delivery available',async()=>{
+  await query('DELETE FROM auth_rate_limit');
+  await query('DELETE FROM request_limits');
+  await clearOutbox();
+  try {
+    const ownerEmail='backlog-owner@example.invalid', inviteEmail='backlog-invite@example.invalid';
+    const owner=await signup(ownerEmail);
+    const company=await createCompany(owner,'Delivery backlog fixture');
+    for(let index=0;index<16;index++){
+      const identifier=randomUUID(), email=`enrollment-fixture-${index}@example.invalid`;
+      const expiresAt=Date.now()+60*60*1000;
+      await query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',
+        [randomUUID(),identifier,email,new Date(expiresAt)]);
+      await queueEmail({to:email,subject:'Verify your email · Claim',text:'Fictional enrollment link',
+        enrollmentIdentifier:identifier,expiresAt,verification:true},'enrollment:'+identifier);
+    }
+
+    const waiting='waiting-enrollment@example.invalid';
+    const deferred=await auth('sign-up/email',{email:waiting});
+    assert.equal(deferred.status,503);
+    assert.equal(cookies(deferred),'');
+    assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[waiting])).rowCount,0);
+
+    assert.equal((await auth('request-password-reset',{email:ownerEmail})).status,200);
+    await mutate(owner,company,{action:'invite',email:inviteEmail,role:'employee'});
+    const aws=await startAwsFixture();
+    await mockMail(aws,async()=>{
+      await runManagedTick();
+      const recipients=aws.emailRequests.flatMap(request=>request.recipients);
+      assert.ok(recipients.includes(ownerEmail),'The managed tick sends the password reset despite older enrollments');
+      assert.ok(recipients.includes(inviteEmail),'The managed tick sends the invitation despite older enrollments');
+    });
+  } finally {
+    await clearOutbox();
+    await query("DELETE FROM auth_verification WHERE value LIKE 'enrollment-fixture-%@example.invalid'");
+  }
 });

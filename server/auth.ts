@@ -206,6 +206,19 @@ export async function authPost(request:Request,action:string,body:Record<string,
           AND j.status NOT IN ('failed','cancelled','rejected','expired')
         LIMIT 1`,[email]);
       if(recent.rowCount)return true;
+      const {rows:[admission]}=await client.query<{locked:boolean}>(
+        "SELECT pg_try_advisory_xact_lock(hashtext('claim-enrollment-mail')) AS locked",
+      );
+      if(!admission.locked)return false;
+      const {rows:[pending]}=await client.query<{count:number}>(`
+        SELECT count(*)::int AS count
+        FROM auth_verification v JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+        WHERE v.expires_at>now() AND (
+          (j.status IN ('pending','retry','not_configured','disabled') AND j.attempts<5)
+          OR j.status='processing'
+          OR (j.status IN ('queued','uncertain') AND j.managed_phase IN ('unknown','receipted'))
+        )`);
+      if(pending.count>=16)return false;
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
       const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},`enrollment:${identifier}`,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
@@ -311,8 +324,10 @@ export async function authPost(request:Request,action:string,body:Record<string,
     });
     return transaction(async client=>{
       await lockIdentity(client,email);
-      await consumeLink(client,identifier);
+      // The first transaction accepted a live link and committed the matching guard.
       await requirePreparedRecovery(client,id,identifier);
+      const consumed=await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND value=$2',[identifier,id]);
+      if(!consumed.rowCount)throw invalidLink();
       const p=await profileById(client,id);
       const remote=await nativeUser(p.email);
       if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
