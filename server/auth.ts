@@ -127,7 +127,9 @@ export async function authGet(request:Request) {
       if(p.uid)await markMailboxVerified(client,p.id,p.uid);
       else await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
     });
-    return new Response(null,{status:302,headers:{Location:appOrigin()+next}});
+    const session=await getSession(request).catch(()=>null);
+    const destination=session?next:`/sign-in?next=${encodeURIComponent(next)}`;
+    return new Response(null,{status:302,headers:{Location:appOrigin()+destination}});
   }
   const session=await getSession(request);
   if(action==='get-session')return Response.json(session?{user:session.user,session:session.session}:null);

@@ -80,7 +80,9 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await (await auth('get-session',undefined,employeeCookie)).json()).user.emailVerified,true);
   const verificationMail=await queued(employeeEmail,'Verify');
   const verificationURL=new URL(verificationMail.text.split(' ').at(-1)!);
-  const verified=await authGET(new Request(verificationURL,{headers:{cookie:employeeCookie}}));assert.ok([200,302].includes(verified.status));
+  const verified=await authGET(new Request(verificationURL,{headers:{cookie:employeeCookie}}));
+  assert.equal(verified.status,302);
+  assert.equal(verified.headers.get('location'),origin+'/account');
   const outsiderVerification=new URL((await queued(outsiderEmail,'Verify')).text.split(' ').at(-1)!);
   assert.ok([200,302].includes((await authGET(new Request(outsiderVerification))).status));
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,400);
@@ -124,8 +126,10 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
 });
-test('signup acknowledges new and registered addresses uniformly',async()=>{
-  const email='signup-response@example.test',body={email,name:'Signup fixture',password};
+test('uniform signup responses and signed-out verification preserve the return path',async()=>{
+  const email='signup-response@example.test';
+  const destination=`/claims/${randomUUID()}?tab=receipts&view=detail`;
+  const body={email,name:'Signup fixture',password,callbackURL:origin+destination};
   const fresh=await auth('sign-up/email',body);
   const existing=await auth('sign-up/email',body);
   for(const response of [fresh,existing]) {
@@ -133,8 +137,24 @@ test('signup acknowledges new and registered addresses uniformly',async()=>{
     assert.deepEqual(await response.json(),{success:true});
     assert.equal(response.headers.get('set-cookie'),null);
   }
-  assert.equal((await queued(email,'Verify')).verification,true);
+  const mail=await queued(email,'Verify');
+  assert.equal(mail.verification,true);
   assert.ok((await queued(email,'Reset')).resetIdentifier);
+
+  const verified=await authGET(new Request(mail.text.split(' ').at(-1)!));
+  assert.equal(verified.status,302);
+  assert.equal(verified.headers.get('set-cookie'),null);
+  const location=verified.headers.get('location');
+  assert.ok(location);
+  const signInURL=new URL(location);
+  assert.equal(signInURL.origin,origin);
+  assert.equal(signInURL.pathname,'/sign-in');
+  assert.equal(signInURL.searchParams.get('next'),destination);
+
+  const cookie=await signin(email);
+  const session=await auth('get-session',undefined,cookie);
+  assert.equal(session.status,200);
+  assert.equal((await session.json()).user.emailVerified,true);
 });
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.

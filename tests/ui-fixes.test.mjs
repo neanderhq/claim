@@ -15,6 +15,7 @@ test('claims waits for session resolution before showing the signed-out message'
 
 test('authentication keeps a safe return path through sign-in, sign-up and verification', () => {
   assert.match(foundation, /safeNextPath\(new URLSearchParams\(window\.location\.search\)\.get\('next'\)\)\|\|nextPath/);
+  assert.match(foundation, /await api\('\/api\/auth\/sign-in\/email',body\); router\.push\(destination \|\| '\/'\)/);
   assert.match(foundation, /callbackURL:window\.location\.origin\+\(destination\|\|'\/account'\) \}\); setMessage\('Check your email for instructions to continue with Claim\.'\);/);
   assert.match(foundation, /authHref\('\/sign-in'\)/);
   assert.match(foundation, /authHref\('\/sign-up'\)/);
