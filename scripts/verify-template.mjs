@@ -128,10 +128,15 @@ async function main(){
   assert.equal(invitationURL.pathname,'/invitation');
   await enrollmentPage.goto(invitationURL.href);
   await enrollmentPage.getByRole('link',{name:'Create account',exact:true}).click();
+  await enrollmentPage.waitForURL(url=>url.pathname==='/sign-up'&&url.searchParams.get('next')===invitationURL.pathname+invitationURL.search);
+  const signupPageURL=new URL(enrollmentPage.url());
+  await expect(enrollmentPage.getByLabel('Your name')).toHaveCount(0);
+  await expect(enrollmentPage.getByLabel('Password')).toHaveCount(0);
   await enrollmentPage.getByLabel('Email address').fill(invitee);
   const submitSignup=enrollmentPage.getByRole('button',{name:'Create account',exact:true});
   await submitSignup.click();
   await expect(enrollmentPage.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
+  await expect(enrollmentPage).toHaveURL(signupPageURL.href);
   await json(await enrollmentPage.request.get(origin+'/api/me'),401);
   await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
   const findSignupMail=()=>aws.inbox.find(mail=>mail.to.includes(invitee)&&mail.subject.startsWith('Verify your email'));
@@ -144,6 +149,7 @@ async function main(){
   assert.equal(enrollmentURL.pathname,'/sign-up');
   assert.ok(enrollmentURL.searchParams.get('next')===invitationURL.pathname+invitationURL.search);
   await enrollmentPage.goto(enrollmentURL.href);
+  await expect(enrollmentPage.getByLabel('Email address')).toHaveCount(0);
   await enrollmentPage.getByLabel('Your name').fill('Template invitee');
   await enrollmentPage.getByLabel('Password').fill(randomUUID());
   await submitSignup.click();

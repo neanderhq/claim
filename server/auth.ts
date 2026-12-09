@@ -46,6 +46,25 @@ async function profile(email:string, client?:PoolClient):Promise<Profile|undefin
   return (client?await client.query<Profile>(sql,params):await query<Profile>(sql,params)).rows[0];
 }
 
+async function lockIdentity(client:PoolClient,email:string) {
+  await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+}
+const recoveryIdentifier=(id:string)=>digest('credential-recovery:'+id);
+async function prepareRecovery(client:PoolClient,id:string,identifier:string) {
+  // Commit this guard before contacting the provider. A failed or ambiguous provider
+  // response must leave the account recoverable by email without reopening sign-in.
+  await client.query("INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,'infinity') ON CONFLICT (identifier) DO UPDATE SET value=excluded.value",
+    [randomUUID(),recoveryIdentifier(id),identifier]);
+  await client.query('DELETE FROM auth_session WHERE user_id=$1',[id]);
+}
+async function requirePreparedRecovery(client:PoolClient,id:string,identifier:string) {
+  const pending=await client.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2',[recoveryIdentifier(id),identifier]);
+  if(!pending.rowCount)throw new HttpError(409,'Another recovery attempt took precedence. Try your link again.');
+}
+async function finishRecovery(client:PoolClient,id:string) {
+  await client.query('DELETE FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(id)]);
+}
+
 async function linkProfile(client:PoolClient,id:string,uid:string) {
   const linked=await client.query('SELECT user_id FROM auth_account WHERE provider_id=$1 AND account_id=$2',[identityProvider,uid]);
   if(linked.rowCount&&linked.rows[0].user_id!==id)throw new HttpError(409,'This identity already belongs to another Claim profile.');
@@ -96,32 +115,54 @@ async function enrollmentLink(client:PoolClient,email:string,next:string) {
   const token=randomBytes(32).toString('base64url');
   const identifier=digest('complete-sign-up:'+token);
   const expiresAt=Date.now()+tokenAge;
+  const target=enrollmentTarget(token,next);
+  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,email,new Date(expiresAt)]);
+  return {target,identifier,expiresAt};
+}
+function enrollmentTarget(token:string,next:string) {
   const target=new URL('/sign-up',appOrigin());
   target.searchParams.set('token',token);
   target.searchParams.set('next',next);
-  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,email,new Date(expiresAt)]);
-  return {target,identifier,expiresAt};
+  return target;
 }
 function invalidLink() {return new HttpError(400,'This link is invalid or expired. Request a new email.');}
 function linkIdentifier(kind:string,token:unknown) {
   if(typeof token!=='string'||token.length>512)throw invalidLink();
   return digest(kind+':'+token);
 }
-async function consumeLink(client:PoolClient,identifier:string):Promise<string> {
-  const found=(await client.query<{value:string}>('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>now() RETURNING value',[identifier])).rows[0];
+async function readLink(client:PoolClient,identifier:string):Promise<string> {
+  const found=(await client.query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1 AND expires_at>clock_timestamp()',[identifier])).rows[0];
   if(!found)throw invalidLink();
   return found.value;
 }
-async function resolveLink(client:PoolClient,kind:string,token:unknown):Promise<Profile> {
-  const id=await consumeLink(client,linkIdentifier(kind,token));
+async function consumeLink(client:PoolClient,identifier:string) {
+  const result=await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>clock_timestamp()',[identifier]);
+  if(!result.rowCount)throw invalidLink();
+}
+async function findEnrollment(token:unknown) {
+  const result=await query<{identifier:string;email:string;user_id:string|null}>(`SELECT v.identifier, COALESCE(lower(u.email),v.value) AS email, u.id AS user_id
+    FROM auth_verification v LEFT JOIN auth_user u ON v.identifier=$2 AND u.id=v.value
+    WHERE v.identifier IN ($1,$2) AND v.expires_at>clock_timestamp() AND (v.identifier=$1 OR u.id IS NOT NULL)`,
+    [linkIdentifier('complete-sign-up',token),linkIdentifier('verify-email',token)]);
+  const enrollment=result.rows[0];
+  if(!enrollment)throw invalidLink();
+  return enrollment;
+}
+async function profileById(client:PoolClient,id:string):Promise<Profile> {
   const local=(await client.query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[id])).rows[0];
   const p=local&&await profile(local.email.toLowerCase(),client);
-  if(!p)throw new HttpError(400,'This account is no longer available.');
+  if(p?.id!==id)throw new HttpError(400,'This account is no longer available.');
   return p;
 }
-export async function markMailboxVerified(client:PoolClient,id:string,uid:string) {
-  await tenantAuth().updateUser(uid,{emailVerified:true});
-  await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[id]);
+async function lockActiveSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
+  await lockIdentity(client,session.user.email.toLowerCase());
+  const active=await client.query('SELECT id FROM auth_session WHERE id=$1 AND expires_at>clock_timestamp()',[session.session.id]);
+  if(!active.rowCount)throw new HttpError(401,'Sign in to continue.');
+}
+export async function markMailboxVerified(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
+  await lockActiveSession(client,session);
+  await tenantAuth().updateUser(session.uid,{emailVerified:true});
+  await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[session.user.id]);
 }
 export async function authGet(request:Request) {
   const url=new URL(request.url),action=url.pathname.replace('/api/auth/','');
@@ -131,8 +172,9 @@ export async function authGet(request:Request) {
       const token=url.searchParams.get('token')??'';
       if(token.length>512)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
       if(!token.includes('.')) {
-        const p=await resolveLink(client,'verify-email',token);
-        return p.email_verified ? appOrigin()+next : (await enrollmentLink(client,p.email.toLowerCase(),next)).target.href;
+        const id=await readLink(client,linkIdentifier('verify-email',token));
+        const p=await profileById(client,id);
+        return p.email_verified ? appOrigin()+next : enrollmentTarget(token,next).href;
       }
       // Honor unexpired mailbox links issued before the identity cutover.
       const secret=process.env.BETTER_AUTH_SECRET;
@@ -170,18 +212,27 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=validPassword(body.password);
     const name=typeof body.name==='string'?body.name.trim().slice(0,120):'';
     if(!name)throw new HttpError(400,'Enter your name.');
-    const identifier=linkIdentifier(action,body.token);
-    const enrollment=(await query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1 AND expires_at>now()',[identifier])).rows[0];
-    if(!enrollment)throw invalidLink();
-    await limit(`auth:/api/auth/${action}:${enrollment.value}`,40);
-    return transaction(async client=>{
-      // Recheck expiry and consume the link atomically with the account update.
-      const email=await consumeLink(client,identifier);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    const {email,identifier,user_id}=await findEnrollment(body.token);
+    await limit(`auth:/api/auth/${action}:${email}`,40);
+    const signupKey=process.env.BETTER_AUTH_SECRET;
+    if(!signupKey||signupKey.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
+    const existingProfile=async (client:PoolClient)=>{
       const p=await profile(email,client);
+      if(user_id&&p?.id!==user_id)throw invalidLink();
       if(p?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
-      const signupKey=process.env.BETTER_AUTH_SECRET;
-      if(!signupKey||signupKey.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
+      return p;
+    };
+    await transaction(async client=>{
+      await lockIdentity(client,email);
+      await readLink(client,identifier);
+      const p=await existingProfile(client);
+      if(p)await prepareRecovery(client,p.id,identifier);
+    });
+    return transaction(async client=>{
+      await lockIdentity(client,email);
+      await consumeLink(client,identifier);
+      const p=await existingProfile(client);
+      if(p)await requirePreparedRecovery(client,p.id,identifier);
       const uid=p?.uid??p?.id??'claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
       const remote=await nativeUser(email);
       if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
@@ -193,7 +244,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
       const id=p?.id??randomUUID();
       if(p) {
         await client.query('UPDATE auth_user SET name=$2,email_verified=true,updated_at=now() WHERE id=$1',[id,name]);
-        await client.query('DELETE FROM auth_session WHERE user_id=$1',[id]);
+        await finishRecovery(client,id);
       } else await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,name,email]);
       await linkProfile(client,id,uid);
       return openSession(client,{id,name,email,uid,email_verified:true,legacy_password:null},request);
@@ -204,9 +255,10 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=typeof body.password==='string'?body.password:'';
     if(!password||password.length>128)throw failedCredentials();
     return transaction(async client=>{
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      await lockIdentity(client,email);
       let p=await profile(email,client);
       if(!p)throw failedCredentials();
+      if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(p.id)])).rowCount)throw failedCredentials();
       if(!p.uid) {
         if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
         const remote=await nativeUser(email);
@@ -238,9 +290,21 @@ export async function authPost(request:Request,action:string,body:Record<string,
   }
   if(action==='reset-password') {
     const password=validPassword(body.newPassword);
+    const identifier=linkIdentifier(action,body.token);
+    const {id,email}=await transaction(async client=>{
+      const id=await readLink(client,identifier);
+      const p=await profileById(client,id);
+      const email=p.email.toLowerCase();
+      await lockIdentity(client,email);
+      await readLink(client,identifier);
+      await prepareRecovery(client,id,identifier);
+      return {id,email};
+    });
     return transaction(async client=>{
-      const p=await resolveLink(client,action,body.token);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[p.email.toLowerCase()]);
+      await lockIdentity(client,email);
+      await consumeLink(client,identifier);
+      await requirePreparedRecovery(client,id,identifier);
+      const p=await profileById(client,id);
       const remote=await nativeUser(p.email);
       if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const uid=remote?.uid??p.id;
@@ -250,7 +314,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
       } else await tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true});
       await linkProfile(client,p.id,uid);
       await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
-      await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
+      await finishRecovery(client,p.id);
       return Response.json({success:true});
     });
   }
@@ -275,7 +339,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
     await transaction(async client=>{
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[session.user.email.toLowerCase()]);
+      await lockActiveSession(client,session);
       const claims=await passwordSignIn(session.user.email,old);
       if(claims.uid!==session.uid)throw failedCredentials();
       await tenantAuth().updateUser(session.uid,{password});

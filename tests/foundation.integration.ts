@@ -15,6 +15,7 @@ import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
 import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
+import { tenantAuth } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
@@ -373,7 +374,7 @@ test('signup completion limits apply to the email proven by the enrollment link'
   }
 });
 
-test('verification recovers an unverified account without keeping its old credentials or session',async()=>{
+test('verification survives repeated opens and recovery failures without keeping the old session',async context=>{
   const id=randomUUID(), email='recover-enrollment@example.test', oldPassword=randomUUID(), newPassword=randomUUID();
   await transaction(async client=>{
     await client.query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Existing profile',email]);
@@ -397,9 +398,32 @@ test('verification recovers an unverified account without keeping its old creden
   assert.equal(enrollmentURL.searchParams.get('next'),'/setup');
   const token=enrollmentURL.searchParams.get('token');
   assert.ok(token);
+  const reopened=await authGET(new Request(verificationURL));
+  assert.equal(reopened.status,302);
+  assert.equal(reopened.headers.get('location'),enrollmentURL.href);
+  assert.equal(cookies(reopened),'');
   assert.equal((await (await auth('get-session',undefined,oldCookie)).json()).user.emailVerified,false);
 
-  const completion=await auth('complete-sign-up',{token,name:'Recovered profile',password:newPassword});
+  const form={token,name:'Recovered profile',password:newPassword};
+  const provider=tenantAuth();
+  const failedRevocation=context.mock.method(provider,'revokeRefreshTokens',async()=>{
+    throw new Error('Fixture revocation failed');
+  });
+  try {
+    const failure=await auth('complete-sign-up',form);
+    assert.equal(failure.status,503);
+    assert.equal(cookies(failure),'');
+    assert.equal(failedRevocation.mock.callCount(),1);
+    assert.equal((await provider.getUser(id)).emailVerified,true);
+    assert.equal((await query('SELECT id FROM auth_session WHERE user_id=$1',[id])).rowCount,0);
+    assert.equal(await (await auth('get-session',undefined,oldCookie)).json(),null);
+    assert.equal((await auth('sign-in/email',{email,password:oldPassword})).status,401);
+    assert.equal((await auth('sign-in/email',{email,password:newPassword})).status,401);
+    assert.equal((await query('SELECT email_verified FROM auth_user WHERE id=$1',[id])).rows[0].email_verified,false);
+    assert.equal((await authGET(new Request(verificationURL))).headers.get('location'),enrollmentURL.href);
+  } finally {failedRevocation.mock.restore();}
+
+  const completion=await auth('complete-sign-up',form);
   assert.equal(completion.status,200);
   const newCookie=cookies(completion);
   assert.ok(newCookie);
@@ -408,6 +432,7 @@ test('verification recovers an unverified account without keeping its old creden
   assert.equal(recovered.user.emailVerified,true);
   assert.equal(recovered.user.name,'Recovered profile');
   assert.equal(await (await auth('get-session',undefined,oldCookie)).json(),null);
+  assert.equal((await authGET(new Request(verificationURL))).status,400);
   assert.equal((await auth('sign-in/email',{email,password:oldPassword})).status,401);
   assert.ok(await signin(email,newPassword));
 });
