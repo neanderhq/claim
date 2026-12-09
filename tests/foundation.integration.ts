@@ -124,18 +124,31 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await settings(request('/api/settings',undefined,employeeCookie,companyA))).status,403);
   await mutate(adminCookie,companyA,{action:'assignment',teamId:first.teams[0].id,memberId:employeeId,manager:false,remove:true});
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:4});
-  await mutate(employeeCookie,companyA,{action:'invite',email:outsiderEmail,role:'manager',teamId:first.teams[0].id});
-  const pendingToken=new URL((await queued(outsiderEmail,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
-  assert.ok(pendingToken);
-  await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'employee',active:true,version:5});
-  const beforeAcceptance=await snapshot(adminCookie,companyA);
-  assert.equal((await accept(request('/api/invitations/accept',{token:pendingToken},otherCookie))).status,400);
-  const afterAcceptance=await snapshot(adminCookie,companyA);
-  assert.equal(afterAcceptance.people.some((p:{email:string})=>p.email===outsiderEmail),false);
-  assert.equal(afterAcceptance.assignments.length,beforeAcceptance.assignments.length);
-  await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:6});
+  for (const change of [{role:'employee',active:true,version:5},{role:'admin',active:false,version:7}]) {
+    await mutate(employeeCookie,companyA,{action:'invite',email:outsiderEmail,role:'manager',teamId:first.teams[0].id});
+    const issued=await snapshot(adminCookie,companyA);
+    const pending=issued.invitations.filter((invite:{email:string;accepted_at:string|null;revoked_at:string|null})=>
+      invite.email===outsiderEmail && invite.accepted_at===null && invite.revoked_at===null);
+    assert.equal(pending.length,1);
+    const invitationId=pending[0].id;
+    const delivery=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE event_key=$1',['invitation:'+invitationId]);
+    assert.equal(delivery.rows.length,1);
+    const message=unseal(delivery.rows[0].payload);
+    const pendingToken=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+    assert.ok(pendingToken);
+
+    await mutate(adminCookie,companyA,{action:'member',id:employeeId,...change});
+    const beforeAcceptance=await snapshot(adminCookie,companyA);
+    const rejected=await accept(request('/api/invitations/accept',{token:pendingToken},otherCookie));
+    assert.equal(rejected.status,400,`Invitation acceptance with issuer role ${change.role} and active=${change.active}`);
+    const afterAcceptance=await snapshot(adminCookie,companyA);
+    assert.equal(afterAcceptance.invitations.find((invite:{id:string})=>invite.id===invitationId)?.accepted_at,null);
+    assert.equal(afterAcceptance.people.some((p:{email:string})=>p.email===outsiderEmail),false);
+    assert.deepEqual(afterAcceptance.assignments,beforeAcceptance.assignments);
+    await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:change.version+1});
+  }
   // Simultaneous demotions must retain one active administrator.
-  const outcomes=await Promise.all([update(request('/api/settings',{action:'member',id:first.people[0].id,role:'employee',active:true,version:1},adminCookie,companyA)),update(request('/api/settings',{action:'member',id:employeeId,role:'employee',active:true,version:7},employeeCookie,companyA))]);
+  const outcomes=await Promise.all([update(request('/api/settings',{action:'member',id:first.people[0].id,role:'employee',active:true,version:1},adminCookie,companyA)),update(request('/api/settings',{action:'member',id:employeeId,role:'employee',active:true,version:9},employeeCookie,companyA))]);
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409]);
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
