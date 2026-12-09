@@ -149,7 +149,7 @@ async function main(){
   assert.equal(enrollmentURL.pathname,'/sign-up');
   assert.ok(enrollmentURL.searchParams.get('next')===invitationURL.pathname+invitationURL.search);
   await enrollmentPage.goto(enrollmentURL.href);
-  await expect(enrollmentPage.getByLabel('Email address')).toHaveCount(0);
+  await enrollmentPage.getByLabel('Email address').fill(invitee);
   await enrollmentPage.getByLabel('Your name').fill('Template invitee');
   await enrollmentPage.getByLabel('Password').fill(randomUUID());
   await submitSignup.click();

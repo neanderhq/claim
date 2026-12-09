@@ -24,7 +24,7 @@ async function auth(path:string,body?:unknown,cookie='') {return (body===undefin
 async function signup(email:string) {
   const pending=await auth('sign-up/email',{email});
   assert.equal(pending.status,200);
-  const response=await auth('complete-sign-up',{token:await enrollmentToken(email),name:email.split('@')[0],password});
+  const response=await auth('complete-sign-up',{token:await enrollmentToken(email),email,name:email.split('@')[0],password});
   assert.equal(response.status,200,JSON.stringify(await response.clone().json()));
   return cookies(response);
 }
@@ -394,7 +394,7 @@ test('signup completion limits apply to the email proven by the enrollment link'
     assert.equal((await auth('complete-sign-up',{...form,token:randomUUID(),email:unrelatedEmail})).status,400);
     assert.equal((await auth('complete-sign-up',{...form,token:limitedToken,email:unrelatedEmail})).status,429);
     assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[limitedEmail])).rowCount,1);
-    const completion=await auth('complete-sign-up',{...form,token:unrelatedToken});
+    const completion=await auth('complete-sign-up',{...form,token:unrelatedToken,email:unrelatedEmail});
     assert.equal(completion.status,200);
     assert.ok(cookies(completion));
     assert.equal((await completion.json()).user.email,unrelatedEmail);
@@ -441,7 +441,7 @@ test('verification survives repeated opens and recovery failures without keeping
   assert.equal(cookies(reopened),'');
   assert.equal((await (await auth('get-session',undefined,oldCookie)).json()).user.emailVerified,false);
 
-  const form={token,name:'Recovered profile',password:newPassword};
+  const form={token,email,name:'Recovered profile',password:newPassword};
   const provider=tenantAuth();
   const failedRevocation=context.mock.method(provider,'revokeRefreshTokens',async()=>{
     throw new Error('Fixture revocation failed');
@@ -503,7 +503,7 @@ test('enrollment from a legacy verification link expires at the original deadlin
   assert.equal(rows.length,1);
   assert.equal(rows[0].expires_at.getTime(),exp*1000);
 
-  const completion=await auth('complete-sign-up',{token,name:'Updated profile',password:randomUUID()});
+  const completion=await auth('complete-sign-up',{token,email,name:'Updated profile',password:randomUUID()});
   assert.equal(completion.status,400);
   assert.equal(cookies(completion),'');
   assert.deepEqual((await query('SELECT name,email_verified FROM auth_user WHERE id=$1',[id])).rows,
@@ -527,8 +527,14 @@ test('only the mailbox holder chooses credentials and receives the first session
     const repeated=await auth('sign-up/email',{email});
     assert.equal(repeated.status,200);
     assert.equal(cookies(repeated),'');
-    assert.equal((await auth('complete-sign-up',{name:'Mailbox Holder',password:ownerPassword})).status,400);
-    const completed=await auth('complete-sign-up',{token,name:'Mailbox Holder',password:ownerPassword});
+    assert.equal((await query(`
+      SELECT j.id FROM auth_verification v JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+      WHERE v.value=$1`,[email])).rowCount,1);
+    assert.equal((await auth('complete-sign-up',{email,name:'Mailbox Holder',password:ownerPassword})).status,400);
+    const mismatch=await auth('complete-sign-up',{token,email:'different@example.test',name:'Mailbox Holder',password:ownerPassword});
+    assert.equal(mismatch.status,400);
+    assert.equal(cookies(mismatch),'');
+    const completed=await auth('complete-sign-up',{token,email,name:'Mailbox Holder',password:ownerPassword});
     assert.equal(completed.status,200);
     const cookie=cookies(completed);assert.ok(cookie);
     const {user}=await (await auth('get-session',undefined,cookie)).json();
@@ -537,7 +543,7 @@ test('only the mailbox holder chooses credentials and receives the first session
     assert.equal((await provider.getUserByEmail(email)).emailVerified,true);
     assert.equal((await auth('sign-in/email',{email,password:otherPassword})).status,401);
     assert.ok(await signin(email,ownerPassword));
-    assert.equal((await auth('complete-sign-up',{token,name:'Mailbox Holder',password:ownerPassword})).status,400);
+    assert.equal((await auth('complete-sign-up',{token,email,name:'Mailbox Holder',password:ownerPassword})).status,400);
   } finally {process.env.EMAIL_OUTBOX_KEY=saved;}
 });
 

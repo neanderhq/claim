@@ -198,7 +198,14 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
     const emailQueued=await transaction(async client=>{
+      await lockIdentity(client,email);
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
+      const recent=await client.query(`
+        SELECT 1 FROM auth_verification v JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+        WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
+          AND j.status NOT IN ('failed','cancelled','rejected','expired')
+        LIMIT 1`,[email]);
+      if(recent.rowCount)return true;
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
       const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},`enrollment:${identifier}`,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
@@ -213,6 +220,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     if(!name)throw new HttpError(400,'Enter your name.');
     const {email,identifier,user_id}=await findEnrollment(body.token);
     await limit(`auth:/api/auth/${action}:${email}`,40);
+    if(validEmail(body.email)!==email)throw new HttpError(400,'This link does not match the email address you entered.');
     const signupKey=process.env.BETTER_AUTH_SECRET;
     if(!signupKey||signupKey.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
     const existingProfile=async (client:PoolClient)=>{

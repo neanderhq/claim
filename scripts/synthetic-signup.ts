@@ -26,7 +26,7 @@ export async function completeSyntheticSignup(request:Request) {
   const url=await readEnrollmentLink(email,new URL(request.url).origin);
   return authPOST(new Request(new URL('/api/auth/complete-sign-up',request.url),{
     method:'POST',headers:request.headers,
-    body:JSON.stringify({token:url.searchParams.get('token'),name,password}),
+    body:JSON.stringify({token:url.searchParams.get('token'),email,name,password}),
   }));
 }
 

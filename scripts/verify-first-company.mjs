@@ -61,9 +61,32 @@ async function signup(page,email,name){
  await expect(page.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
  assert.equal((await page.request.get(origin+'/api/me')).status(),401);
  await page.goto(await queued(email,'Verify your email'));
+ const emailField=page.getByLabel('Email address');
+ const originalViewport=page.viewportSize();
+ if(page===admin) {
+   const viewports=[{width:1440,height:900},{width:820,height:900},{width:375,height:812},
+     {width:1280,height:600},{width:375,height:600}];
+   for(const viewport of viewports){
+     await page.setViewportSize(viewport);
+     await capture(page,`enrollment-ready-${viewport.width}x${viewport.height}`);
+   }
+   await page.setViewportSize(originalViewport);
+ }
+ await emailField.fill(page===admin?'different@example.test':email);
  await page.getByLabel('Your name').fill(name);
  await page.getByLabel('Password').fill(password);
  await page.getByRole('button',{name:'Create account',exact:true}).click();
+ if(page===admin) {
+   await expect(page.getByRole('status')).toHaveText('This link does not match the email address you entered.');
+   assert.equal((await page.request.get(origin+'/api/me')).status(),401);
+   for(const viewport of [{width:1440,height:900},{width:375,height:812}]){
+     await page.setViewportSize(viewport);
+     await capture(page,`enrollment-error-${viewport.width}x${viewport.height}`);
+   }
+   await page.setViewportSize(originalViewport);
+   await emailField.fill(email);
+   await page.getByRole('button',{name:'Create account',exact:true}).click();
+ }
 }
  await admin.goto(origin);await admin.getByRole('link',{name:'Create account',exact:true}).waitFor();
  await capture(admin,'candidate-entry-desktop');
