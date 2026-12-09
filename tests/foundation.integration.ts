@@ -601,6 +601,14 @@ test('deferred enrollment keeps password reset and invitation delivery available
 
     assert.equal((await auth('request-password-reset',{email:ownerEmail})).status,200);
     await mutate(owner,company,{action:'invite',email:inviteEmail,role:'employee'});
+    const invitation=await queued(inviteEmail,'Your invitation');
+    const callbackURL=invitation.text.split(' ').at(-1)!;
+    assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,503);
+    const invitee=await auth('sign-up/email',{email:inviteEmail,callbackURL});
+    assert.equal(invitee.status,200);
+    assert.equal(cookies(invitee),'');
+    assert.ok(await enrollmentToken(inviteEmail));
+    assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[inviteEmail])).rowCount,0);
     const aws=await startAwsFixture();
     await mockMail(aws,async()=>{
       await runManagedTick();
