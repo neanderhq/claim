@@ -32,7 +32,17 @@ mise exec -- pnpm dev
 
 Open [localhost:3000](http://127.0.0.1:3000) with the disposable Firebase emulation settings returned by `scripts/test-native-auth.mjs` or use the configured test runner. The fictional Juniper Studio workspace has `admin@claim.test`, `manager@claim.test`, `finance@claim.test`, `sam@claim.test`, `alex@claim.test` and `noor@claim.test`; sign in with your generated `DEMO_PASSWORD`. The fixture includes six expense reports and fictional JPEG, PNG and PDF receipts. Repeating the seed preserves edits and linked account identities.
 
-To start empty instead, omit seeding, register at `/sign-up` and create your own company at `/setup` using your private setup key. The separate `seed:synthetic` performance fixture creates a large disposable dataset and is unnecessary for template use.
+To start empty, omit seeding and submit your development email at `/sign-up`.
+Read its one-time verification link from the local mail outbox:
+
+```sh
+mise exec -- pnpm local:signup-link admin@example.test
+```
+
+Open the link on your configured local Claim origin, choose your credentials, and
+create your company at `/setup` using your private setup key. Keep the one-time
+link in your local terminal. The separate `seed:synthetic` performance fixture
+creates a large disposable dataset.
 
 ## Stack and checks
 

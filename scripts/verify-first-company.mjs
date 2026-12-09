@@ -56,8 +56,12 @@ async function queued(to,prefix){
   return url.href;
 }
 async function signup(page,email,name){
- await page.getByLabel('Your name').fill(name);
  await page.getByLabel('Email address').fill(email);
+ await page.getByRole('button',{name:'Create account',exact:true}).click();
+ await expect(page.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
+ assert.equal((await page.request.get(origin+'/api/me')).status(),401);
+ await page.goto(await queued(email,'Verify your email'));
+ await page.getByLabel('Your name').fill(name);
  await page.getByLabel('Password').fill(password);
  await page.getByRole('button',{name:'Create account',exact:true}).click();
 }
@@ -95,8 +99,6 @@ async function signup(page,email,name){
  await member.getByRole('link',{name:'Create account',exact:true}).click();
  await signup(member,person,'Mira Chen');
  await member.getByRole('button',{name:'Accept invitation',exact:true}).waitFor();
- // The built app sends signed calls to the disposable managed email gateway.
- await member.goto(await queued(person,'Verify your email'));
  const acceptInvitation=member.getByRole('button',{name:'Accept invitation',exact:true});
  await expect(acceptInvitation).toBeEnabled();
  await acceptInvitation.focus();
