@@ -12,7 +12,7 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
-import { runJobs, runTick, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
@@ -64,6 +64,20 @@ test('auth rate limits use canonical action buckets and prune expired rows', asy
 
   await query("UPDATE request_limits SET expires_at = now() - interval '1 minute' WHERE key = ANY($1)", [expiredKeys]);
   await runTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
+
+  await query(`
+    INSERT INTO request_limits (key, count, expires_at)
+    SELECT lpad(to_hex(n), 64, '0'), 1, now() - interval '1 minute'
+    FROM generate_series(1, 1001) AS fixture(n)
+  `);
+  await runManagedTick();
+  const remaining = await counts();
+  for (const key of activeKeys) assert.equal(remaining.get(key), 1);
+  assert.equal(remaining.size, activeKeys.length + 1);
+  assert.equal((await query('SELECT key FROM request_limits WHERE expires_at < now()')).rowCount, 1);
+
+  await runManagedTick();
   assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
 });
 test('empty-install migrations, real authentication, company administration and isolation',async()=>{

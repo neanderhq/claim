@@ -1,7 +1,6 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { query } from '../db/client';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -221,15 +220,31 @@ async function queueDueReminders(max:number) {
     return {queued};
   });
 }
-function pruneRequestLimits() {
-  return query('DELETE FROM request_limits WHERE expires_at < now()');
+async function pruneRequestLimits() {
+  try {
+    await transaction(async client => {
+      await client.query("SET LOCAL statement_timeout = '1s'");
+      await client.query(`
+        WITH expired AS (
+          SELECT key FROM request_limits
+          WHERE expires_at < now()
+          LIMIT 1000 FOR UPDATE SKIP LOCKED
+        )
+        DELETE FROM request_limits AS limits USING expired
+        WHERE limits.key = expired.key
+      `);
+    });
+  } catch {
+    console.warn('Could not prune expired request limits.');
+  }
 }
 
 export async function runTick() {
-  await pruneRequestLimits();
+  const cleanup=pruneRequestLimits();
   const delivery=await runJobs();
   const due=await queueDueReminders(200);
   const ocr=await runOcrJobs();
+  await cleanup;
   return {...delivery,...due,...ocr};
 }
 
