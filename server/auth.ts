@@ -24,10 +24,31 @@ const resetVersionMatches=`split_part(v.id, ':', 2)=COALESCE((
 function lockIdentity(client:PoolClient,email:string) {
   return client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email.toLowerCase()]);
 }
-function advancePasswordVersion(client:PoolClient,id:string) {
-  return client.query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
-    VALUES ($1,'password-version:'||$2,$1,'infinity')
-    ON CONFLICT (identifier) DO UPDATE SET value=EXCLUDED.value`,[randomUUID(),id]);
+async function advancePasswordVersion(client:PoolClient,id:string) {
+  const identifier='password-version:'+id,version=randomUUID();
+  // Password writers hold the account's advisory transaction lock.
+  const updated=await client.query('UPDATE auth_verification SET value=$2 WHERE identifier=$1',[identifier,version]);
+  if(!updated.rowCount)await client.query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
+    VALUES ($1,$2,$1,'infinity')`,[version,identifier]);
+}
+async function finishPasswordUpdate(
+  client:PoolClient,update:()=>Promise<unknown>,finalize:()=>Promise<void>,revokeUid?:string,
+) {
+  // Keep invalidation outside the savepoint. A provider error can follow a successful password write.
+  await client.query('SAVEPOINT password_update');
+  try {
+    await update();
+    let failure: {error:unknown}|undefined;
+    if(revokeUid) {
+      try {await tenantAuth().revokeRefreshTokens(revokeUid);}
+      catch(error) {failure={error};}
+    }
+    await finalize();
+    return failure;
+  } catch(error) {
+    await client.query('ROLLBACK TO SAVEPOINT password_update');
+    return {error};
+  }
 }
 export async function eligibleResetLink(client:PoolClient,identifier:string,id:string) {
   return Boolean((await client.query(`SELECT id FROM auth_verification v
@@ -232,21 +253,24 @@ export async function authPost(request:Request,action:string,body:Record<string,
   }
   if(action==='reset-password') {
     const password=validPassword(body.newPassword);
-    return transaction(async client=>{
+    const failure=await transaction(async client=>{
       const p=await resolveLink(client,action,body.token);
       const remote=await nativeUser(p.email);
       if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const uid=remote?.uid??p.id;
       await advancePasswordVersion(client,p.id);
-      if(remote) {
-        await tenantAuth().updateUser(uid,{password,emailVerified:true});
-        await tenantAuth().revokeRefreshTokens(uid);
-      } else await tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true});
-      await linkProfile(client,p.id,uid);
-      await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
-      await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
-      return Response.json({success:true});
+      return finishPasswordUpdate(client,
+        ()=>remote
+          ? tenantAuth().updateUser(uid,{password,emailVerified:true})
+          : tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true}),
+        async()=>{
+          await linkProfile(client,p.id,uid);
+          await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+          await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
+        },remote?.uid);
     });
+    if(failure)throw failure.error;
+    return Response.json({success:true});
   }
   const session=await getSession(request);
   if(!session)throw new HttpError(401,'Sign in to continue.');
@@ -268,16 +292,17 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=validPassword(body.newPassword),old=body.currentPassword;
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
-    await transaction(async client=>{
+    const failure=await transaction(async client=>{
       await lockIdentity(client,session.user.email);
       const claims=await passwordSignIn(session.user.email,old);
       if(claims.uid!==session.uid)throw failedCredentials();
       await advancePasswordVersion(client,session.user.id);
-      await tenantAuth().updateUser(session.uid,{password});
-      await tenantAuth().revokeRefreshTokens(session.uid);
-      await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
-      await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
+      return finishPasswordUpdate(client,()=>tenantAuth().updateUser(session.uid,{password}),async()=>{
+        await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
+        await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
+      },session.uid);
     });
+    if(failure)throw failure.error;
     return Response.json({success:true});
   }
   throw new HttpError(404,'Unknown account action.');

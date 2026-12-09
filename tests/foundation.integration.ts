@@ -13,6 +13,9 @@ import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
 import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { eligibleResetLink } from '../server/auth';
+import { HttpError } from '../server/http';
+import { tenantAuth } from '../server/managed-auth';
 import { transaction } from '../server/transaction';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
@@ -25,6 +28,14 @@ async function createCompany(cookie:string,name:string) {const response=await se
 async function snapshot(cookie:string,company:string) {const response=await settings(request('/api/settings',undefined,cookie,company));assert.equal(response.status,200);return response.json();}
 async function mutate(cookie:string,company:string,body:unknown,status=200) {const response=await update(request('/api/settings',body,cookie,company));assert.equal(response.status,status,JSON.stringify(await response.clone().json()));return response;}
 async function queued(to:string,subject:string) {const rows=await query("SELECT payload AS encrypted_message FROM delivery_jobs WHERE payload<>'' ORDER BY created_at DESC");for(const row of rows.rows) {const message=unseal(String(row.encrypted_message));if(message.to===to&&message.subject.includes(subject))return message;}throw new Error('Durable email not queued');}
+async function requestReset(email:string) {
+  assert.equal((await auth('request-password-reset',{email,redirectTo:origin+'/reset-password'})).status,200);
+  const message=await queued(email,'Reset');
+  const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  assert.ok(message.resetIdentifier);
+  return {token,identifier:message.resetIdentifier};
+}
 after(async()=>{await getPool().end();});
 test('workspace distinguishes missing account configuration from anonymous access',async()=>{
   for (const key of ['DATABASE_URL','BETTER_AUTH_URL','NEANDER_AUTH_PROJECT_ID','NEANDER_AUTH_TENANT_ID','NEANDER_AUTH_API_KEY'] as const) {
@@ -128,16 +139,8 @@ test('reset expired/used tokens, password changes and session revocation',async(
   // Clear rate state only in this isolated test DB between independent scenarios.
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
   const email='security@example.test',cookie1=await signup(email),cookie2=await signin(email),securityCompany=await createCompany(cookie1,'Security sole admin');
-  async function requestReset() {
-    assert.equal((await auth('request-password-reset',{email,redirectTo:origin+'/reset-password'})).status,200);
-    const message=await queued(email,'Reset');
-    const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
-    assert.ok(token);
-    assert.ok(message.resetIdentifier);
-    return {token,identifier:message.resetIdentifier};
-  }
   const redeem=(token:string,newPassword='Reset-password-12345')=>auth('reset-password',{token,newPassword});
-  const beforeChange=await requestReset();
+  const beforeChange=await requestReset(email);
   const listing=await auth('list-sessions',undefined,cookie1);assert.equal(listing.status,200);const sessions=await listing.json();assert.equal(sessions.length,2);
   const same=await auth('change-password',{currentPassword:password,newPassword:password,revokeOtherSessions:false},cookie1);assert.equal(same.status,400);const changed=await auth('change-password',{currentPassword:password,newPassword:'New-password-123456',revokeOtherSessions:false},cookie1);
   assert.equal(changed.status,200,JSON.stringify(await changed.clone().json()));const updatedCookie=cookies(changed)||cookie1;
@@ -152,10 +155,10 @@ test('reset expired/used tokens, password changes and session revocation',async(
   assert.equal((await auth('revoke-session',{token:other.token},updatedCookie)).status,200);
   assert.equal((await me(request('/api/me',undefined,fresh))).status,401);
   await query('DELETE FROM request_limits');
-  const expired=await requestReset();
+  const expired=await requestReset(email);
   await query("UPDATE auth_verification SET expires_at=now()-interval '1 minute' WHERE identifier=$1",[expired.identifier]);
   assert.equal((await redeem(expired.token)).status,400);
-  const {token}=await requestReset(), second=await requestReset();
+  const {token}=await requestReset(email), second=await requestReset(email);
   assert.notEqual(token,second.token);
   const results=await Promise.all([redeem(token),redeem(second.token)]);
   assert.deepEqual(results.map(result=>result.status).sort(),[200,400]);
@@ -176,6 +179,39 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const attempts=[];for(let i=0;i<7;i++)attempts.push((await auth('sign-in/email',{email,password:'incorrect-password-12345'})).status);
   assert.ok(attempts.includes(429),'Authentication rate limiting must reject excess attempts');
 });
+
+for(const action of ['change-password','reset-password'] as const) {
+  test(`${action} keeps earlier reset links invalid when refresh-token revocation fails`,async t=>{
+    await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
+    const email=`${action}-revoke-failure@example.test`,cookie=await signup(email);
+    const account=(await query<{id:string}>('SELECT id FROM auth_user WHERE email=$1',[email])).rows[0];
+    const earlier=await requestReset(email),selected=await requestReset(email);
+    assert.notEqual(earlier.identifier,selected.identifier);
+    for(const {identifier} of [earlier,selected]) {
+      assert.equal(await transaction(c=>eligibleResetLink(c,identifier,account.id)),true);
+    }
+
+    const newPassword=randomUUID();
+    const revoke=t.mock.method(tenantAuth(),'revokeRefreshTokens',async()=>{
+      throw new HttpError(503,'Fixture could not revoke refresh tokens.');
+    });
+    try {
+      const result=action==='change-password'
+        ? await auth(action,{currentPassword:password,newPassword},cookie)
+        : await auth(action,{token:selected.token,newPassword});
+      assert.equal(result.status,503);
+      assert.equal(revoke.mock.callCount(),1);
+    } finally {revoke.mock.restore();}
+
+    await signin(email,newPassword);
+    for(const {identifier} of [earlier,selected]) {
+      assert.equal(await transaction(c=>eligibleResetLink(c,identifier,account.id)),false);
+    }
+    if(action==='reset-password') {
+      assert.equal((await query('SELECT id FROM auth_verification WHERE identifier=$1',[selected.identifier])).rowCount,0);
+    }
+  });
+}
 
 async function clearOutbox() {
   await query('DELETE FROM delivery_attempts');
@@ -231,6 +267,30 @@ test('durable queue preserves role/link checks, transaction rollback and legacy 
   await runJobs();
   for(const event of ['expired-account-link','used-account-link'])assert.equal((await state(event)).status,'cancelled');
   assert.throws(()=>authenticateTick(new Request(origin+'/api/jobs/tick')));
+});
+
+test('delivery cancels an unexpired reset link from an earlier password version',async()=>{
+  await clearOutbox();
+  await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
+  const email='reset-delivery-version@example.test',cookie=await signup(email);
+  const earlier=await requestReset(email);
+  const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},cookie);
+  assert.equal(changed.status,200);
+  const current=await requestReset(email);
+  assert.notEqual(earlier.identifier,current.identifier);
+
+  const jobs=(await query<{id:string;payload:string}>("SELECT id,payload FROM delivery_jobs WHERE payload<>''")).rows;
+  const earlierJob=jobs.find(job=>unseal(job.payload).resetIdentifier===earlier.identifier);
+  const currentJob=jobs.find(job=>unseal(job.payload).resetIdentifier===current.identifier);
+  assert.ok(earlierJob);
+  assert.ok(currentJob);
+  assert.equal((await query('SELECT id FROM auth_verification WHERE identifier=$1 AND expires_at>clock_timestamp()',[earlier.identifier])).rowCount,1);
+
+  await runJobs();
+
+  const deliveries=await query<{id:string;status:string}>('SELECT id,status FROM delivery_jobs WHERE id IN ($1,$2)',[earlierJob.id,currentJob.id]);
+  assert.equal(deliveries.rows.find(job=>job.id===earlierJob.id)?.status,'cancelled');
+  assert.equal(deliveries.rows.find(job=>job.id===currentJob.id)?.status,'qa_blocked');
 });
 
 test('signed 503 and lost responses replay exactly one managed key and body across restart and concurrent claims',async()=>{
