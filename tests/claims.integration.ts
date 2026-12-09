@@ -226,15 +226,20 @@ test('report revisions freeze evidence, approvals lock against replay, and finan
  async function exportState(){
   const reports=await query('SELECT * FROM expense_reports WHERE company_id=$1 ORDER BY id',[company]);
   const batches=await query('SELECT * FROM export_batches WHERE company_id=$1 ORDER BY id',[company]);
-  return {reports:reports.rows,batches:batches.rows};
+  const audit=await query("SELECT * FROM foundation_audit WHERE company_id=$1 AND action='finance.export.created' ORDER BY id",[company]);
+  return {reports:reports.rows,batches:batches.rows,audit:audit.rows};
  }
  const beforeExport=await exportState();
  const memberId=people.financePeer.id;
- for(const [active,role] of [[false,'finance'],[true,'employee']] as const){
+ const revocations=[
+  ['company',false,'finance'],['company',true,'employee'],
+  ['membership',false,'finance'],['membership',true,'employee'],
+ ] as const;
+ for(const [lock,active,role] of revocations){
   let pending:Promise<Response>|undefined;
   try{
    await transaction(async client=>{
-    await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[company]);
+    if(lock==='company')await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[company]);
     const {pid}=(await client.query('SELECT pg_backend_pid() AS pid')).rows[0];
     await client.query('UPDATE memberships SET active=$1,role=$2 WHERE id=$3',[active,role,memberId]);
     pending=exportPOST(request('/api/export','financePeer',{}));
@@ -244,7 +249,7 @@ test('report revisions freeze evidence, approvals lock against replay, and finan
      if(rows[0].waiting)return;
      await delay(20);
     }while(Date.now()<deadline);
-    assert.fail('Finance export did not wait for the company lock');
+    assert.fail(`Finance export did not wait for the ${lock} lock`);
    });
    assert.ok(pending);
    await result(await pending,403);
