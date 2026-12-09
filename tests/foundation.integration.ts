@@ -3,6 +3,7 @@ import { test, after } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { hashPassword } from 'better-auth/crypto';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -347,6 +348,70 @@ test('definite HTTP 429 retries recover or hit the cap, and terminal receipt sta
   });
 });
 
+test('signup completion limits apply to the email proven by the enrollment link',async()=>{
+  const limitedEmail='limited-enrollment@example.test', unrelatedEmail='unrelated-enrollment@example.test';
+  for(const email of [limitedEmail,unrelatedEmail])assert.equal((await auth('sign-up/email',{email})).status,200);
+  const limitedToken=await enrollmentToken(limitedEmail), unrelatedToken=await enrollmentToken(unrelatedEmail);
+  assert.ok(limitedToken);
+  assert.ok(unrelatedToken);
+  const path='auth:/api/auth/complete-sign-up';
+  const keys=[path,path+':',path+':'+limitedEmail].map(key=>createHash('sha256').update(key).digest('hex'));
+  try {
+    for(const [index,key] of keys.entries()) {
+      await query("INSERT INTO request_limits (key,count,expires_at) VALUES ($1,$2,now()+interval '1 minute')",[key,index===0?400:40]);
+    }
+    const form={name:'Mailbox Holder',password:randomUUID()};
+    assert.equal((await auth('complete-sign-up',{...form,token:randomUUID(),email:unrelatedEmail})).status,400);
+    assert.equal((await auth('complete-sign-up',{...form,token:limitedToken,email:unrelatedEmail})).status,429);
+    assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[limitedEmail])).rowCount,1);
+    const completion=await auth('complete-sign-up',{...form,token:unrelatedToken});
+    assert.equal(completion.status,200);
+    assert.ok(cookies(completion));
+    assert.equal((await completion.json()).user.email,unrelatedEmail);
+  } finally {
+    await query('DELETE FROM request_limits WHERE key=ANY($1::text[])',[keys]);
+  }
+});
+
+test('verification recovers an unverified account without keeping its old credentials or session',async()=>{
+  const id=randomUUID(), email='recover-enrollment@example.test', oldPassword=randomUUID(), newPassword=randomUUID();
+  await transaction(async client=>{
+    await client.query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Existing profile',email]);
+    await client.query("INSERT INTO auth_account (id,user_id,account_id,provider_id,password) VALUES ($1,$2,$2,'credential',$3)",[randomUUID(),id,await hashPassword(oldPassword)]);
+  });
+  const oldCookie=await signin(email,oldPassword);
+  const before=await (await auth('get-session',undefined,oldCookie)).json();
+  assert.equal(before.user.id,id);
+  assert.equal(before.user.emailVerified,false);
+
+  const callbackURL=origin+'/setup';
+  assert.equal((await auth('send-verification-email',{email,callbackURL},oldCookie)).status,200);
+  const verificationURL=new URL((await queued(email,'Verify')).text.split(' ').at(-1)!);
+  assert.equal(verificationURL.pathname,'/api/auth/verify-email');
+  const verification=await authGET(new Request(verificationURL));
+  assert.equal(verification.status,302);
+  assert.equal(cookies(verification),'');
+  const enrollmentURL=new URL(verification.headers.get('location')!);
+  assert.equal(enrollmentURL.origin,origin);
+  assert.equal(enrollmentURL.pathname,'/sign-up');
+  assert.equal(enrollmentURL.searchParams.get('next'),'/setup');
+  const token=enrollmentURL.searchParams.get('token');
+  assert.ok(token);
+  assert.equal((await (await auth('get-session',undefined,oldCookie)).json()).user.emailVerified,false);
+
+  const completion=await auth('complete-sign-up',{token,name:'Recovered profile',password:newPassword});
+  assert.equal(completion.status,200);
+  const newCookie=cookies(completion);
+  assert.ok(newCookie);
+  const recovered=await (await auth('get-session',undefined,newCookie)).json();
+  assert.equal(recovered.user.id,id);
+  assert.equal(recovered.user.emailVerified,true);
+  assert.equal(recovered.user.name,'Recovered profile');
+  assert.equal(await (await auth('get-session',undefined,oldCookie)).json(),null);
+  assert.equal((await auth('sign-in/email',{email,password:oldPassword})).status,401);
+  assert.ok(await signin(email,newPassword));
+});
+
 test('only the mailbox holder chooses credentials and receives the first session',async()=>{
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const saved=process.env.EMAIL_OUTBOX_KEY;process.env.EMAIL_OUTBOX_KEY='A'.repeat(43);
@@ -375,16 +440,20 @@ test('only the mailbox holder chooses credentials and receives the first session
   } finally {process.env.EMAIL_OUTBOX_KEY=saved;}
 });
 
-test('authentication and invitation mutations survive email enqueue failures',async()=>{
+test('signup requires a queued email while invitations and password reset record enqueue failures',async()=>{
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const admin=(await query("SELECT u.email,m.company_id FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.role='admin' AND m.active AND u.email='outsider@example.test'")).rows[0];
   const cookie=await signin(String(admin.email));
   const saved=process.env.EMAIL_OUTBOX_KEY;process.env.EMAIL_OUTBOX_KEY='invalid';
+  const email='queue-failure@example.test';
   try {
-    const result=await auth('sign-up/email',{email:'queue-failure@example.test'});
-    assert.equal(result.status,200,JSON.stringify(await result.clone().json()));
-    assert.equal((await query("SELECT count(*)::int n FROM auth_verification WHERE value='queue-failure@example.test'")).rows[0].n,1);
-    assert.ok(Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n)>=1);
+    const failedBeforeSignup=Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n);
+    const result=await auth('sign-up/email',{email});
+    assert.equal(result.status,503);
+    assert.match((await result.json()).error,/could not queue your signup email/i);
+    assert.equal(cookies(result),'');
+    assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[email])).rowCount,0);
+    assert.equal(Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n),failedBeforeSignup+1);
     const invitation=await update(request('/api/settings',{action:'invite',email:'rollback-invite@example.test',role:'employee'},cookie,String(admin.company_id)));
     assert.equal(invitation.status,200);
     assert.equal((await query("SELECT count(*)::int n FROM invitations WHERE email='rollback-invite@example.test'")).rows[0].n,1);
@@ -395,4 +464,7 @@ test('authentication and invitation mutations survive email enqueue failures',as
     assert.ok(Number((await query('SELECT count(*)::int n FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email=$1)',[admin.email])).rows[0].n)>before);
     assert.ok(Number((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='failed'")).rows[0].n)>failedBeforeReset);
   } finally {process.env.EMAIL_OUTBOX_KEY=saved;}
+  const retry=await auth('sign-up/email',{email});
+  assert.equal(retry.status,200);
+  assert.ok(await enrollmentToken(email));
 });

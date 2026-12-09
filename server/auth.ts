@@ -5,7 +5,7 @@ import { query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
-import { HttpError } from './http';
+import { HttpError, limit } from './http';
 import { nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
 
@@ -102,14 +102,18 @@ async function enrollmentLink(client:PoolClient,email:string,next:string) {
   await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,email,new Date(expiresAt)]);
   return {target,identifier,expiresAt};
 }
-async function consumeLink(client:PoolClient,kind:string,token:unknown):Promise<string> {
-  if(typeof token!=='string'||token.length>512)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
-  const found=(await client.query<{value:string}>('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>now() RETURNING value',[digest(kind+':'+token)])).rows[0];
-  if(!found)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
+function invalidLink() {return new HttpError(400,'This link is invalid or expired. Request a new email.');}
+function linkIdentifier(kind:string,token:unknown) {
+  if(typeof token!=='string'||token.length>512)throw invalidLink();
+  return digest(kind+':'+token);
+}
+async function consumeLink(client:PoolClient,identifier:string):Promise<string> {
+  const found=(await client.query<{value:string}>('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>now() RETURNING value',[identifier])).rows[0];
+  if(!found)throw invalidLink();
   return found.value;
 }
 async function resolveLink(client:PoolClient,kind:string,token:unknown):Promise<Profile> {
-  const id=await consumeLink(client,kind,token);
+  const id=await consumeLink(client,linkIdentifier(kind,token));
   const local=(await client.query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[id])).rows[0];
   const p=local&&await profile(local.email.toLowerCase(),client);
   if(!p)throw new HttpError(400,'This account is no longer available.');
@@ -152,19 +156,27 @@ export async function authPost(request:Request,action:string,body:Record<string,
   if(action==='sign-up/email') {
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
-    await transaction(async client=>{
+    const emailQueued=await transaction(async client=>{
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
-      await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},undefined,client);
+      const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},undefined,client);
+      if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
+      return queued;
     });
+    if(!emailQueued)throw new HttpError(503,'Claim could not queue your signup email. Try again.');
     return Response.json({success:true});
   }
   if(action==='complete-sign-up') {
     const password=validPassword(body.password);
     const name=typeof body.name==='string'?body.name.trim().slice(0,120):'';
     if(!name)throw new HttpError(400,'Enter your name.');
+    const identifier=linkIdentifier(action,body.token);
+    const enrollment=(await query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1 AND expires_at>now()',[identifier])).rows[0];
+    if(!enrollment)throw invalidLink();
+    await limit(`auth:/api/auth/${action}:${enrollment.value}`,40);
     return transaction(async client=>{
-      const email=await consumeLink(client,action,body.token);
+      // Recheck expiry and consume the link atomically with the account update.
+      const email=await consumeLink(client,identifier);
       await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
       const p=await profile(email,client);
       if(p?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');

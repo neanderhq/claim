@@ -34,11 +34,15 @@ export async function queueEmail(message: Omit<Message, 'templateOrigin'>, event
     try { await work(c); await c.query('RELEASE SAVEPOINT email_queue'); }
     catch (error) { await c.query('ROLLBACK TO SAVEPOINT email_queue'); await c.query('RELEASE SAVEPOINT email_queue'); throw error; }
   };
-  try { if (current) await isolated(current,enqueue); else await transaction(enqueue); }
+  try {
+    if (current) await isolated(current,enqueue); else await transaction(enqueue);
+    return true;
+  }
   catch (error) {
     console.error('Claim email could not be queued', error);
     const recordFailure = async (c: PoolClient) => { await c.query("INSERT INTO delivery_jobs (id,company_id,event_key,payload,status,last_error) VALUES ($1,$2,$3,'','failed',$4) ON CONFLICT (event_key) DO NOTHING",[randomUUID(),companyId ?? null,eventKey,error instanceof Error ? error.message : 'Email queue failed']); };
     try { if (current) await isolated(current,recordFailure); else await transaction(recordFailure); }
     catch (recordError) { console.error('Claim email failure could not be recorded',recordError); }
+    return false;
   }
 }
