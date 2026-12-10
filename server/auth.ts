@@ -82,6 +82,15 @@ async function advancePasswordVersion(client:PoolClient,id:string) {
   return {identifier,version,previous:existing?.value};
 }
 
+async function restorePasswordVersion(client:PoolClient,epoch:Awaited<ReturnType<typeof advancePasswordVersion>>) {
+  if(epoch.previous===undefined) {
+    await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND value=$2',[epoch.identifier,epoch.version]);
+  } else {
+    await client.query('UPDATE auth_verification SET value=$3 WHERE identifier=$1 AND value=$2',
+      [epoch.identifier,epoch.version,epoch.previous]);
+  }
+}
+
 async function finishPasswordUpdate(
   epoch:Awaited<ReturnType<typeof advancePasswordVersion>>,
   update:()=>Promise<unknown>,finalize:(client:PoolClient)=>Promise<void>,revokeUid?:string,
@@ -93,12 +102,7 @@ async function finishPasswordUpdate(
     // Restore eligibility only when the client confirms it made no provider request.
     if(error instanceof TenantPasswordEnrollmentNotStarted) {
       await transaction(async client=>{
-        if(epoch.previous===undefined) {
-          await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND value=$2',[epoch.identifier,epoch.version]);
-        } else {
-          await client.query('UPDATE auth_verification SET value=$3 WHERE identifier=$1 AND value=$2',
-            [epoch.identifier,epoch.version,epoch.previous]);
-        }
+        await restorePasswordVersion(client,epoch);
         await restoreRecovery?.(client);
       });
       throw new HttpError(503,'Managed password enrollment is unavailable. Try this link again shortly.');
@@ -418,14 +422,13 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       return p;
     };
     return withPasswordMutation(email,async()=>{
-      await transaction(async client=>{
+      const epoch=await transaction(async client=>{
         await lockIdentity(client,email);
         await readLink(client,identifier);
         const p=await existingProfile(client);
-        if(p) {
-          await prepareRecovery(client,p.id,identifier);
-          await advancePasswordVersion(client,p.id);
-        }
+        if(!p)return;
+        await prepareRecovery(client,p.id,identifier);
+        return advancePasswordVersion(client,p.id);
       });
       return transaction(async client=>{
         await lockIdentity(client,email);
@@ -449,6 +452,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         } else await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,name,email]);
         await linkProfile(client,id,uid);
         return openSession(client,{id,name,email,uid,email_verified:true,legacy_password:null},request);
+      }).catch(async (error:unknown)=>{
+        if(epoch&&error instanceof TenantPasswordEnrollmentNotStarted) {
+          await transaction(client=>restorePasswordVersion(client,epoch));
+        }
+        throw error;
       });
     });
   }
@@ -568,10 +576,14 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         const active=await client.query('SELECT 1 FROM auth_session WHERE id=$1 AND user_id=$2 AND expires_at>clock_timestamp()',
           [session.session.id,session.user.id]);
         if(p?.id!==session.user.id||p.uid!==session.uid||!active.rowCount)throw failedCredentials();
-        return advancePasswordVersion(client,p.id);
+        const version=await advancePasswordVersion(client,p.id);
+        await markRecovery(client,p.id,version.version);
+        await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[p.id,session.session.id]);
+        return version;
       });
       await finishPasswordUpdate(epoch,()=>tenantAuth().updateUser(session.uid,{password}),async client=>{
         await lockIdentity(client,email);
+        await finishRecovery(client,session.user.id);
         await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
         await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
       },session.uid);

@@ -297,6 +297,45 @@ for(const action of ['change-password','reset-password'] as const) {
   });
 }
 
+test('an ambiguous provider password change revokes other local sessions',async context=>{
+  await query('DELETE FROM request_limits');
+  const email='password-change-response-lost@example.test';
+  const active=await signup(email),older=await signin(email);
+  const priorSession=(await (await auth('get-session',undefined,older)).json()).session.id;
+  const provider=tenantAuth(),updatePassword=provider.updateUser.bind(provider);
+  const update=context.mock.method(provider,'updateUser',async (...args:Parameters<typeof provider.updateUser>)=>{
+    await updatePassword(...args);
+    throw new Error('Fixture lost the provider response');
+  });
+  try {
+    const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},active);
+    assert.equal(changed.status,503);
+    assert.equal((await me(request('/api/me',undefined,older))).status,401);
+    assert.equal((await query('SELECT id FROM auth_session WHERE id=$1',[priorSession])).rowCount,0);
+  } finally { update.mock.restore(); }
+});
+
+test('deferred enrollment preserves an already issued mailbox reset',async context=>{
+  await query('DELETE FROM request_limits');
+  await clearOutbox();
+  const id=randomUUID(),email='enrollment-defers-before-password-write@example.test';
+  await query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Deferred signup',email]);
+  const reset=await requestReset(email);
+  assert.equal((await auth('sign-up/email',{email})).status,200);
+  const token=await enrollmentToken(email);
+  const provider=tenantAuth();
+  const enrollment=context.mock.method(provider,'createUser',async()=>{throw new TenantPasswordEnrollmentNotStarted();});
+  try {
+    const completion=await auth('complete-sign-up',{token,email,name:'Deferred signup',password:randomUUID()});
+    assert.equal(completion.status,503);
+    assert.equal(enrollment.mock.callCount(),1);
+    assert.equal(await transaction(client=>eligibleResetLink(client,reset.identifier,id)),true);
+  } finally { enrollment.mock.restore(); }
+  const newPassword=randomUUID();
+  assert.equal((await auth('reset-password',{token:reset.token,newPassword})).status,200);
+  await signin(email,newPassword);
+});
+
 for(const action of ['reset-password','change-password'] as const) {
  test(`invitation acceptance rejects a session when ${action} starts after authentication`,async context=>{
   await query('DELETE FROM request_limits');
