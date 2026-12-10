@@ -22,14 +22,32 @@ async function app(path, { status = 200, method = 'GET', body, headers = {}, ano
     },
     body: JSON.stringify(body),
   });
-  assert.equal(response.status, status, `${method} ${path}`);
-  return response;
+  // Drain every response so consecutive requests can reuse their connection.
+  const result = response.clone();
+  await response.arrayBuffer();
+  if (Array.isArray(status)) {
+    assert.ok(status.includes(response.status), `${method} ${path} returned HTTP ${response.status}`);
+  } else {
+    assert.equal(response.status, status, `${method} ${path}`);
+  }
+  return result;
 }
 
 function session(response) {
   const value = response.headers.getSetCookie().map(part => part.split(';', 1)[0]).join('; ');
   assert.ok(value, 'Sign-in establishes a session');
   return value;
+}
+
+async function signOut() {
+  const options = { method: 'POST', body: {} };
+  const response = await app('/api/auth/sign-out', { ...options, status: [200, 404] });
+  if (response.status === 404) {
+    // The same session may already be revoked if the first reply was lost.
+    await pause(1_000);
+    await app('/api/auth/sign-out', { ...options, status: [200, 401] });
+  }
+  await app('/api/me', { status: 401 });
 }
 
 async function mailbox(path) {
@@ -65,9 +83,18 @@ assert.ok(setupKey, 'Require the disposable company setup credential');
 const credentials = { email: inbox, password: `Claim-${randomUUID()}` };
 const name = 'Fictional Claim expense team';
 await app('/api/me', { status: 401 });
-cookie = session(await app('/api/auth/sign-up/email', {
-  method: 'POST', body: { ...credentials, name: 'Fictional expense reviewer' },
-}));
+const signup = { method: 'POST', body: { ...credentials, name: 'Fictional expense reviewer' } };
+let signedIn = await app('/api/auth/sign-up/email', { ...signup, status: [200, 404] });
+if (signedIn.status === 404) {
+  await pause(1_000);
+  signedIn = await app('/api/auth/sign-up/email', { ...signup, status: [200, 409] });
+  if (signedIn.status === 409) {
+    // Claim rejects a second signup for the same address. Prove possession
+    // of the generated password before accepting a prior signup.
+    signedIn = await app('/api/auth/sign-in/email', { method: 'POST', body: credentials });
+  }
+}
+cookie = session(signedIn);
 
 let companyId;
 let messageId;
@@ -94,9 +121,11 @@ try {
   const loaded = await (await app('/api/me')).json();
   assert.equal(loaded.user.emailVerified, true);
   assert.ok(loaded.companies.some(item => item.company_id === companyId && item.role === 'admin'));
-} finally {
-  await app('/api/auth/sign-out', { method: 'POST', body: {} });
+} catch (error) {
+  await signOut().catch(() => {});
+  throw error;
 }
+await signOut();
 
 await writeFile(process.argv[2], JSON.stringify({
   auth: { status: 'passed', reference: `verified-company-owner:${companyId}` },

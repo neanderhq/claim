@@ -6,7 +6,7 @@ import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { HttpError } from './http';
-import { nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
+import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
 
 const identityProvider='neander-identity';
@@ -143,6 +143,7 @@ async function linkProfileFor(identifier:string) {
 }
 
 export async function markMailboxVerified(client:PoolClient,id:string) {
+  // Claim records the proof from its own email link or invitation.
   await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[id]);
 }
 export async function authGet(request:Request) {
@@ -166,7 +167,6 @@ export async function authGet(request:Request) {
       if(!local||legacy?.userId!==local.id)throw invalidLink();
       p=local;
     }
-    if(p.uid)await tenantAuth().updateUser(p.uid,{emailVerified:true});
     await transaction(async client=>{
       await currentProfile(client,p);
       if(identifier) {
@@ -205,7 +205,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         if(prior) {
           if(prior.uid!==uid||(await passwordSignIn(email,password)).uid!==uid)throw failedCredentials();
         } else {
-          try {await tenantAuth().createUser({uid,email,password,displayName:name});}
+          try {if((await enrollPassword({uid,email,password,displayName:name})).uid!==uid)throw failedCredentials();}
           catch(error) {
             if(['auth/email-already-exists','auth/uid-already-exists'].includes((error as {code:string}).code))throw duplicate();
             throw error;
@@ -228,7 +228,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
         const remote=await nativeUser(email);
         if(remote&&remote.uid!==p.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-        if(!remote)await tenantAuth().createUser({uid:p.id,email,password,displayName:p.name,emailVerified:p.email_verified});
+        if(!remote&&(await enrollPassword({uid:p.id,email,password,displayName:p.name,emailVerified:p.email_verified})).uid!==p.id)throw failedCredentials();
       }
       const claims=await passwordSignIn(email,password);
       if(claims.uid!==(p.uid??p.id))throw failedCredentials();
@@ -274,7 +274,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         if(remote) {
           await tenantAuth().updateUser(uid,{password,emailVerified:true});
           await tenantAuth().revokeRefreshTokens(uid);
-        } else await tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true});
+        } else if((await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true})).uid!==uid)throw failedCredentials();
         await transaction(async client=>{
           await currentProfile(client,p);
           await linkProfile(client,p.id,uid);
