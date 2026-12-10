@@ -236,12 +236,14 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   await query('DELETE FROM request_limits');
   context.after(clearOutbox);
   const email='signup-response@example.test',freshEmail='signup-fresh-response@example.test';
+  const stableEmail='signup-stable-response@example.test';
   const cookie=await signup(email);
+  await signup(stableEmail);
   await clearOutbox();
   const destination='/claims/'+randomUUID()+'?tab=receipts&view=detail';
   const lookup=context.mock.method(tenantAuth(),'getUserByEmail',async()=>{throw new Error('Unavailable managed identity fixture');});
   try {
-    for(const address of [email,freshEmail]){
+    for(const address of [email,freshEmail,stableEmail]){
       const response=await auth('sign-up/email',{email:address,callbackURL:origin+destination});
       assert.equal(response.status,200,await response.clone().text());
       assert.deepEqual(await response.json(),{success:true});
@@ -262,6 +264,11 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   const extra='extra-recent-enrollment@example.test';
   const beforeDispatch=await auth('sign-up/email',{email:extra});
   assert.equal(beforeDispatch.status,503);
+  const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},cookie);
+  assert.equal(changed.status,200,await changed.clone().text());
+  const readmission=await Promise.all([email,stableEmail].map(address=>auth('sign-up/email',{email:address})));
+  assert.deepEqual(readmission.map(response=>response.status),[200,200]);
+  assert.deepEqual(await Promise.all(readmission.map(response=>response.json())),[{success:true},{success:true}]);
   await runJobs();
   const admissions=await query<{email:string;status:string}>(`
     SELECT v.value AS email,j.status FROM auth_verification v
@@ -304,7 +311,9 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   assert.equal((await auth('request-password-reset',{email})).status,429);
   const resets=(await query<{payload:string}>("SELECT payload FROM delivery_jobs WHERE payload<>'' AND event_key LIKE 'reset:%'")).rows;
   assert.equal(resets.filter(({payload})=>unseal(payload).to===email).length,3);
-  assert.equal((await auth('get-session',undefined,cookie)).status,200);
+  const session=await auth('get-session',undefined,cookie);
+  assert.equal(session.status,200);
+  assert.equal((await session.json()).user.email,email);
 });
 
 test('pending public enrollment leaves workspace reads, sign-in, and approved enrollment available',async t=>{

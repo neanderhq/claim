@@ -454,23 +454,25 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       // independent of existing account state and use the explicit reset endpoint for recovery.
       const enrollmentPrefix=lane.prefix;
       const recipientKey=digest('public-enrollment:'+email);
-      const recent=await client.query<{payload:string;event_key:string}>(`
-        SELECT j.payload,j.event_key FROM delivery_jobs j LEFT JOIN auth_verification v
+      const recent=await client.query<{payload:string;event_key:string;reusable:boolean}>(`
+        SELECT j.payload,j.event_key,(v.identifier IS NULL OR (v.expires_at>now() AND ${enrollmentVersionMatches})) AS reusable
+        FROM delivery_jobs j LEFT JOIN auth_verification v
           ON v.identifier=split_part(j.event_key,':',2)
         WHERE starts_with(j.event_key,$2) AND j.payload<>'' AND j.created_at>now()-interval '1 minute'
-          AND (($2='enrollment:' AND split_part(j.event_key,':',3)=$3
-              AND (v.identifier IS NULL OR ${enrollmentVersionMatches}))
-            OR (v.value=$1 AND v.expires_at>now() AND ${enrollmentVersionMatches}
-              AND ($2='enrollment:' OR j.status NOT IN ('failed','cancelled','rejected','expired'))))
+          AND (($2='enrollment:' AND (split_part(j.event_key,':',3)=$3 OR v.value=$1))
+            OR ($2<>'enrollment:' AND v.value=$1 AND v.expires_at>now() AND ${enrollmentVersionMatches}
+              AND j.status NOT IN ('failed','cancelled','rejected','expired')))
         ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix,recipientKey]);
-      if(invitationId ? recent.rows.some(row=>row.event_key.endsWith(':'+invitationId)
-        ||enrollmentInvitation(row.payload)===invitationId) : recent.rowCount){
+      if(recent.rows.some(row=>row.reusable&&(!invitationId||row.event_key.endsWith(':'+invitationId)
+        ||enrollmentInvitation(row.payload)===invitationId))){
         return true;
       }
+      // A busy public queue can acknowledge a recent request even after its proof became stale.
+      const admittedRecently=enrollmentPrefix==='enrollment:'&&recent.rows.length>0;
       const {rows:[admission]}=await client.query<{locked:boolean}>(
         "SELECT pg_try_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext($1)) AS locked",[enrollmentPrefix],
       );
-      if(!admission.locked)return false;
+      if(!admission.locked)return admittedRecently;
       if(enrollmentPrefix==='enrollment:'){
         // Keep a short burst and an hourly budget even when dispatch falls behind.
         // Finishing enrollment never releases either admission early.
@@ -481,7 +483,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
           (SELECT count(*)::int FROM (SELECT 1 FROM delivery_jobs
             WHERE starts_with(event_key,'enrollment:') AND payload<>''
               AND created_at>now()-interval '1 hour' LIMIT $2) recent) AS hourly`,[lane.pending,48]);
-        if(count.burst>=lane.pending||count.hourly>=48)return false;
+        if(count.burst>=lane.pending||count.hourly>=48)return admittedRecently;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
           SELECT j.payload,v.value AS email
