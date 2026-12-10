@@ -3,7 +3,6 @@ import { test, after } from 'node:test';
 import crypto, { createHash, createHmac, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
@@ -1454,14 +1453,14 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
     WHERE m.company_id=$1 AND u.email=$2`,[company,reviewerEmail]);
   const {rows:[{user_id:userId}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
   const {rows:[{day:date}]}=await query<{day:string}>('SELECT current_date::text AS day');
-  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID(),ambiguous=randomUUID(),precise=randomUUID(),throttled=randomUUID();
+  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID(),ambiguous=randomUUID(),precise=randomUUID(),throttled=randomUUID(),overlap=randomUUID();
   const commonTime=new Date(Date.now()-60000).toISOString();
   const revision=async (report:string,number:number,age:string)=>query(`INSERT INTO report_revisions
     (id,company_id,report_id,revision,snapshot,sha256,created_by,created_at)
     VALUES($1,$2,$3,$4,'{}',$5,$6,now()-$7::interval)`,
     [randomUUID(),company,report,number,createHash('sha256').update('{}').digest('hex'),userId,age]);
   await clearOutbox();
-  for(const report of [accepted,superseded,unknown,ambiguous,precise,throttled]){
+  for(const report of [accepted,superseded,unknown,ambiguous,precise,throttled,overlap]){
     await query(`INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
       VALUES($1,$2,$3,'Same title','EUR','submitted',1,$4)`,[report,company,owner,date]);
     if(report===precise)await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,snapshot,sha256,created_by,created_at)
@@ -1501,12 +1500,19 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
     managed_phase='prepared',managed_request=$2 WHERE id=$1`,[legacyReviewer.id,preparedTestDelivery()]);
   await query("UPDATE report_due_reminders SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE report_id=$1",[precise,commonTime]);
   await query("UPDATE delivery_jobs SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE event_key=$1",[key(precise),commonTime]);
-  const migration=await readFile(new URL('../drizzle/0013_claim_reminder_revision.sql',import.meta.url),'utf8');
-  const backfill=migration.split('--> statement-breakpoint')[1];
-  assert.ok(backfill);
+  await transaction(async resubmission=>{
+    await resubmission.query(`INSERT INTO report_revisions(id,company_id,report_id,revision,snapshot,sha256,created_by)
+      VALUES($1,$2,$3,2,'{}',$4,$5)`,[randomUUID(),company,overlap,createHash('sha256').update('{}').digest('hex'),userId]);
+    await resubmission.query("UPDATE expense_reports SET state='submitted',revision=2 WHERE id=$1",[overlap]);
+    await resubmission.query(`INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id,decision)
+      VALUES($1,$2,$3,2,'manager',$4,'pending')`,[randomUUID(),company,overlap,reviewer]);
+    // The old scheduler sees revision 1 while revision 2 has an earlier transaction timestamp.
+    assert.equal((await query('SELECT revision FROM expense_reports WHERE id=$1',[overlap])).rows[0].revision,1);
+    await queueEmail(message,key(overlap),undefined,company);
+  });
+  const overlapJob=await state(key(overlap));
   await query("UPDATE delivery_jobs SET status='processing',managed_phase='prepared',managed_request=$2,next_at=now()+interval '5 minutes' WHERE id=$1",
     [supersededJob.id,preparedTestDelivery()]);
-  await query(backfill);
   const aws=await startAwsFixture();
   try {
     await mockMail(aws,async()=>{
@@ -1542,12 +1548,17 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       const replacement=(await state(`report-due:${ambiguous}:${date}:0:r1:${email}`)).id;
       const throttledReplacement=(await state(`report-due:${throttled}:${date}:0:r1:${email}`)).id;
       const reviewerReplacement=(await state(`report-due:${accepted}:${date}:0:r2:${reviewerEmail}`)).id;
+      assert.equal((await state(key(overlap))).status,'cancelled');
+      const overlapRecipients=await query<{event_key:string}>(
+        'SELECT event_key FROM delivery_jobs WHERE company_id=$1 AND starts_with(event_key,$2) ORDER BY event_key',
+        [company,`report-due:${overlap}:${date}:0:r2:`]);
+      assert.deepEqual(overlapRecipients.rows.map(row=>row.event_key.split(':').at(-1)),[email,reviewerEmail].sort());
       await runJobs();
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+current).length,1);
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+replacement).length,1);
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+throttledReplacement).length,1);
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reviewerReplacement).length,1);
-      const oldKeys=[acceptedJob.id,supersededJob.id,ambiguousJob.id,throttledJob.id,legacyReviewer.id].map(id=>'claim-'+id);
+      const oldKeys=[acceptedJob.id,supersededJob.id,ambiguousJob.id,throttledJob.id,legacyReviewer.id,overlapJob.id].map(id=>'claim-'+id);
       assert.ok(aws.emailRequests.every(({key})=>!oldKeys.includes(key)));
     });
   } finally { await aws.close(); }

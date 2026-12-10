@@ -31,10 +31,12 @@ const reminderDateChanged = 'Report due date changed before this reminder was se
 const reminderSubject = 'Claim report due date reminder · ';
 const reminderDays = `CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1
   WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END`;
-const revisionAtReminder = (queuedAt: string) => `(
-  SELECT revision.revision FROM report_revisions revision
-  WHERE revision.company_id=r.company_id AND revision.report_id=r.id AND revision.created_at<=${queuedAt}
-  ORDER BY revision.revision DESC LIMIT 1
+// A legacy message has no revision in its key. Timestamps cannot identify
+// which revision the scheduler saw when a resubmission was in flight.
+const legacyFirstRevisionAt = (queuedAt: string) => `r.revision=1 AND EXISTS (
+  SELECT 1 FROM report_revisions revision
+  WHERE revision.company_id=r.company_id AND revision.report_id=r.id
+    AND revision.revision=1 AND revision.created_at<=${queuedAt}
 )`;
 
 export { emailConfigured };
@@ -153,7 +155,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
         AND ($5::text IS NULL OR m.role=$5)
         AND (NOT $7::boolean OR (
           r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date::text=$9
-          AND r.revision=COALESCE($10::integer,${revisionAtReminder('$13')})
+          AND (r.revision=$10::integer OR ($10::integer IS NULL AND ${legacyFirstRevisionAt('$13')}))
           AND ($10::integer IS NOT NULL OR $11=$12||r.title)
         ))
         AND ($8::uuid IS NULL OR EXISTS (
@@ -189,7 +191,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
       JOIN auth_user u ON u.id=m.user_id
       WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.due_date::text=$3 AND d.reminder_days::text=$4
         AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
-        AND r.revision=COALESCE($6::integer,${revisionAtReminder('$9')})
+        AND (r.revision=$6::integer OR ($6::integer IS NULL AND ${legacyFirstRevisionAt('$9')}))
         AND ($6::integer IS NOT NULL OR $7=$8||r.title)
         AND m.active AND lower(u.email)=lower($5)
         AND (r.owner_id=m.id OR EXISTS (
@@ -476,7 +478,7 @@ async function queueDueReminders(max:number) {
           AND j.event_key LIKE 'report-due:' || r.id::text || ':' || r.due_date::text || ':' || (${reminderDays})::text || ':%'
           AND (
             split_part(j.event_key,':',5)='r' || r.revision
-            OR (split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$' AND r.revision=${revisionAtReminder('j.created_at')})
+            OR (split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$' AND ${legacyFirstRevisionAt('j.created_at')})
           )
         ORDER BY r.due_date,j.id LIMIT $2 FOR UPDATE OF j SKIP LOCKED
       )
@@ -492,12 +494,8 @@ async function queueDueReminders(max:number) {
         AND d.due_date=r.due_date AND d.reminder_days=${reminderDays}
       WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7
         AND (d.report_revision IS NULL OR (d.report_revision>0 AND d.report_revision<r.revision)
-          OR (d.report_revision=0 AND r.revision>0 AND EXISTS (SELECT 1 FROM report_revisions rev
-            WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision
-              AND rev.created_at>d.created_at)
-            AND EXISTS (SELECT 1 FROM delivery_jobs j WHERE j.company_id=d.company_id
-              AND j.event_key LIKE 'report-due:'||d.report_id||':'||d.due_date||':'||d.reminder_days||':%'
-              AND split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$')))
+          OR (d.report_revision=0 AND EXISTS (SELECT 1 FROM report_revisions rev
+            WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision)))
       ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
     let queued=requeued.rowCount??0;
     for(const report of reports){
@@ -506,19 +504,31 @@ async function queueDueReminders(max:number) {
       const kept=new Set<string>();
       if(report.legacy){
         // Leave the old marker intact until the entire recipient set is stable.
-        const {rows}=await client.query<{email:string;status:string;keep:boolean;total:number}>(`
+        const {rows}=await client.query<{email:string;status:string;payload:string;possible_delivery:boolean;stable_revision:boolean;total:number}>(`
           WITH matching AS (
             SELECT id FROM delivery_jobs WHERE company_id=$1 AND starts_with(event_key,$2)
               AND split_part(event_key,':',5)!~'^r[1-9][0-9]{0,8}$'
           )
-          SELECT lower(substring(j.event_key from length($2)+1)) AS email,j.status,
-            (NOT (${unsentLegacyJob}) OR ${revisionAtReminder('j.created_at')}=$3) AS keep,
+          SELECT lower(substring(j.event_key from length($2)+1)) AS email,j.status,j.payload,
+            NOT (${unsentLegacyJob}) AS possible_delivery,
+            ${legacyFirstRevisionAt('j.created_at')} AS stable_revision,
             (SELECT count(*)::int FROM matching) AS total
           FROM delivery_jobs j JOIN matching m ON m.id=j.id
-          JOIN expense_reports r ON r.company_id=j.company_id AND r.id=$4
-          FOR UPDATE OF j SKIP LOCKED`,[report.company_id,prefix,report.revision,report.id]);
-        if(!rows.length||rows.length!==rows[0].total||rows.some(row=>row.status==='processing'))continue;
-        for(const row of rows)if(row.keep)kept.add(row.email);
+          JOIN expense_reports r ON r.company_id=j.company_id AND r.id=$3
+          FOR UPDATE OF j SKIP LOCKED`,[report.company_id,prefix,report.id]);
+        if(!rows.length && (await client.query(
+          `SELECT 1 FROM delivery_jobs WHERE company_id=$1 AND starts_with(event_key,$2)
+             AND split_part(event_key,':',5)!~'^r[1-9][0-9]{0,8}$' LIMIT 1`,[report.company_id,prefix],
+        )).rowCount)continue;
+        if(rows.length && (rows.length!==rows[0].total||rows.some(row=>row.status==='processing')))continue;
+        for(const row of rows){
+          if(row.possible_delivery){kept.add(row.email);continue;}
+          if(!row.stable_revision)continue;
+          try {
+            const message=unseal(row.payload);
+            if(message.to.toLowerCase()===row.email&&message.subject===reminderSubject+report.title)kept.add(row.email);
+          } catch { /* A damaged legacy payload cannot suppress a current reminder. */ }
+        }
       }
       const inserted=await client.query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,report_revision)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(company_id,report_id,due_date,reminder_days) DO UPDATE SET report_revision=EXCLUDED.report_revision
