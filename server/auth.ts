@@ -34,16 +34,22 @@ async function reservePasswordMutation(client:PoolClient,email:string) {
   if(!reservation.locked)throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
 }
 
-async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,pool=getPasswordMutationPool()) {
+async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,
+  {pool=getPasswordMutationPool(),waitForReservation=false}={}) {
   const client=await pool.connect();
   try {
     await client.query('BEGIN');
-    await reservePasswordMutation(client,email);
+    if(waitForReservation){
+      await client.query("SET LOCAL lock_timeout = '2s'");
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1))",[email]);
+    } else await reservePasswordMutation(client,email);
     const result=await work(client);
     await client.query('COMMIT');
     return result;
   } catch(error) {
     await client.query('ROLLBACK');
+    if(waitForReservation&&(error as {code?:string})?.code==='55P03')
+      throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
     throw error;
   } finally {
     client.release();
@@ -408,7 +414,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         }
       }
       return openSession(client,p,request);
-    },getPasswordSignInPool()));
+    },{pool:getPasswordSignInPool()}));
   }
   if(action==='request-password-reset') {
     redirectPath(body.redirectTo,'/reset-password');
@@ -426,13 +432,16 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const id=await readLink(client,identifier);
       const p=await profileById(client,id);
       const email=p.email.toLowerCase();
-      await reservePasswordMutation(client,email);
-      await lockIdentity(client,email,false);
-      await readLink(client,identifier);
-      await prepareRecovery(client,id,identifier);
       return {id,email};
     });
     return withPasswordMutation(email,async client=>{
+      // Reserve capacity before committing the guard that revokes local sessions.
+      await transaction(async guard=>{
+        await lockIdentity(guard,email,false);
+        const current=await profile(email,guard);
+        if(current?.id!==id||await readLink(guard,identifier)!==id)throw invalidLink();
+        await prepareRecovery(guard,id,identifier);
+      });
       await lockIdentity(client,email);
       // The first transaction accepted a live link and committed the matching guard.
       await requirePreparedRecovery(client,id,identifier);
@@ -452,7 +461,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
       await finishRecovery(client,p.id);
       return Response.json({success:true});
-    });
+    },{waitForReservation:true});
   }
   const session=await getSession(request);
   if(!session)throw new HttpError(401,'Sign in to continue.');

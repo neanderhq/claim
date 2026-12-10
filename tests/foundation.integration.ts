@@ -5,7 +5,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
-import { getPool, query } from '../db/client';
+import { getPasswordMutationPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
 import { POST as setup } from '../app/api/setup/route';
@@ -286,6 +286,61 @@ test('a login wait leaves shared reads and password recovery available',async()=
     await Promise.allSettled(pending);
   }
   assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[200,200]);
+});
+
+test('a verified mailbox reset can wait for an unsuccessful sign-in for the same address',async context=>{
+  const email='reset-waits-for-sign-in@example.test';
+  const cookie=await signup(email);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const hold=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const wrong='Incorrect fictional password for the overlap';
+  const realFetch=globalThis.fetch;
+  context.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,options?:RequestInit)=>{
+    if(String(url).includes('/accounts:signInWithPassword')&&typeof options?.body==='string'&&JSON.parse(options.body).password===wrong){
+      hold.resolve();
+      await release.promise;
+      return Response.json({error:{message:'INVALID_PASSWORD'}},{status:400});
+    }
+    return realFetch(url,options);
+  });
+  const signIn=auth('sign-in/email',{email,password:wrong});
+  const newPassword=randomUUID();
+  let resetting:Promise<Response>|undefined;
+  try{
+    await Promise.race([hold.promise,signIn.then(()=>assert.fail('Expected the password check to wait'))]);
+    resetting=auth('reset-password',{token,newPassword});
+    let waiting=false;
+    for(let attempt=0;attempt<100&&!waiting;attempt++){
+      const {rows:[row]}=await query<{waiting:boolean}>(`SELECT EXISTS(SELECT 1 FROM pg_locks
+        WHERE locktype='advisory' AND NOT granted AND classid=hashtext('claim-password-mutation')::oid
+          AND objid=hashtext($1)::oid) AS waiting`,[email]);
+      waiting=row.waiting;
+      if(!waiting)await delay(10);
+    }
+    assert.equal(waiting,true);
+  }finally{release.resolve();}
+  assert.equal((await signIn).status,401);
+  assert.equal((await resetting)?.status,200);
+  assert.equal((await me(request('/api/me',undefined,cookie))).status,401);
+  await signin(email,newPassword);
+});
+
+test('an unavailable reset connection leaves the existing session and mailbox link intact',async()=>{
+  const email='reset-with-busy-mutation-pool@example.test';
+  const cookie=await signup(email);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const pool=getPasswordMutationPool();
+  const occupied=await Promise.all([pool.connect(),pool.connect()]);
+  try{
+    assert.equal((await auth('reset-password',{token,newPassword:randomUUID()})).status,503);
+    assert.equal((await me(request('/api/me',undefined,cookie))).status,200);
+    await signin(email);
+  }finally{occupied.forEach(client=>client.release());}
+  const newPassword=randomUUID();
+  assert.equal((await auth('reset-password',{token,newPassword})).status,200);
+  await signin(email,newPassword);
 });
 
 function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie='',interruptBeforeProvider=false) {
