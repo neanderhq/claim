@@ -16,7 +16,7 @@ import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { POST as importPOST } from '../app/api/import/route';
 import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
 import { POST as settingsPOST } from '../app/api/settings/route';
-import { runTick } from '../server/automation';
+import { runJobs, runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
@@ -312,6 +312,76 @@ test('withdrawal, changes requested and inactive approver reassignment create au
  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
  const withdrawn=await create();await add(withdrawn,{amount:'3.00'});v=await view(withdrawn);await mutate({action:'submit',reportId:withdrawn,version:v.report.version},'owner');v=await view(withdrawn);await mutate({action:'withdraw',reportId:withdrawn,version:v.report.version},'owner');v=await view(withdrawn);assert.equal(v.report.state,'draft');assert.equal(v.report.revision,2);assert.equal((await query("SELECT decision FROM report_approvals WHERE report_id=$1 AND revision=1 AND stage='manager'",[withdrawn])).rows[0].decision,'revoked');await mutate({action:'submit',reportId:withdrawn,version:v.report.version},'owner');assert.equal((await view(withdrawn)).report.revision,3);assert.equal((await query("SELECT decision FROM report_approvals WHERE report_id=$1 AND revision=3 AND stage='manager'",[withdrawn])).rows[0].decision,'pending');
  const selfOwned=await create('manager');v=await view(selfOwned,'manager');await mutate({action:'line',reportId:selfOwned,version:v.report.version,merchant:'Synthetic cafe',expenseDate:'2026-11-23',categoryId:category,purpose:'Self approval check',amount:'2.00',currency:'EUR'},'manager');v=await view(selfOwned,'manager');await mutate({action:'submit',reportId:selfOwned,version:v.report.version},'manager');v=await view(selfOwned,'manager');await mutate({action:'start_review',reportId:selfOwned,version:v.report.version,revision:1},'manager',403);
+});
+
+test('reviewer access follows the current report assignment',async()=>{
+ const id=await create(),draft=await add(id,{amount:'3.00'});
+ const image=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(237).png().toBuffer();
+ const receipt=await result(await uploadBytes(id,draft.lines[0].id,image,'image/png','review-receipt.png'),201);
+ const downloadReceipt=(who:string)=>download(request('/api/receipts/'+receipt.id,who),{params:Promise.resolve({id:receipt.id})});
+ const listed=async(who:string)=>{
+  const listing=await result(await GET(request('/api/claims?size=100',who)));
+  return listing.reports.some((report:{id:string})=>report.id===id);
+ };
+ const assertNoAccess=async(who:string)=>{
+  assert.equal(await listed(who),false);
+  assert.equal((await GET(request('/api/claims?id='+id,who))).status,404);
+  await mutate({action:'comment',reportId:id,body:'Review note'},who,404);
+  assert.equal((await downloadReceipt(who)).status,404);
+ };
+ await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
+ await query('UPDATE team_members SET manager=false WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ try{
+  const originalComment=await mutate({action:'comment',reportId:id,body:'Review note'},'manager',201);
+  const submitted=await view(id),approval=submitted.approvals.find((item:{stage:string})=>item.stage==='manager');
+  await query('UPDATE memberships SET active=false WHERE id=$1',[people.manager.id]);
+  await mutate({action:'reassign',reportId:id,version:submitted.report.version,approvalId:approval.id,approverId:people.unassigned.id},'admin');
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await assertNoAccess('manager');
+  assert.equal(await listed('unassigned'),true);
+  const current=await view(id,'unassigned');
+  assert.ok(current.comments.some((comment:{id:string})=>comment.id===originalComment.commentId));
+  assert.equal((await downloadReceipt('unassigned')).status,200);
+  const reply=await mutate({action:'comment',reportId:id,body:'Owner reply'},'owner',201);
+  const notices=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-comment:${reply.commentId}:%`]);
+  assert.deepEqual(notices.rows.map(row=>unseal(row.payload).to),['batch-b-unassigned@example.test']);
+  const commentKeys=[originalComment.commentId,reply.commentId].map(commentId=>`report-comment:${commentId}:%`);
+  await query("UPDATE delivery_jobs SET next_at='infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+  await mutate({action:'dueDate',reportId:id,dueDate:due,version:(await view(id)).report.version},'admin');
+  await runTick();
+  const reminderKey=`report-due:${id}:%`;
+  const queuedReminders=(await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(queuedReminders.map(row=>unseal(row.payload).to).sort(),['batch-b-owner@example.test','batch-b-unassigned@example.test']);
+  await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.unassigned.id]);
+  await assertNoAccess('unassigned');
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE $2",[company,reminderKey]);
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  await runJobs(undefined,4);
+  const reminders=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(Object.fromEntries(reminders.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  const comments=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,commentKeys])).rows;
+  assert.deepEqual(Object.fromEntries(comments.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  let review=await view(id,'unassigned');
+  await mutate({action:'start_review',reportId:id,version:review.report.version,revision:review.report.revision},'unassigned');
+  review=await view(id,'unassigned');
+  await mutate({action:'decide',reportId:id,version:review.report.version,revision:review.report.revision,stage:'manager',decision:'changes_requested',reason:'Clarify the expense purpose.'},'unassigned');
+  assert.equal((await view(id,'unassigned')).report.state,'changes_requested');
+  await mutate({action:'revise',reportId:id,version:(await view(id)).report.version});
+  assert.equal((await view(id)).report.state,'draft');
+  await assertNoAccess('unassigned');
+ }finally{
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  await query('UPDATE team_members SET manager=true WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ }
 });
 
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
