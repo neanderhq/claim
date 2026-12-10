@@ -426,6 +426,28 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
   }
 });
 
+test('a managed tick sends setup enrollment alongside an older account mail backlog',async()=>{
+  await clearOutbox();
+  const recipient='setup-enrollment@claim.example.invalid';
+  const aws=await startAwsFixture({autoAccept:false});
+  try {
+    await mockMail(aws,async()=>{
+      const response=await auth('sign-up/email',{email:recipient,setupKey:process.env.COMPANY_SETUP_KEY});
+      assert.equal(response.status,200);
+      const enrollment=await queued(recipient,'Verify');
+      assert.ok(enrollment.enrollmentIdentifier);
+      const enrollmentJob=await state('enrollment-setup:'+enrollment.enrollmentIdentifier);
+      for(let index=0;index<9;index++) {
+        await queueEmail({to:'account-backlog@example.test',subject:'Fictional reset',text:'Queue fixture'},'reset:fixture-'+index);
+      }
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '5 minutes' WHERE event_key LIKE 'reset:fixture-%'");
+      await runManagedTick();
+      assert.ok(aws.emailRequests.some(({key})=>key==='claim-'+enrollmentJob.id));
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE event_key LIKE 'reset:fixture-%' AND status='pending'")).rowCount);
+    });
+  } finally { await aws.close(); }
+});
+
 test('an authenticated tick stops polling overdue invitation receipts and still sends fresh mail',async()=>{
   const admin=await signup('receipt-expiry-admin@example.invalid');
   const companyId=await createCompany(admin,'Receipt reconciliation fixture');

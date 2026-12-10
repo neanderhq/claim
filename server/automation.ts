@@ -194,7 +194,7 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-type DeliveryPreference = 'account-send' | 'account-reset' | 'account-receipt' | 'company';
+type DeliveryPreference = 'account-send' | 'account-reset' | 'account-enrollment' | 'account-receipt' | 'company';
 
 const eligibleAccountSend = `company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
   AND (managed_phase IS NULL OR managed_phase='prepared' OR (status='retry' AND managed_phase='unknown'))`;
@@ -241,6 +241,12 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
             AND EXISTS (
               SELECT 1 FROM auth_verification link
               WHERE link.identifier=substring(delivery_jobs.event_key from 7) AND link.expires_at>now()
+            ) THEN 0
+          WHEN $1::text='account-enrollment' AND (${eligibleAccountSend})
+            AND split_part(event_key,':',1) IN ('enrollment-invite','enrollment-setup')
+            AND EXISTS (
+              SELECT 1 FROM auth_verification link
+              WHERE link.identifier=split_part(delivery_jobs.event_key,':',2) AND link.expires_at>now()
             ) THEN 0
           WHEN $1::text='account-receipt' AND company_id IS NULL
             AND status IN ('queued','uncertain') THEN 0
@@ -353,7 +359,8 @@ export async function runManagedTick() {
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     runJobs(undefined,2,'account-receipt'),
     runJobs(undefined,2,'account-reset'),
-    ...Array.from({length:2},()=>runJobs(undefined,2)),
+    runJobs(undefined,2,'account-enrollment'),
+    runJobs(undefined,2),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }
