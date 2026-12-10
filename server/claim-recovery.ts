@@ -21,7 +21,7 @@ const backupIdleMs=30_000;
 const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupChunkCharacters=64*1024;
-const activeBackupCompanies=new Set<string>();
+const activeBackupOwners=new Map<string,string>();
 
 function backupTooLarge(){
  return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
@@ -223,14 +223,15 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
 
 export async function backupCompany(request:Request){
  const a=await actor(request,['admin']);
- if(activeBackupCompanies.size>=maxConcurrentBackups||activeBackupCompanies.has(a.company_id))
+ if(activeBackupOwners.size>=maxConcurrentBackups||activeBackupOwners.has(a.company_id)||
+    [...activeBackupOwners.values()].includes(a.user_id))
   throw new HttpError(503,'Company backups are busy. Try again shortly.');
- activeBackupCompanies.add(a.company_id);
+ activeBackupOwners.set(a.company_id,a.user_id);
  let released=false;
  function release(){
   if(released)return;
   released=true;
-  activeBackupCompanies.delete(a.company_id);
+  activeBackupOwners.delete(a.company_id);
  }
  const deadline=AbortSignal.timeout(backupStagingMs);
  const stagingSignal=AbortSignal.any([request.signal,deadline]);

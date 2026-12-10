@@ -131,14 +131,19 @@ beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`mem
 after(async()=>{await getPool().end();});
 
 test('an open download leaves a backup slot for another company',async()=>{
+ const crossCompanyMembership=randomUUID();
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+   [crossCompanyMembership,second,people.admin.userId]);
  const first=await backupGET(request('/api/recovery','admin'));
  assert.equal(first.status,200);
  try{
   await result(await backupGET(request('/api/recovery','adminPeer')),503);
+  await result(await backupGET(request('/api/recovery','admin',undefined,{'x-claim-company':second})),503);
   const independent=await result(await backupGET(request('/api/recovery','foreignAdmin')));
   assert.equal(independent.companyId,second);
  }finally{
   await first.body?.cancel();
+  await query('DELETE FROM memberships WHERE id=$1',[crossCompanyMembership]);
  }
 });
 
