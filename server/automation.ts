@@ -1,7 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { eligibleResetLink, reservePasswordMutation, resetVersionMatches } from './auth';
+import { eligibleResetLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -73,7 +73,8 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
 async function eligibleEmail(job: Job, message: Message): Promise<boolean | 'deferred'> {
   if (message.enrollmentIdentifier) {
     return transaction(async c => Boolean((await c.query(
-      `SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()
+      `SELECT v.id FROM auth_verification v WHERE v.identifier=$1 AND v.value=$2 AND v.expires_at>now()
+        AND ${enrollmentVersionMatches}
         AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)
         AND ($3::uuid IS NULL OR EXISTS (
           SELECT 1 FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
@@ -258,12 +259,13 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           WHEN $1::text='account-enrollment' AND (${eligibleAccountSend})
             AND split_part(event_key,':',1) IN ('enrollment-invite','enrollment-setup')
             AND EXISTS (
-              SELECT 1 FROM auth_verification link
-              WHERE link.identifier=split_part(delivery_jobs.event_key,':',2) AND link.expires_at>now()
+              SELECT 1 FROM auth_verification v
+              WHERE v.identifier=split_part(delivery_jobs.event_key,':',2) AND v.expires_at>now()
+                AND ${enrollmentVersionMatches}
                 AND (delivery_jobs.event_key LIKE 'enrollment-setup:%' OR EXISTS (
                   SELECT 1 FROM invitations i
                   JOIN memberships inviter ON inviter.company_id=i.company_id AND inviter.id=i.invited_by
-                  WHERE i.id::text=split_part(delivery_jobs.event_key,':',3) AND i.email=link.value
+                  WHERE i.id::text=split_part(delivery_jobs.event_key,':',3) AND i.email=v.value
                     AND i.expires_at>now() AND i.revoked_at IS NULL AND i.accepted_at IS NULL
                     AND inviter.active AND inviter.role='admin'
                 ))

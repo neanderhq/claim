@@ -449,6 +449,37 @@ test('unrelated password reset completes while two enrollment lookups wait for t
   assert.deepEqual((await Promise.all(signups)).map(response=>response.status),[200,200]);
 });
 
+test('mailbox recovery can finish while two other password changes wait on the provider',async context=>{
+  await clearOutbox();
+  const addresses=['active-password-change-one@example.test','active-password-change-two@example.test'];
+  const sessions=[];
+  for(const address of addresses)sessions.push(await signup(address));
+  const recoveryEmail='reset-during-provider-writes@example.test';
+  await signup(recoveryEmail);
+  const reset=await requestReset(recoveryEmail);
+  const uids=(await query<{uid:string}>(`SELECT a.account_id AS uid FROM auth_account a
+    JOIN auth_user u ON u.id=a.user_id WHERE u.email=ANY($1) AND a.provider_id='neander-identity'`,[addresses])).rows.map(row=>row.uid);
+  const provider=tenantAuth(),update=provider.updateUser.bind(provider);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let waiting=0;
+  context.mock.method(provider,'updateUser',async (uid:string,fields:Parameters<typeof update>[1])=>{
+    if(uids.includes(uid)){
+      if(++waiting===2)entered.resolve();
+      await release.promise;
+    }
+    return update(uid,fields);
+  });
+  const changes=sessions.map(cookie=>auth('change-password',{currentPassword:password,newPassword:randomUUID()},cookie));
+  try {
+    await Promise.race([entered.promise,Promise.all(changes).then(()=>assert.fail('Expected both provider updates to wait'))]);
+    assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+  } finally {
+    release.resolve();
+    await Promise.allSettled(changes);
+  }
+  assert.deepEqual((await Promise.all(changes)).map(response=>response.status),[200,200]);
+});
+
 test('settings denies a session revoked while provider authentication is pending',async context=>{
   await clearOutbox();
   const email='settings-recovery-overlap@example.test';
@@ -1203,6 +1234,9 @@ test('verification and enrollment require a link issued for the current password
     return new URL((await queued(email,'Verify')).text.split(' ').at(-1)!);
   };
   const old=await sendVerification(active);
+  assert.equal((await auth('sign-up/email',{email})).status,200);
+  const staleEnrollment=await enrollmentToken(email);
+  const enrollmentJob=(token:string)=>'enrollment:'+createHash('sha256').update('complete-sign-up:'+token).digest('base64url');
   const changed=await auth('change-password',{currentPassword:password,newPassword},active);
   assert.equal(changed.status,200);
   assert.equal((await authGET(new Request(old))).status,400);
@@ -1211,7 +1245,11 @@ test('verification and enrollment require a link issued for the current password
   assert.notEqual(fresh.href,old.href);
   const verified=await authGET(new Request(fresh));
   assert.equal(verified.status,302);
-  const token=new URL(verified.headers.get('location')!).searchParams.get('token');
+  assert.equal((await auth('sign-up/email',{email})).status,200);
+  const token=await enrollmentToken(email);
+  assert.ok(staleEnrollment&&token&&staleEnrollment!==token);
+  await runJobs();
+  assert.equal((await state(enrollmentJob(staleEnrollment))).status,'cancelled');
   const completed=await auth('complete-sign-up',{token,email,name:'Version fixture',password:randomUUID()});
   assert.equal(completed.status,200);
   assert.equal((await (await auth('get-session',undefined,cookies(completed))).json()).user.emailVerified,true);

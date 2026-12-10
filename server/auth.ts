@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
-import { getPasswordEnrollmentPool, getPasswordMutationPool, query } from '../db/client';
+import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail, unseal } from './email';
@@ -23,6 +23,14 @@ const wireUser=(p:Profile)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.
 export const resetVersionMatches=`split_part(v.id, ':', 2)=COALESCE((
   SELECT value FROM auth_verification WHERE identifier='password-version:'||v.value
 ),'')`;
+// Signup records contain an email, while reset records contain the account ID.
+// The recovery guard can keep the same proof active after that proof advanced the version.
+export const enrollmentVersionMatches=`(split_part(v.id, ':', 2)=COALESCE((
+  SELECT marker.value FROM auth_user account JOIN auth_verification marker
+    ON marker.identifier='password-version:'||account.id WHERE lower(account.email)=v.value
+),'') OR EXISTS (
+  SELECT 1 FROM auth_verification guard WHERE guard.value=v.identifier AND guard.expires_at='infinity'
+))`;
 
 function lockIdentity(client:PoolClient,email:string) {
   return client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email.toLowerCase()]);
@@ -389,7 +397,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const recent=await client.query<{payload:string}>(`
         SELECT j.payload FROM auth_verification v JOIN delivery_jobs j
           ON j.event_key=$2||v.identifier OR ($2='enrollment-invite:' AND j.event_key LIKE $2||v.identifier||':%')
-        WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
+        WHERE v.value=$1 AND v.expires_at>now() AND ${enrollmentVersionMatches}
+          AND j.created_at>now()-interval '1 minute'
           AND j.status NOT IN ('failed','cancelled','rejected','expired')
         ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix]);
       if(invitationId ? recent.rows.some(row=>enrollmentInvitation(row.payload)===invitationId) : recent.rowCount){
@@ -403,7 +412,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         SELECT j.payload,v.value AS email
         FROM auth_verification v JOIN delivery_jobs j
           ON j.event_key=$1||v.identifier OR ($1='enrollment-invite:' AND j.event_key LIKE $1||v.identifier||':%')
-        WHERE v.expires_at>now() AND (
+        WHERE v.expires_at>now() AND ${enrollmentVersionMatches} AND (
           (j.status IN ('pending','retry','not_configured','disabled') AND j.attempts<5)
           OR j.status='processing'
           OR (j.status IN ('queued','uncertain') AND j.managed_phase IN ('unknown','receipted'))
@@ -573,7 +582,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
           await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND value=$2',[recovery.guard,identifier]);
         }
       });
-    });
+    },getPasswordResetPool());
     return Response.json({success:true});
   }
   const session=await getSession(request);
