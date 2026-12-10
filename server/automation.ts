@@ -1,7 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { eligibleResetLink } from './auth';
+import { eligibleResetLink, reservePasswordMutation } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -11,7 +11,7 @@ import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
 type Phase = 'prepared' | 'unknown' | 'receipted';
-type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
+type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; retryAfterSeconds?:number};
 type Job = {
   id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
@@ -59,13 +59,14 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
   }
 }
 
-async function eligibleEmail(job: Job, message: Message) {
+async function eligibleEmail(job: Job, message: Message): Promise<boolean | 'deferred'> {
   const { accountId } = message;
   if (accountId) {
     return transaction(async c => {
       const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[accountId])).rows[0];
       if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
       if (!message.resetIdentifier) return true;
+      if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
       return eligibleResetLink(c,message.resetIdentifier,accountId);
     });
   }
@@ -81,9 +82,15 @@ async function deliver(job: Job, transport: typeof fetch) {
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
-  if (message && !await eligibleEmail(job,message)) {
-    if (!mayHaveSubmitted) return {status:'cancelled',detail:'Account or invitation link is no longer eligible'};
-    lookup = true;
+  if (message) {
+    const eligibility=await eligibleEmail(job,message);
+    if (eligibility==='deferred') {
+      return {status:'retry',detail:'Password update is in progress',retryAfterSeconds:60};
+    }
+    if (!eligibility) {
+      if (!mayHaveSubmitted) return {status:'cancelled',detail:'Account or invitation link is no longer eligible'};
+      lookup = true;
+    }
   }
   if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
   if (!emailConfigured() || process.env.NODE_ENV!=='production') {
@@ -188,7 +195,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
     }
     if (!result) continue;
     const delivery = result;
-    const delay = result.status==='queued' ? 60 : result.status==='uncertain' ? 300 : 120*2**job.attempts;
+    const delay = result.retryAfterSeconds ?? (result.status==='queued' ? 60 : result.status==='uncertain' ? 300 : 120*2**job.attempts);
     const finalized = await transaction(async client => {
       const updated=await client.query(`
         UPDATE delivery_jobs SET status=$3,last_error=$4,provider_id=$5,

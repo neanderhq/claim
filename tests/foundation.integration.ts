@@ -302,18 +302,44 @@ for(const action of ['change-password','reset-password'] as const) {
   });
 }
 
-test('a reset can reuse its valid link after enrollment was deferred locally',async t=>{
+test('a reset link and its pending email survive a deferred enrollment',async t=>{
+  await clearOutbox();
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const email='deferred-enrollment@example.test',id=randomUUID();
+  const email='deferred-enrollment@example.invalid',id=randomUUID();
   await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,'Deferred enrollment',email]);
   const {token,identifier}=await requestReset(email),newPassword=randomUUID();
-  const enrollment=t.mock.method(tenantAuth(),'createUser',async()=>{throw new TenantPasswordEnrollmentNotStarted();});
+  const {rows:[delivery]}=await query<{id:string;event_key:string}>("SELECT id,event_key FROM delivery_jobs WHERE company_id IS NULL");
+  const started=Promise.withResolvers(),unblock=Promise.withResolvers();
+  const enrollment=t.mock.method(tenantAuth(),'createUser',async()=>{
+    started.resolve(undefined);
+    await unblock.promise;
+    throw new TenantPasswordEnrollmentNotStarted();
+  });
+  const resetting=auth('reset-password',{token,newPassword});
   try {
-    const result=await auth('reset-password',{token,newPassword});
-    assert.equal(result.status,503);
+    await Promise.race([started.promise,resetting]);
     assert.equal(enrollment.mock.callCount(),1);
-    assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),true);
-  } finally {enrollment.mock.restore();}
+    assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),false);
+    const aws=await startAwsFixture();
+    await mockMail(aws,async()=>{
+      await runJobs(fetch,1);
+      let row=await state(delivery.event_key);
+      assert.deepEqual([row.status,row.attempts],['retry',0]);
+      assert.equal(aws.emailRequests.length,0);
+      unblock.resolve(undefined);
+      assert.equal((await resetting).status,503);
+      assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),true);
+      await due(delivery.id);
+      await runJobs(fetch,1);
+      row=await state(delivery.event_key);
+      assert.deepEqual([row.status,row.attempts],['queued',1]);
+      assert.deepEqual(aws.emailRequests[0].recipients,[email]);
+    });
+  } finally {
+    unblock.resolve(undefined);
+    await resetting;
+    enrollment.mock.restore();
+  }
   assert.equal((await auth('reset-password',{token,newPassword})).status,200);
   assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),false);
   await signin(email,newPassword);

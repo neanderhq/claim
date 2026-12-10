@@ -26,9 +26,9 @@ function lockIdentity(client:PoolClient,email:string) {
   return client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email.toLowerCase()]);
 }
 
-async function reservePasswordMutation(client:PoolClient,email:string) {
+export async function reservePasswordMutation(client:PoolClient,email:string) {
   const {rows:[reservation]}=await client.query<{locked:boolean}>(
-    "SELECT pg_try_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1)) AS locked",[email],
+    "SELECT pg_try_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1)) AS locked",[email.toLowerCase()],
   );
   return reservation.locked;
 }
