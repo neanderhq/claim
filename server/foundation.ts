@@ -203,18 +203,21 @@ export async function acceptInvitation(request: Request) {
   sameOrigin(request);
   const session = await identity(request); await limit(`invite:${session.user.id}`,10);
   const body = await jsonBody(request), token = text(body.token,'Invitation token',128);
+  const tokenHash=hash(token);
+  const email=session.user.email.toLowerCase();
+  const pending=await query(`SELECT company_id FROM invitations WHERE token_hash=$1 AND email=$2
+    AND expires_at>now() AND accepted_at IS NULL AND revoked_at IS NULL`,[tokenHash,email]);
+  const companyId=pending.rows[0]?.company_id;
+  if(!companyId)throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');
   return transaction(async client => {
-    const found = await client.query('SELECT company_id FROM invitations WHERE token_hash=$1',[hash(token)]);
-    if (!found.rowCount) throw new HttpError(400,'Invitation is invalid or expired.');
-    const companyId = found.rows[0].company_id;
     await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyId]);
     const result = await client.query(
       `SELECT i.* FROM invitations i
        JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
-       WHERE i.token_hash=$1 AND i.company_id=$2 AND i.expires_at>now() AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+       WHERE i.token_hash=$1 AND i.company_id=$2 AND i.email=$3 AND i.expires_at>now() AND i.accepted_at IS NULL AND i.revoked_at IS NULL
          AND m.active AND m.role='admin'
        FOR UPDATE OF i`,
-      [hash(token),companyId],
+      [tokenHash,companyId,email],
     );
     const invite = result.rows[0];
     if (!invite || invite.email !== session.user.email.toLowerCase()) throw new HttpError(400,'Invitation is invalid, expired, or belongs to another email.');

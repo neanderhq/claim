@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import crypto, { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
-import { getPool, query } from '../db/client';
+import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
 import { POST as setup } from '../app/api/setup/route';
@@ -170,7 +170,14 @@ test('empty-install migrations, real authentication, company administration and 
   assert.ok(token);
   const stored=(await query('SELECT token_hash FROM invitations WHERE email=$1',[employeeEmail])).rows[0].token_hash;
   assert.equal(stored,createHash('sha256').update(token).digest('hex'));assert.notEqual(stored,token);
-  assert.equal((await accept(request('/api/invitations/accept',{token},otherCookie))).status,400); // verified wrong email
+  await transaction(async client=>{
+    await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyA]);
+    const wrongEmail=await Promise.race([
+      accept(request('/api/invitations/accept',{token},otherCookie)),
+      delay(1000,undefined,{ref:false}).then(()=>assert.fail('Wrong-email invitation waited for the workspace lock')),
+    ]);
+    assert.equal(wrongEmail.status,400);
+  });
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,200);
   assert.equal((await me(request('/api/me',undefined,employeeCookie))).status,200);
   assert.equal((await (await auth('get-session',undefined,employeeCookie)).json()).user.emailVerified,true);
@@ -258,6 +265,509 @@ test('production sign-in requires an edge signing secret',async()=>{
     else env.CLAIM_EDGE_REQUESTER_SECRET=savedSecret;
   }
 });
+
+test('pending public enrollment leaves workspace reads, sign-in, and approved enrollment available',async t=>{
+  await query('DELETE FROM request_limits');
+  const email='pending-enrollment@example.test';
+  const independent='independent-enrollment@example.test';
+  const adminCookie=await signin('admin@example.test');
+  const prepare=async(address:string,options:Record<string,string|undefined>={})=>{
+    assert.equal((await auth('sign-up/email',{email:address,...options})).status,200);
+    return {email:address,token:await enrollmentToken(address),name:'Enrollment fixture',password};
+  };
+  const held=await prepare(email),other=await prepare(independent);
+  const operator=await prepare('reserved-setup-enrollment@example.test',{setupKey:process.env.COMPANY_SETUP_KEY});
+  const company=await createCompany(adminCookie,'Reserved invitation enrollment');
+  const invitedEmail='reserved-invitation-enrollment@example.test';
+  await mutate(adminCookie,company,{action:'invite',email:invitedEmail,role:'employee'});
+  const callbackURL=(await queued(invitedEmail,'invitation')).text.split(' ').at(-1);
+  const invited=await prepare(invitedEmail,{callbackURL});
+  const provider=tenantAuth();
+  const lookup=provider.getUserByEmail.bind(provider);
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  t.mock.method(provider,'getUserByEmail',async (address:string)=>{
+    if(address===email) {
+      started.resolve();
+      await release.promise;
+    }
+    return lookup(address);
+  });
+  const enrollment=auth('complete-sign-up',held);
+  const deadline=delay(5000,undefined,{ref:false}).then(()=>assert.fail('Independent work paused during enrollment'));
+  try {
+    await Promise.race([started.promise,deadline]);
+    const workspace=await Promise.race([me(request('/api/me',undefined,adminCookie)),deadline]);
+    assert.equal(workspace.status,200);
+    assert.equal(getPool().idleCount,getPool().totalCount);
+    const signIn=await Promise.race([auth('sign-in/email',{email:'admin@example.test',password}),deadline]);
+    assert.equal(signIn.status,200,await signIn.text());
+    assert.equal((await Promise.race([auth('complete-sign-up',other),deadline])).status,429);
+    for(const proof of [operator,invited]){
+      const completed=await Promise.race([auth('complete-sign-up',proof),deadline]);
+      assert.equal(completed.status,200,await completed.text());
+    }
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await enrollment).status,200);
+  assert.equal((await auth('complete-sign-up',other)).status,200);
+  const links=await query(`SELECT a.account_id FROM auth_account a JOIN auth_user u ON u.id=a.user_id
+    WHERE u.email=$1 AND a.provider_id='neander-identity'`,[email]);
+  assert.equal(links.rowCount,1);
+});
+
+test('approved signup gets the next enrollment slot after public signup',async context=>{
+  await query('DELETE FROM request_limits');
+  const publicEmail='enrollment-slot-public@example.test',operatorEmail='enrollment-slot-operator@example.test';
+  assert.equal((await auth('sign-up/email',{email:publicEmail})).status,200);
+  assert.equal((await auth('sign-up/email',{email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY})).status,200);
+  const form=async(email:string)=>({email,token:await enrollmentToken(email),name:'Enrollment slot fixture',password});
+  const publicForm=await form(publicEmail),operatorForm=await form(operatorEmail);
+  const first=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),operatorLookup=Promise.withResolvers<void>();
+  const provider=tenantAuth(),createUser=provider.createUser.bind(provider),lookup=provider.getUserByEmail.bind(provider);
+  let operatorStarted=false;
+  context.mock.method(provider,'createUser',async (input:Parameters<typeof createUser>[0])=>{
+    if(input.email===publicEmail){first.resolve();await release.promise;}
+    if(input.email===operatorEmail)operatorStarted=true;
+    return createUser(input);
+  });
+  context.mock.method(provider,'getUserByEmail',async (email:string)=>{
+    if(email===operatorEmail)operatorLookup.resolve();
+    return lookup(email);
+  });
+  const ordinary=auth('complete-sign-up',publicForm);
+  let approved:Promise<Response>|undefined;
+  try {
+    await Promise.race([first.promise,ordinary.then(()=>assert.fail('The initial enrollment did not enter the slot'))]);
+    approved=auth('complete-sign-up',operatorForm);
+    await Promise.race([operatorLookup.promise,approved.then(()=>assert.fail('The approved enrollment did not reach the provider lookup'))]);
+    await delay(40);
+    assert.equal(operatorStarted,false);
+  } finally {release.resolve();}
+  assert.equal((await ordinary).status,200);
+  assert.equal((await approved)?.status,200);
+  assert.equal(operatorStarted,true);
+});
+test('same-mailbox login and recovery waits leave unrelated sign-in and recovery available',async()=>{
+  await query('DELETE FROM request_limits');
+  const logins=['held-login-one@example.test','held-login-two@example.test'];
+  for(const email of logins)await signup(email);
+  const heldResetTokens=await Promise.all(logins.map(requestReset));
+  const independent='recovery-during-login-wait@example.test';
+  const cookie=await signup(independent);
+  const {token}=await requestReset(independent);
+  const pendingLogins:Promise<Response>[]=[];
+  const pendingResets:Promise<Response>[]=[];
+  try {
+    await transaction(async client=>{
+      for(const email of logins)await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      const counter=(action:string)=>createHash('sha256').update('auth:/api/auth/'+action).digest('hex');
+      const buckets=[counter('sign-in/email'),counter('reset-password')];
+      const admitted=async()=>Number((await query('SELECT sum(count)::int AS n FROM request_limits WHERE key=ANY($1)',[buckets])).rows[0]?.n??0);
+      const before=await admitted();
+      pendingLogins.push(...[0,1,2,3].map(()=>auth('sign-in/email',{email:logins[0],password})));
+      pendingResets.push(...heldResetTokens.map(reset=>auth('reset-password',{token:reset.token,newPassword:randomUUID()})));
+      for(let attempt=0;attempt<100&&await admitted()<before+6;attempt++)await delay(10);
+      assert.equal(await admitted(),before+6);
+      const deadline=delay(1400,undefined,{ref:false}).then(()=>assert.fail('An identity wait used another account’s connections'));
+      assert.equal((await Promise.race([auth('sign-in/email',{email:independent,password}),deadline])).status,200);
+      assert.equal((await Promise.race([me(request('/api/me',undefined,cookie)),deadline])).status,200);
+      assert.equal((await Promise.race([auth('reset-password',{token,newPassword:randomUUID()}),deadline])).status,200);
+    });
+  } finally {
+    await Promise.allSettled([...pendingLogins,...pendingResets]);
+  }
+  assert.deepEqual((await Promise.all(pendingResets)).map(response=>response.status),[200,200]);
+  const results=(await Promise.all(pendingLogins)).map(response=>response.status);
+  assert.equal(results.filter(status=>status===429).length,3);
+  assert.ok(results.some(status=>[200,401].includes(status)));
+});
+
+test('a slow reset lookup leaves verification and workspace reads available',async context=>{
+  const email='reset-lookup-slow@example.test';
+  const cookie=await signup(email);
+  const independent=await signup('workspace-during-reset-lookup@example.test');
+  const {token}=await requestReset(email);
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  const provider=tenantAuth(),lookup=provider.getUserByEmail.bind(provider);
+  context.mock.method(provider,'getUserByEmail',async(address:string)=>{
+    if(address===email){entered.resolve();await resume.promise;}
+    return lookup(address);
+  });
+  const reset=auth('reset-password',{token,newPassword:randomUUID()});
+  const verifications:Promise<Response>[]=[];
+  try {
+    await Promise.race([entered.promise,reset.then(()=>assert.fail('The reset did not reach its provider lookup'))]);
+    verifications.push(...Array.from({length:6},()=>auth('send-verification-email',{email},cookie)));
+    const deadline=delay(1_400,undefined,{ref:false}).then(()=>assert.fail('A provider lookup held shared database work'));
+    assert.equal((await Promise.race([me(request('/api/me',undefined,independent)),deadline])).status,200);
+    const verified=await Promise.race([Promise.all(verifications),deadline]);
+    assert.ok(verified.every(response=>[200,429].includes(response.status)));
+    assert.ok(verified.some(response=>response.status===200));
+  } finally {
+    resume.resolve();
+    await Promise.allSettled(verifications);
+  }
+  assert.equal((await reset).status,200);
+});
+
+test('two slow managed provider checks leave an independent sign-in slot',async context=>{
+  const held=['managed-provider-wait-one@example.test','managed-provider-wait-two@example.test'];
+  for(const email of held)await signup(email);
+  const independent='managed-provider-available@example.test';
+  await signup(independent);
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  const received=new Set<string>();
+  const fetchRequest=globalThis.fetch;
+  context.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,options?:RequestInit)=>{
+    if(String(url).includes('/accounts:signInWithPassword')&&typeof options?.body==='string'){
+      const {email}=JSON.parse(options.body);
+      if(held.includes(email)){
+        received.add(email);
+        if(received.size===held.length)entered.resolve();
+        await resume.promise;
+      }
+    }
+    return fetchRequest(url,options);
+  });
+  const pending=held.map(email=>auth('sign-in/email',{email,password}));
+  try{
+    await Promise.race([entered.promise,Promise.all(pending).then(()=>assert.fail('Both provider checks should be held'))]);
+    const deadline=delay(1_200,undefined,{ref:false}).then(()=>assert.fail('The independent sign-in waited for a provider check'));
+    const unrelated=await Promise.race([auth('sign-in/email',{email:independent,password}),deadline]);
+    assert.equal(unrelated.status,200);
+  }finally{resume.resolve();}
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[200,200]);
+});
+
+test('two legacy provider lookups leave a managed session slot',async context=>{
+  const legacy=['legacy-provider-wait-one@example.test','legacy-provider-wait-two@example.test'];
+  const independent='session-during-legacy-lookups@example.test';
+  await signup(independent);
+  const hash=await hashPassword(password);
+  for(const email of legacy){
+    const id=randomUUID();
+    await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,true)',[id,'Legacy fixture',email]);
+    await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+      [randomUUID(),id,hash]);
+  }
+  const provider=tenantAuth(),lookup=provider.getUserByEmail.bind(provider);
+  const started=Promise.withResolvers<void>(),proceed=Promise.withResolvers<void>();
+  const waiting=new Set<string>();
+  context.mock.method(provider,'getUserByEmail',async(email:string)=>{
+    if(legacy.includes(email)){
+      waiting.add(email);
+      if(waiting.size===legacy.length)started.resolve();
+      await proceed.promise;
+    }
+    return lookup(email);
+  });
+  const pending=legacy.map(email=>auth('sign-in/email',{email,password}));
+  try{
+    await Promise.race([started.promise,Promise.all(pending).then(()=>assert.fail('Expected two paused legacy lookups'))]);
+    const deadline=delay(1_300,undefined,{ref:false}).then(()=>assert.fail('Legacy migration occupied the managed session pool'));
+    assert.equal((await Promise.race([auth('sign-in/email',{email:independent,password}),deadline])).status,200);
+  }finally{
+    proceed.resolve();
+    await Promise.allSettled(pending);
+  }
+});
+
+test('a password result obtained before provider revocation cannot create a usable session',async context=>{
+  const email='provider-only-revocation-during-sign-in@example.test';
+  await signup(email);
+  const provider=tenantAuth();
+  const identity=await provider.getUserByEmail(email);
+  const verify=provider.verifyIdToken.bind(provider);
+  const authenticated=Promise.withResolvers<void>();
+  context.mock.method(provider,'verifyIdToken',async(...inputs:Parameters<typeof verify>)=>{
+    const claims=await verify(...inputs);
+    if(claims.uid===identity.uid)authenticated.resolve();
+    return claims;
+  });
+  let pending:Promise<Response>|undefined;
+  await transaction(async client=>{
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    pending=auth('sign-in/email',{email,password});
+    await Promise.race([authenticated.promise,pending.then(()=>assert.fail('Provider authentication must precede the lock wait'))]);
+    await delay(1_100);
+    await provider.revokeRefreshTokens(identity.uid);
+  });
+  const result=await pending!;
+  if(result.status===200){
+    assert.equal((await me(request('/api/me',undefined,cookies(result)))).status,401);
+  }else assert.equal(result.status,401);
+});
+
+test('verification leaves shared connections available while its mailbox lock is held',async()=>{
+  const email='verifywhile-mailbox-locked@example.test';
+  const cookie=await signup(email);
+  await query('UPDATE auth_user SET email_verified=false WHERE email=$1',[email]);
+  const independent=await signup('workspace-while-verification-waits@example.test');
+  const pending:Promise<Response>[]=[];
+  try{
+    await transaction(async client=>{
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      pending.push(...Array.from({length:6},()=>auth('send-verification-email',{email},cookie)));
+      await delay(150);
+      const deadline=delay(1_200,undefined,{ref:false}).then(()=>assert.fail('Workspace waited for verification to release connections'));
+      assert.equal((await Promise.race([me(request('/api/me',undefined,independent)),deadline])).status,200);
+    });
+  }finally{
+    const responses=await Promise.all(pending);
+    assert.ok(responses.every(response=>[200,429].includes(response.status)));
+    assert.ok(responses.some(response=>response.status===200));
+  }
+});
+
+test('a verified mailbox reset can wait for an unsuccessful sign-in for the same address',async context=>{
+  const email='reset-waits-for-sign-in@example.test';
+  const cookie=await signup(email);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const independent='reset-during-same-mailbox-wait@example.test';
+  await signup(independent);
+  assert.equal((await auth('request-password-reset',{email:independent})).status,200);
+  const independentToken=new URL((await queued(independent,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const hold=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const wrong='Incorrect fictional password for the overlap';
+  const realFetch=globalThis.fetch;
+  context.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,options?:RequestInit)=>{
+    if(String(url).includes('/accounts:signInWithPassword')&&typeof options?.body==='string'&&JSON.parse(options.body).password===wrong){
+      hold.resolve();
+      await release.promise;
+      return Response.json({error:{message:'INVALID_PASSWORD'}},{status:400});
+    }
+    return realFetch(url,options);
+  });
+  const signIn=auth('sign-in/email',{email,password:wrong});
+  const newPassword=randomUUID();
+  const waiting:Promise<Response>[]=[];
+  try{
+    await Promise.race([hold.promise,signIn.then(()=>assert.fail('Expected the password check to wait'))]);
+    const bucket=createHash('sha256').update('auth:/api/auth/reset-password').digest('hex');
+    const count=async()=>Number((await query('SELECT count FROM request_limits WHERE key=$1',[bucket])).rows[0]?.count??0);
+    const before=await count();
+    waiting.push(...[0,1].map(()=>auth('reset-password',{token,newPassword})));
+    for(let attempt=0;attempt<100&&await count()<before+2;attempt++)await delay(10);
+    assert.equal(await count(),before+2);
+    const recovery=auth('reset-password',{token:independentToken,newPassword:randomUUID()});
+    const deadline=delay(1200,undefined,{ref:false}).then(()=>assert.fail('The unrelated recovery waited for the other mailbox'));
+    assert.equal((await Promise.race([recovery,deadline])).status,200);
+    await delay(2200);
+  }finally{release.resolve();}
+  assert.equal((await signIn).status,401);
+  assert.deepEqual((await Promise.all(waiting)).map(response=>response.status).sort(),[200,400]);
+  assert.equal((await me(request('/api/me',undefined,cookie))).status,401);
+  await signin(email,newPassword);
+});
+
+test('an invitation held by an identity update leaves workspace reads available',async()=>{
+  const administrator=await signup('identity-lock-workspace-admin@example.test');
+  const company=await createCompany(administrator,'Identity lock fixture');
+  const email='identity-lock-invitee@example.test',invitee=await signup(email);
+  await mutate(administrator,company,{action:'invite',email,role:'employee'});
+  const token=new URL((await queued(email,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
+  const use=()=>accept(request('/api/invitations/accept',{token},invitee));
+  const deadline=delay(1000,undefined,{ref:false}).then(()=>assert.fail('Workspace requests waited for an identity update'));
+  await transaction(async gate=>{
+    await gate.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    assert.equal((await Promise.race([use(),deadline])).status,409);
+    assert.equal((await Promise.race([settings(request('/api/settings',undefined,administrator,company)),deadline])).status,200);
+  });
+  assert.equal((await use()).status,200);
+});
+
+test('an unavailable reset connection leaves the existing session and mailbox link intact',async()=>{
+  const email='reset-with-busy-mutation-pool@example.test';
+  const cookie=await signup(email);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const pool=getPasswordResetPool();
+  const occupied=await Promise.all(Array.from({length:pool.options.max??1},()=>pool.connect()));
+  try{
+    assert.equal((await auth('reset-password',{token,newPassword:randomUUID()})).status,503);
+    assert.equal((await me(request('/api/me',undefined,cookie))).status,200);
+    await signin(email);
+  }finally{occupied.forEach(client=>client.release());}
+  const newPassword=randomUUID();
+  assert.equal((await auth('reset-password',{token,newPassword})).status,200);
+  await signin(email,newPassword);
+});
+
+test('mailbox recovery has capacity while authenticated password changes are pending',async context=>{
+  await query('DELETE FROM request_limits');
+  const resetEmail='independent-reset-capacity@example.test';
+  await signup(resetEmail);
+  assert.equal((await auth('request-password-reset',{email:resetEmail})).status,200);
+  const token=new URL((await queued(resetEmail,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const changes:{cookie:string;password:string}[]=[];
+  for(let count=0;count<(getPasswordMutationPool().options.max??1);count++){
+    changes.push({cookie:await signup(`pending-change-${count}@example.test`),password:randomUUID()});
+  }
+  const held=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const provider=tenantAuth(),update=provider.updateUser.bind(provider);
+  let waiting=0;
+  context.mock.method(provider,'updateUser',async (id:string,properties:Parameters<typeof update>[1])=>{
+    if(changes.some(change=>change.password===properties.password)){
+      if(++waiting===changes.length)held.resolve();
+      await release.promise;
+    }
+    return update(id,properties);
+  });
+  const pending=changes.map(change=>auth('change-password',{currentPassword:password,newPassword:change.password},change.cookie));
+  try {
+    await Promise.race([held.promise,Promise.all(pending).then(()=>assert.fail('Password changes did not occupy the mutation pool'))]);
+    const result=await Promise.race([auth('reset-password',{token,newPassword:randomUUID()}),
+      delay(1500,undefined,{ref:false}).then(()=>assert.fail('Recovery waited for the mutation pool'))]);
+    assert.equal(result.status,200);
+  } finally {release.resolve();await Promise.allSettled(pending);}
+  assert.ok((await Promise.all(pending)).every(response=>response.status===200));
+});
+
+test('enrollment preserves the existing session when mutation capacity is unavailable',async()=>{
+  const id=randomUUID(),email='enrollment-with-busy-mutation-pool@example.test';
+  await transaction(async client=>{
+    await client.query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Unverified fixture',email]);
+    await client.query("INSERT INTO auth_account (id,user_id,account_id,provider_id,password) VALUES ($1,$2,$2,'credential',$3)",
+      [randomUUID(),id,await hashPassword(password)]);
+  });
+  const cookie=await signin(email);
+  assert.equal((await auth('send-verification-email',{email},cookie)).status,200);
+  const token=new URL((await queued(email,'Verify')).text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  const pool=getPasswordEnrollmentPool();
+  const occupied=await Promise.all(Array.from({length:pool.options.max??1},()=>pool.connect()));
+  const form={email,token,name:'Verified fixture',password:randomUUID()};
+  try {
+    assert.equal((await auth('complete-sign-up',form)).status,503);
+    const session=await (await auth('get-session',undefined,cookie)).json();
+    assert.equal(session.user.id,id);
+  } finally { occupied.forEach(client=>client.release()); }
+  const completed=await auth('complete-sign-up',form);
+  assert.equal(completed.status,200);
+  assert.equal((await (await auth('get-session',undefined,cookies(completed))).json()).user.emailVerified,true);
+});
+
+function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie='',interruptBeforeProvider=false) {
+  const program=`
+    import {readFileSync} from 'node:fs';
+    import {POST} from './app/api/auth/[...all]/route.ts';
+    import {getPool,getPasswordEnrollmentPool,getPasswordMutationPool,getPasswordResetPool,getPasswordSignInPool} from './db/client.ts';
+    import {tenantAuth} from './server/managed-auth.ts';
+    const {action,body,cookie,interruptBeforeProvider}=JSON.parse(readFileSync(0,'utf8'));
+    if(interruptBeforeProvider)tenantAuth().getUserByEmail=async ()=>{
+      process.stdout.write('before-provider');
+      await new Promise(()=>{});
+    };
+    const origin=process.env.BETTER_AUTH_URL;
+    const response=await POST(new Request(origin+'/api/auth/'+action,{
+      method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body),
+    }));
+    process.stdout.write(String(response.status));
+    await Promise.all([getPool().end(),getPasswordEnrollmentPool().end(),getPasswordMutationPool().end(),getPasswordResetPool().end(),getPasswordSignInPool().end()]);
+  `;
+  return new Promise<number|'interrupted'>((resolve,reject)=>{
+    const child=spawn(process.execPath,['--import','tsx','--input-type=module','-e',program],{
+      stdio:['pipe','pipe','ignore'],timeout:15000,
+    });
+    let output='';
+    child.stdout.setEncoding('utf8').on('data',chunk=>{
+      output+=chunk;
+      if(interruptBeforeProvider&&output==='before-provider')child.kill('SIGKILL');
+    });
+    child.on('error',reject).on('close',(code,signal)=>{
+      if(interruptBeforeProvider&&output==='before-provider'&&signal==='SIGKILL')return resolve('interrupted');
+      if(code!==0||!/^\d{3}$/.test(output))return reject(new Error('Claim auth fixture process did not return an HTTP status'));
+      resolve(Number(output));
+    });
+    child.stdin.end(JSON.stringify({action,body,cookie,interruptBeforeProvider}));
+  });
+}
+
+test('a mailbox reset owns the password handoff across app processes',async()=>{
+  const email='cross-instance-password@example.test';
+  const cookie=await signup(email);
+  const otherCookie=await signup('unrelated-during-credential-change@example.test');
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const message=await queued(email,'Reset');
+  const {resetIdentifier}=message;
+  assert.ok(resetIdentifier);
+  const resetToken=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(resetToken);
+  const newPassword='Cross-instance-recovery-12345';
+  const staleChange={currentPassword:password,newPassword:'Cross-instance-existing-12345'};
+  let resetting!:ReturnType<typeof authInSeparateProcess>;
+  await transaction(async client=>{
+    await client.query('SELECT id FROM auth_verification WHERE identifier=$1 FOR UPDATE',[resetIdentifier]);
+    resetting=authInSeparateProcess('reset-password',{token:resetToken,newPassword});
+    let waiting=false;
+    for(let attempt=0;attempt<120&&!waiting;attempt++){
+      waiting=Boolean((await query(
+        "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DELETE FROM auth_verification%'",
+      )).rowCount);
+      if(!waiting)await delay(25);
+    }
+    assert.ok(waiting,'The separate reset process holds the password reservation');
+    assert.equal(await authInSeparateProcess('change-password',staleChange,cookie),401);
+    assert.ok([401,409].includes(Number(await authInSeparateProcess('sign-in/email',{email,password}))));
+    assert.equal((await me(request('/api/me',undefined,otherCookie))).status,200);
+  });
+  assert.equal(await resetting,200);
+  assert.equal(await authInSeparateProcess('change-password',staleChange,cookie),401);
+  await signin(email,newPassword);
+});
+
+test('legacy sign-in cannot enroll another password while a mailbox reset holds the handoff',async t=>{
+  const email='legacy-reset-admission@example.test', localId=randomUUID();
+  await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,false)',[localId,'Legacy fixture',email]);
+  await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+    [randomUUID(),localId,await hashPassword(password)]);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const message=await queued(email,'Reset');
+  const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  const provider=tenantAuth();
+  const getUser=provider.getUserByEmail.bind(provider);
+  const found=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  t.mock.method(provider,'getUserByEmail',async (address:string)=>{
+    try {return await getUser(address);}
+    finally {
+      if(address===email) {
+        found.resolve();
+        await release.promise;
+      }
+    }
+  });
+  const replacement='Legacy-mailbox-recovery-12345';
+  const resetting=auth('reset-password',{token,newPassword:replacement});
+  try {
+    await Promise.race([found.promise,resetting.then(()=>assert.fail('Expected the reset to wait for the provider'))]);
+    assert.equal(await authInSeparateProcess('sign-in/email',{email,password}),409);
+    await assert.rejects(getUser(email),{code:'auth/user-not-found'});
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await resetting).status,200);
+  assert.equal((await auth('sign-in/email',{email,password})).status,401);
+  await signin(email,replacement);
+});
+
+test('an interrupted reset releases the same unexpired mailbox link',async()=>{
+  const email='interrupted-password-reset@example.test';
+  await signup(email);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const message=await queued(email,'Reset');
+  const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  const reset={token,newPassword:'Recovered-after-interruption-12345'};
+  assert.equal(await authInSeparateProcess('reset-password',reset,'',true),'interrupted');
+  assert.equal((await auth('sign-in/email',{email,password})).status,200);
+  assert.equal((await auth('reset-password',reset)).status,200);
+  assert.equal((await auth('reset-password',reset)).status,400);
+  await signin(email,reset.newPassword);
+});
+
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
@@ -510,26 +1020,32 @@ test('unrelated password reset completes while two enrollment lookups wait for t
   const reset=await requestReset(owner);
   const emails=['enrollment-delay-one@example.test','enrollment-delay-two@example.test'];
   const forms=[];
-  for(const email of emails){
-    assert.equal((await auth('sign-up/email',{email})).status,200);
+  for(const [index,email] of emails.entries()){
+    const setupKey=index===1?process.env.COMPANY_SETUP_KEY:undefined;
+    assert.equal((await auth('sign-up/email',{email,setupKey})).status,200);
     forms.push({email,token:await enrollmentToken(email),name:'Enrollment delay fixture',password});
   }
   const provider=tenantAuth(),find=provider.getUserByEmail.bind(provider);
-  const pending=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const pending=Promise.withResolvers<void>();
+  const releases=emails.map(()=>Promise.withResolvers<void>());
   let held=0;
   context.mock.method(provider,'getUserByEmail',async (email:string)=>{
-    if(emails.includes(email)){
+    const index=emails.indexOf(email);
+    if(index>=0){
       if(++held===2)pending.resolve();
-      await release.promise;
+      await releases[index].promise;
     }
     return find(email);
   });
   const signups=forms.map(form=>auth('complete-sign-up',form));
   try {
-    await Promise.race([pending.promise,Promise.all(signups).then(()=>assert.fail('Expected both enrollment lookups to wait'))]);
+    await Promise.race([pending.promise,delay(1500,undefined,{ref:false})
+      .then(()=>assert.fail('Expected the regular and approved enrollment lookups to wait'))]);
     assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+    releases[0].resolve();
+    assert.equal((await signups[0]).status,200);
   } finally {
-    release.resolve();
+    for(const release of releases)release.resolve();
     await Promise.allSettled(signups);
   }
   assert.deepEqual((await Promise.all(signups)).map(response=>response.status),[200,200]);

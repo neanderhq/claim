@@ -4,6 +4,10 @@ import { getSession } from './auth';
 import { appOrigin } from './config';
 import { getPool, query } from '../db/client';
 export class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
+export class IdentityLockBusy extends HttpError {
+  constructor(message:string) { super(409,message); }
+}
+
 export function sameOrigin(request: Request) {
   if (request.headers.get('origin') !== appOrigin() || request.headers.get('sec-fetch-site') === 'cross-site') throw new HttpError(403, 'Open Claim from its configured address and try again.');
 }
