@@ -105,7 +105,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
           SELECT 1 FROM report_approvals ap
           WHERE ap.company_id=r.company_id AND ap.report_id=r.id AND ap.revision=$3 AND ap.stage=$4
             AND ((ap.decision='changes_requested' AND r.state='changes_requested')
-              OR (ap.stage='finance' AND ap.decision='approved' AND r.state IN ('approved','exported')))
+              OR (ap.stage='finance' AND ap.decision='approved' AND r.state IN ('approved','exported','archived')))
         )
     `,[job.company_id,reportId,revision,stage,message.to])).rowCount);
   }

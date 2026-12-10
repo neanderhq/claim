@@ -402,6 +402,12 @@ test('queued comments and legacy approval notices respect current review access'
   await query('UPDATE expense_reports SET owner_id=$1 WHERE company_id=$2 AND id=$3',[retired,company,disabledDecision.report]);
   const financeReport=await assignment(active,'approved');
   await query("UPDATE expense_reports SET state='finance_review' WHERE company_id=$1 AND id=$2",[company,financeReport.report]);
+  const archivedApproval=await assignment(active,'approved');
+  await query("UPDATE expense_reports SET state='archived' WHERE company_id=$1 AND id=$2",[company,archivedApproval.report]);
+  await query(`
+    INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id,decision)
+    VALUES($1,$2,$3,1,'finance',$4,'approved')
+  `,[randomUUID(),company,archivedApproval.report,finance]);
   const reminderReport=await assignment(former,'pending');
   await query("UPDATE expense_reports SET due_date='2030-01-03' WHERE company_id=$1 AND id=$2",[company,reminderReport.report]);
   await query("INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,'2030-01-03',7)",
@@ -436,6 +442,9 @@ test('queued comments and legacy approval notices respect current review access'
   for(const [event,to,report] of [[allowedOwnerEvent,ownerEmail,ownerDecision.report],[disabledOwnerEvent,retiredEmail,disabledDecision.report]]) {
     await queueEmail({to,subject:'Changes were requested on your Claim report',text:`Sign in to see feedback: ${origin}/claims?id=${report}`},event,undefined,company);
   }
+  const archivedOwnerEvent=`decision:${archivedApproval.report}:1:finance`;
+  await queueEmail({report:{id:archivedApproval.report,recipientId:owner},to:ownerEmail,
+    subject:'Your Claim report was approved',text:`Sign in: ${origin}/claims?id=${archivedApproval.report}`},archivedOwnerEvent,undefined,company);
   const legacyFinance=`decision:${financeReport.report}:1:manager:${finance}`;
   const legacyStoppedFinance=`decision:${financeReport.report}:1:manager:${former}`;
   for (const [event,to] of [[legacyFinance,financeEmail],[legacyStoppedFinance,formerEmail]]) {
@@ -456,13 +465,16 @@ test('queued comments and legacy approval notices respect current review access'
     const allowed=await state(`approval:${current.id}`);
     assert.equal(allowed.status,'queued');
     assert.equal((await state(allowedOwnerEvent)).status,'queued');
+    const archivedNotice=await state(archivedOwnerEvent);
+    assert.equal(archivedNotice.status,'queued');
+    assert.equal(aws.emailRequests.filter(request=>request.key==='claim-'+archivedNotice.id).length,1);
     assert.equal((await state(legacyFinance)).status,'queued');
     assert.equal((await state(legacyOwnerReminder)).status,'queued');
     assert.equal((await state(legacyOwnerComment)).status,'queued');
     await due(allowed.id);
     await runJobs();
     assert.equal((await state(`approval:${current.id}`)).status,'provider_accepted');
-    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,financeEmail,ownerEmail,ownerEmail,ownerEmail].sort());
+    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,financeEmail,ownerEmail,ownerEmail,ownerEmail,ownerEmail].sort());
   });
 });
 
