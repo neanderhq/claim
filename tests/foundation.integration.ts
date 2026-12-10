@@ -983,7 +983,8 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   const legacyReviewerKey=`report-due:${accepted}:${date}:0:${reviewerEmail}`;
   await queueEmail({...message,to:reviewerEmail},legacyReviewerKey,undefined,company);
   const legacyReviewer=await state(legacyReviewerKey);
-  await query("UPDATE delivery_jobs SET created_at=now()-interval '3 minutes' WHERE id=$1",[legacyReviewer.id]);
+  await query(`UPDATE delivery_jobs SET created_at=now()-interval '3 minutes',status='failed',attempts=5,
+    managed_phase='prepared',managed_request=$2 WHERE id=$1`,[legacyReviewer.id,preparedTestDelivery()]);
   await query("UPDATE report_due_reminders SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE report_id=$1",[precise,commonTime]);
   await query("UPDATE delivery_jobs SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE event_key=$1",[key(precise),commonTime]);
   const migration=await readFile(new URL('../drizzle/0013_claim_reminder_revision.sql',import.meta.url),'utf8');
@@ -1013,7 +1014,7 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       await due(supersededJob.id);
       await runTick();
       assert.equal((await state(key(accepted))).id,acceptedJob.id);
-      assert.equal((await state(legacyReviewerKey)).status,'cancelled');
+      assert.equal((await state(legacyReviewerKey)).status,'failed');
       assert.equal((await state(key(superseded))).status,'cancelled');
       assert.equal((await state(key(ambiguous))).status,'cancelled');
       assert.equal((await state(key(throttled))).status,'cancelled');

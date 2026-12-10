@@ -444,7 +444,7 @@ async function queueDueReminders(max:number) {
     if(!(await client.query("SELECT pg_try_advisory_xact_lock(hashtext('claim-due-reminders')) AS locked")).rows[0].locked)return {queued:0};
     // Legacy transaction timestamps can precede the revision they observed.
     const unsentLegacyJob=`(j.managed_phase IS NOT DISTINCT FROM 'prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
-      AND j.provider_id IS NULL AND j.status IN ('pending','retry','cancelled','disabled','not_configured')`;
+      AND j.provider_id IS NULL AND j.status IN ('pending','retry','failed','cancelled','disabled','not_configured')`;
     const requeued=await client.query(`
       WITH restored AS (
         SELECT j.id FROM delivery_jobs j
