@@ -659,6 +659,56 @@ test('the company receipt allowance includes retained originals and concurrent u
  await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','after-inactive-reclaim.png',who),201);
 });
 
+test('an operator can increase receipt capacity without removing frozen evidence',async()=>{
+ const tenant=randomUUID(),employee=randomUUID(),administrator=randomUUID(),expenseCategory=randomUUID();
+ people.quotaOwner={...people.owner,company:tenant,id:employee};
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Frozen quota fixture','EUR')",[tenant]);
+ await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,1000)',[tenant]);
+ await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Frozen fixture')",[expenseCategory,tenant]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'employee'),($4,$2,$5,'admin')",
+  [employee,tenant,people.owner.userId,administrator,people.admin.userId]);
+ const who='quotaOwner';
+ const original=await sharp({create:{width:2,height:2,channels:3,background:'darkgreen'}}).png().toBuffer();
+ const historical=await create(who);
+ const fields={amount:'2.00',categoryId:expenseCategory,costCenterId:'',currency:'EUR'};
+ const originalLine=(await add(historical,fields,who)).lines[0].id;
+ const receipt=await result(await uploadBytes(historical,originalLine,original,'image/png','historical.png',who),201);
+ await mutate({action:'submit',reportId:historical,version:(await view(historical,who)).report.version},who);
+ // Seed a full history from the operator's previous allocation without issuing 499 upload requests.
+ const extras=(await query<{id:string}>(`
+   INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'previous.png','image/png',$3,$4,$5,$6 FROM generate_series(1,499)
+   RETURNING id
+ `,[tenant,originalLine,original.length,receipt.sha256,original,people.owner.userId])).rows;
+ const revision=async ()=>(await query<{snapshot:{receipts:{id:string}[]};sha256:string}>(
+  'SELECT snapshot,sha256 FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision DESC LIMIT 1',[tenant,historical],
+ )).rows[0];
+ const {snapshot}=await revision();
+ snapshot.receipts.push(...extras);
+ await query(`
+   INSERT INTO report_revisions(id,company_id,report_id,revision,snapshot,sha256,created_by,supersedes_id)
+   SELECT gen_random_uuid(),company_id,report_id,revision+1,$3,$4,created_by,id
+   FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=1
+ `,[tenant,historical,JSON.stringify(snapshot),createHash('sha256').update(stableJson(snapshot)).digest('hex')]);
+ const frozen=await revision();
+ assert.equal(frozen.snapshot.receipts.length,500);
+ const draft=await create(who);
+ const draftLine=(await add(draft,fields,who)).lines[0].id;
+ const setting='CLAIM_RECEIPT_CAPACITY_MULTIPLIER',prior=process.env[setting];
+ try {
+  delete process.env[setting];
+  const denied=await result(await uploadBytes(draft,draftLine,original,'image/png','quota-full.png',who),413);
+  assert.equal(denied.error,'You have reached your receipt storage limit.');
+  process.env[setting]='2';
+  await result(await uploadBytes(draft,draftLine,original,'image/png','expanded.png',who),201);
+  assert.deepEqual(await revision(),frozen);
+  assert.deepEqual((await query('SELECT original FROM receipts WHERE id=$1',[receipt.id])).rows[0].original,original);
+ }finally{
+  if(prior===undefined)delete process.env[setting];
+  else process.env[setting]=prior;
+ }
+});
+
 test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async()=>{
  const configuredDatabase=process.env.DATABASE_URL;try{process.env.DATABASE_URL='postgresql://example.invalid/not_safe';await assert.rejects(seedSyntheticCompany(),/Refusing synthetic seed/);}finally{if(configuredDatabase===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=configuredDatabase;}const synthetic=await seedSyntheticCompany(),scaleCompany=synthetic.company,reportIds=synthetic.reportIds,scaleAdmin=synthetic.actors[0],scaleManager=synthetic.actors[1],scaleFinance=synthetic.actors[9];await query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[randomUUID(),scaleCompany,reportIds[1],scaleManager.id,'Synthetic manager review comment.']);
  for(const [key,actor] of [['syntheticAdmin',scaleAdmin],['syntheticManager',scaleManager],['syntheticFinance',scaleFinance],['syntheticFinancePeer',synthetic.actors[10]]] as const)people[key]={id:actor.id,userId:actor.userId,cookie:actor.cookie,company:scaleCompany};

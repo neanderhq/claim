@@ -2,7 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { actor, HttpError, jsonBody, text, uuid, sameOrigin, limit, type Actor } from './http';
 import { transaction } from './transaction';
-import { appOrigin } from './config';
+import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
 import { inspectReceipt, receiptBody } from './receipts';
 import { queueEmail } from './email';
@@ -353,10 +353,11 @@ export async function uploadReceipt(request:Request,reportId:string){
     if (Number(usage.line_count) >= RECEIPT_LINE_COUNT_LIMIT || Number(usage.line_bytes) + file.size > RECEIPT_LINE_BYTE_LIMIT) {
       throw new HttpError(413, 'This expense has reached its receipt storage limit.');
     }
-    if (Number(usage.company_count) >= RECEIPT_COMPANY_COUNT_LIMIT || Number(usage.company_bytes) + file.size > RECEIPT_COMPANY_BYTE_LIMIT) {
+    const capacity=receiptCapacityMultiplier();
+    if (Number(usage.company_count) >= RECEIPT_COMPANY_COUNT_LIMIT*capacity || Number(usage.company_bytes) + file.size > RECEIPT_COMPANY_BYTE_LIMIT*capacity) {
       throw new HttpError(413, 'This company has reached its receipt storage limit.');
     }
-    if (Number(usage.member_count) >= RECEIPT_MEMBER_COUNT_LIMIT || Number(usage.member_bytes) + file.size > RECEIPT_MEMBER_BYTE_LIMIT) {
+    if (Number(usage.member_count) >= RECEIPT_MEMBER_COUNT_LIMIT*capacity || Number(usage.member_bytes) + file.size > RECEIPT_MEMBER_BYTE_LIMIT*capacity) {
       throw new HttpError(413, 'You have reached your receipt storage limit.');
     }
     const receiptId=randomUUID();

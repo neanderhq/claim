@@ -56,6 +56,13 @@ The test runner creates and removes only its own `claim_test_*` database on the 
 
 `.neander/compose.yaml` is the ordinary Publish recipe; `.neander/template.yaml` owns catalog metadata, gallery and verification/seed commands. Migrations run before deployment, never during an HTTP request. See [limitations](docs/limitations.md), [security](SECURITY.md), [testing](docs/testing.md) and [service disclosure](docs/disclosure.md).
 
+After checking available PostgreSQL storage, a deployment operator can set
+`CLAIM_RECEIPT_CAPACITY_MULTIPLIER` from `1` to `5` and redeploy. The default
+is `1`, which allows 1,000 originals or 100 MB per company and half of each
+limit per member. The multiplier raises both limits and keeps frozen receipts
+intact. Use the managed database backup service when the portable export
+exceeds 64 MB.
+
 ## Transactional email and background work
 
 Claim uses the Neander-provisioned managed email API and AWS runtime credentials. Its schedule sends pending mail to Neander's queue, reads delivery receipts, creates reminders and processes receipts. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. A scan that exceeds the scheduled time budget can run for up to 60 seconds through the authorized Retry local extraction action. Manual entry remains available. Claim excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
