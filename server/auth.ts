@@ -280,7 +280,10 @@ async function profileById(client:PoolClient,id:string):Promise<Profile> {
 }
 async function lockActiveSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
   await lockIdentity(client,session.user.email.toLowerCase());
-  const active=await client.query('SELECT id FROM auth_session WHERE id=$1 AND expires_at>clock_timestamp()',[session.session.id]);
+  const active=await client.query(`SELECT id FROM auth_session
+    WHERE id=$1 AND user_id=$2 AND expires_at>clock_timestamp()
+      AND NOT EXISTS (SELECT 1 FROM auth_verification WHERE identifier=$3)`,
+    [session.session.id,session.user.id,recoveryIdentifier(session.user.id)]);
   if(!active.rowCount)throw new HttpError(401,'Sign in to continue.');
 }
 export async function requireVerifiedSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
