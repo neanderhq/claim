@@ -69,21 +69,34 @@ async function eligibleEmail(job: Job, message: Message) {
     });
   }
   const reminder = job.event_key.startsWith('report-due:');
+  const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
   if (message.report) {
     const {id, recipientId, approvalId, role} = message.report;
+    const approvalAccess = job.event_key.startsWith('report-comment:') ? 'current' : 'historical';
     return transaction(async c => Boolean((await c.query(`
       SELECT 1 FROM expense_reports r
       JOIN memberships m ON m.company_id=r.company_id AND m.id=$3
       JOIN auth_user u ON u.id=m.user_id
       WHERE r.company_id=$1 AND r.id=$2 AND m.active AND lower(u.email)=lower($4)
-        AND ${reportVisibility('m.id','m.role')}
+        AND ${reportVisibility('m.id','m.role',approvalAccess)}
         AND ($5::text IS NULL OR m.role=$5)
         AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
-            AND ap.approver_id=m.id AND ap.revision=r.revision AND ap.decision='pending'
-            AND m.role IN ('admin',ap.stage) AND ($6::uuid IS NULL OR ap.id=$6)
+            AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
     `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder])).rowCount));
+  }
+  const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
+  if (legacyApproval) {
+    return transaction(async c => Boolean((await c.query(`
+      SELECT 1 FROM report_approvals ap
+      JOIN expense_reports r ON r.company_id=ap.company_id AND r.id=ap.report_id
+      JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE ap.company_id=$1 AND ap.id=$2 AND m.active AND lower(u.email)=lower($3) AND ${pendingApproval}
+        AND ((ap.stage='manager' AND r.state IN ('submitted','manager_review'))
+          OR (ap.stage='finance' AND r.state='finance_review'))
+    `,[job.company_id,legacyApproval,message.to])).rowCount));
   }
   if (!job.event_key.startsWith('invitation:')) {
     // Old report jobs lack a trustworthy recipient binding.

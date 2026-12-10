@@ -302,6 +302,56 @@ test('queued report reminders submit only for recipients who retain access',asyn
   });
 });
 
+test('queued comments and legacy approval notices respect current review access',async()=>{
+  await query('DELETE FROM auth_rate_limit');
+  await query('DELETE FROM request_limits');
+  const ownerCookie=await signup('review-mail-owner@example.invalid');
+  const company=await createCompany(ownerCookie,'Review mail fixture');
+  const owner=(await snapshot(ownerCookie,company)).people[0].id;
+  const activeEmail='review-mail-active@example.invalid', formerEmail='review-mail-former@example.invalid';
+  await signup(activeEmail);
+  await signup(formerEmail);
+  async function addReviewer(email:string) {
+    const id=randomUUID();
+    await query("INSERT INTO memberships(id,company_id,user_id,role) SELECT $1,$2,id,'manager' FROM auth_user WHERE email=$3",[id,company,email]);
+    return id;
+  }
+  async function assignment(reviewer:string,decision:string) {
+    const id=randomUUID(),report=randomUUID();
+    await query("INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision) VALUES($1,$2,$3,'Monthly expenses','EUR','submitted',1)",[report,company,owner]);
+    await query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id,decision) VALUES($1,$2,$3,1,'manager',$4,$5)",[id,company,report,reviewer,decision]);
+    return {id,report};
+  }
+  const active=await addReviewer(activeEmail), former=await addReviewer(formerEmail);
+  const commented=await assignment(former,'pending');
+  const current=await assignment(active,'pending'), revoked=await assignment(active,'revoked');
+  await clearOutbox();
+  const comment=await createClaim(request('/api/claims',{action:'comment',reportId:commented.report,body:'I added the missing reference.'},ownerCookie,company));
+  assert.equal(comment.status,201);
+  const commentEvent=`report-comment:${(await comment.json()).commentId}:${formerEmail}`;
+  assert.equal((await state(commentEvent)).status,'pending');
+  await mutate(ownerCookie,company,{action:'member',id:former,role:'employee',active:true,version:1});
+
+  for(const approval of [current,revoked]) {
+    const payload=seal({to:activeEmail,subject:'A Claim report is ready for review',text:`Sign in to review it: ${origin}/claims?id=${approval.report}`});
+    await query('INSERT INTO delivery_jobs(id,company_id,event_key,payload) VALUES($1,$2,$3,$4)',[randomUUID(),company,`approval:${approval.id}`,payload]);
+  }
+  const aws=await startAwsFixture();
+  await mockMail(aws,async()=>{
+    await runJobs();
+    for(const event of [commentEvent,`approval:${revoked.id}`]) {
+      const row=await state(event);
+      assert.deepEqual([row.status,row.attempts],['cancelled',0]);
+    }
+    const allowed=await state(`approval:${current.id}`);
+    assert.equal(allowed.status,'queued');
+    await due(allowed.id);
+    await runJobs();
+    assert.equal((await state(`approval:${current.id}`)).status,'provider_accepted');
+    assert.deepEqual(aws.emailRequests.map(request=>request.recipients),[[activeEmail]]);
+  });
+});
+
 test('signed 503 and lost responses replay exactly one managed key and body across restart and concurrent claims',async()=>{
   await clearOutbox();
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
