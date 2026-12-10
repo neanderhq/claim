@@ -3,8 +3,9 @@ import { Pool, types, type QueryResult } from 'pg';
 types.setTypeParser(1082, value => value);
 let pool: Pool | undefined;
 let passwordMutationPool: Pool | undefined;
+let passwordEnrollmentPool: Pool | undefined;
+let passwordResetPool: Pool | undefined;
 let passwordSignInPool: Pool | undefined;
-let passwordRecoveryPool: Pool | undefined;
 export function databaseConfigured(): boolean { return Boolean(process.env.DATABASE_URL); }
 function connectionSettings() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required for PostgreSQL mode');
@@ -16,15 +17,20 @@ export function getPool(): Pool {
   return pool;
 }
 export function getPasswordMutationPool(): Pool {
-  passwordMutationPool ??= new Pool({...connectionSettings(),max:3,connectionTimeoutMillis:2000,allowExitOnIdle:true});
+  passwordMutationPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
   return passwordMutationPool;
+}
+export function getPasswordEnrollmentPool(): Pool {
+  passwordEnrollmentPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
+  return passwordEnrollmentPool;
+}
+// Reserve recovery connections independently of settings changes and enrollment.
+export function getPasswordResetPool(): Pool {
+  passwordResetPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
+  return passwordResetPool;
 }
 export function getPasswordSignInPool(): Pool {
   passwordSignInPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
   return passwordSignInPool;
-}
-export function getPasswordRecoveryPool(): Pool {
-  passwordRecoveryPool ??= new Pool({...connectionSettings(),max:1,connectionTimeoutMillis:2000,allowExitOnIdle:true});
-  return passwordRecoveryPool;
 }
 export async function query<T extends Record<string, unknown> = Record<string, unknown>>(text: string, values: unknown[] = []): Promise<QueryResult<T>> { return getPool().query<T>(text, values); }

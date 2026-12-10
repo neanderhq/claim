@@ -20,13 +20,15 @@ export class TenantPasswordEnrollmentError extends Error {
   }
 }
 
+export class TenantPasswordEnrollmentNotStarted extends TenantPasswordEnrollmentError {}
+
 export async function withEnrollmentSlot<T>(priority: boolean, work: () => Promise<T>) {
   if (hashing) {
-    if (!priority || waitingEnrollment) throw new TenantPasswordEnrollmentError();
+    if (!priority || waitingEnrollment) throw new TenantPasswordEnrollmentNotStarted();
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
         waitingEnrollment = undefined;
-        reject(new TenantPasswordEnrollmentError());
+        reject(new TenantPasswordEnrollmentNotStarted());
       }, 1500);
       waitingEnrollment = () => {
         clearTimeout(timeout);
@@ -54,7 +56,7 @@ export async function importTenantPasswordUser(
 ) {
   if (!/^[a-z0-9-]+$/.test(projectId) || !/^[A-Za-z0-9_-]+$/.test(tenantId) ||
       !uid || uid.length > 128 || password.length < 6 || password.length > 4096) {
-    throw new Error('Invalid managed password enrollment.');
+    throw new TenantPasswordEnrollmentNotStarted();
   }
 
   // Standard scrypt uses 128 MiB per hash. Keep one active hash and give approved enrollment a bounded turn.
@@ -62,12 +64,12 @@ export async function importTenantPasswordUser(
   const hash = await withEnrollmentSlot(priority, () => new Promise<Buffer>((resolve, reject) => {
     scrypt(password, salt, keyLength, { N: cost, r: blockSize, p: 1, maxmem: 256 * 1024 * 1024 },
       (error, key) => error ? reject(error) : resolve(key));
-  }));
+  })).catch(() => {throw new TenantPasswordEnrollmentNotStarted();});
 
   const endpoint = `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/tenants/${tenantId}/accounts:batchCreate`;
+  const token = await Promise.resolve().then(accessToken).catch(() => '');
+  if (!token) throw new TenantPasswordEnrollmentNotStarted();
   try {
-    const token = await accessToken();
-    if (!token) throw new TenantPasswordEnrollmentError();
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
