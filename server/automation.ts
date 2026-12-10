@@ -70,6 +70,18 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
 }
 
 async function eligibleEmail(job: Job, message: Message) {
+  if (message.enrollmentIdentifier) {
+    return transaction(async c => Boolean((await c.query(
+      `SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()
+        AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)
+        AND ($3::uuid IS NULL OR EXISTS (
+          SELECT 1 FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
+          WHERE i.id=$3 AND i.email=$2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+            AND i.expires_at>now() AND m.active AND m.role='admin'
+        ))`,
+      [message.enrollmentIdentifier,message.to,message.enrollmentInvitationId??null],
+    )).rowCount));
+  }
   if (message.accountId) {
     return transaction(async c => {
       const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
@@ -182,7 +194,7 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-type DeliveryPreference = 'account-send' | 'account-reset' | 'account-receipt' | 'company';
+type DeliveryPreference = 'account-send' | 'account-reset' | 'account-enrollment' | 'account-receipt' | 'company';
 
 const eligibleAccountSend = `company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
   AND (managed_phase IS NULL OR managed_phase='prepared' OR (status='retry' AND managed_phase='unknown'))`;
@@ -230,11 +242,24 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
               SELECT 1 FROM auth_verification link
               WHERE link.identifier=substring(delivery_jobs.event_key from 7) AND link.expires_at>now()
             ) THEN 0
+          WHEN $1::text='account-enrollment' AND (${eligibleAccountSend})
+            AND split_part(event_key,':',1) IN ('enrollment-invite','enrollment-setup')
+            AND EXISTS (
+              SELECT 1 FROM auth_verification link
+              WHERE link.identifier=split_part(delivery_jobs.event_key,':',2) AND link.expires_at>now()
+                AND (delivery_jobs.event_key LIKE 'enrollment-setup:%' OR EXISTS (
+                  SELECT 1 FROM invitations i
+                  JOIN memberships inviter ON inviter.company_id=i.company_id AND inviter.id=i.invited_by
+                  WHERE i.id::text=split_part(delivery_jobs.event_key,':',3) AND i.email=link.value
+                    AND i.expires_at>now() AND i.revoked_at IS NULL AND i.accepted_at IS NULL
+                    AND inviter.active AND inviter.role='admin'
+                ))
+            ) THEN 0
           WHEN $1::text='account-receipt' AND company_id IS NULL
             AND status IN ('queued','uncertain') THEN 0
           WHEN ${eligibleAccountSend} THEN 1
           ELSE 2
-        END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        END,(event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
@@ -341,7 +366,8 @@ export async function runManagedTick() {
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     runJobs(undefined,2,'account-receipt'),
     runJobs(undefined,2,'account-reset'),
-    ...Array.from({length:2},()=>runJobs(undefined,2)),
+    runJobs(undefined,2,'account-enrollment'),
+    runJobs(undefined,2),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }

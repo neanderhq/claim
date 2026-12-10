@@ -21,10 +21,10 @@ async function api(path:string, body?:unknown, company?:string) {
 }
 function fields(event:FormEvent<HTMLFormElement>) { event.preventDefault(); return Object.fromEntries(new FormData(event.currentTarget).entries()); }
 export function Frame({ children }: { children:ReactNode }) { return <div className="claim-foundation"><header className="claim-header"><Link href="/" className="claim-wordmark">◈ Claim</Link><nav aria-label="Main navigation"><Link href="/">Workspace</Link><Link href="/claims">Expenses</Link><Link href="/settings">Settings</Link><Link href="/account">Account</Link></nav></header><main className="claim-main">{children}</main><footer className="claim-footer">Claim · Expenses, with clarity.</footer></div>; }
-function Input({ name,label,type='text',...props }: { name:string;label:string;type?:string;required?:boolean;defaultValue?:string;minLength?:number;maxLength?:number;pattern?:string;autoComplete?:string }) { return <label className="claim-field">{label}<SharedInput name={name} type={type} required {...props}/></label>; }
+function Input({ name,label,type='text',...props }: { name:string;label:string;type?:string;required?:boolean;defaultValue?:string;minLength?:number;maxLength?:number;pattern?:string;autoComplete?:string;'aria-describedby'?:string;'aria-invalid'?:boolean }) { return <label className="claim-field">{label}<SharedInput name={name} type={type} required {...props}/></label>; }
 function Role({ value='employee' }: {value?:string}) { return <label className="claim-field">Role<select name="role" defaultValue={value}>{['admin','finance','manager','employee'].map(role=><option key={role}>{role}</option>)}</select></label>; }
 function Currency({ value='EUR' }: { value?:string }) { return <label className="claim-field">Company currency<select name="currency" defaultValue={value}>{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</select></label>; }
-export function Notice({ message }: {message:string}) { return message ? <Alert className="claim-notice" role="status" aria-live="polite"><AlertDescription>{message}</AlertDescription></Alert> : null; }
+export function Notice({ message,id }: {message:string;id?:string}) { return message ? <Alert id={id} className="claim-notice" role="status" aria-live="polite"><AlertDescription>{message}</AlertDescription></Alert> : null; }
 function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) {
   const router=useRouter();
   const pathname=usePathname(),searchParams=useSearchParams();
@@ -32,6 +32,8 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
   const [invitationSession,setInvitationSession]=useState<boolean|null>(null);
   useEffect(()=>{ if(mode==='invitation') void api('/api/me').then(()=>setInvitationSession(true)).catch(error=>{ if(error instanceof ApiError && error.status===401) setInvitationSession(false); else setMessage((error as Error).message); }); },[mode]);
   const nextPath=safeNextPath(searchParams.get('next'));
+  const enrollmentToken=mode==='sign-up' ? searchParams.get('token') : null;
+  const enrollmentEmailError=enrollmentToken&&message==='This link does not match the email address you entered.' ? message : '';
   const invitationPath=safeNextPath(`${pathname}${searchParams.size?`?${searchParams}`:''}`);
   const authNext=mode==='invitation' ? safeNextPath(invitationPath) : nextPath;
   const authHref=(path:string)=>authNext ? `${path}?next=${encodeURIComponent(authNext)}` : path;
@@ -41,7 +43,10 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     try {
       const destination=safeNextPath(new URLSearchParams(window.location.search).get('next'))||nextPath;
       if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
-      if (mode==='sign-up') { await api('/api/auth/sign-up/email',{ ...body,callbackURL:window.location.origin+(destination||'/account') }); router.push(destination || '/'); }
+      if (mode==='sign-up') {
+        if (enrollmentToken) { await api('/api/auth/complete-sign-up',{...body,token:enrollmentToken}); router.replace(destination || '/'); }
+        else { await api('/api/auth/sign-up/email',{email:body.email,setupKey:body.setupKey,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for a link to finish creating your account.'); }
+      }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox.'); }
       if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
       if (mode==='invitation') { const result=await api('/api/invitations/accept',{token:new URLSearchParams(window.location.search).get('token')}); localStorage.setItem('claim-company',result.companyId); router.push('/'); }
@@ -49,11 +54,19 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     } catch(error) { setMessage((error as Error).message); } finally { setBusy(false); }
   }
   return <Frame><Card className="claim-auth"><p className="claim-eyebrow">YOUR WORKSPACE, IN ORDER</p><h1>{titles[mode]}</h1><p className="claim-muted">{mode==='setup' ? 'Sign in first, then use the company setup key supplied by your administrator. Each setup creates a separate company.' : mode==='invitation' ? 'Sign in with the invited email and verify it before accepting. Your invitation sets your company and role.' : 'A clear home for your company’s expenses and approvals.'}</p><form onSubmit={submit} className="claim-stack">
-    {mode==='sign-up' && <Input name="name" label="Your name" autoComplete="name" maxLength={120}/>}
-    {['sign-in','sign-up','forgot-password'].includes(mode) && <Input name="email" label="Email address" type="email" autoComplete="email"/>}
-    {['sign-in','sign-up','reset-password'].includes(mode) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
+    {enrollmentToken && <Input name="name" label="Your name" autoComplete="name" maxLength={120}/>}
+    {['sign-in','sign-up','forgot-password'].includes(mode) && <div className="claim-stack">
+      <Input name="email" label="Email address" type="email" autoComplete="email"
+        aria-invalid={enrollmentEmailError?true:undefined} aria-describedby={enrollmentEmailError?'claim-email-error':undefined}/>
+      <Notice id="claim-email-error" message={enrollmentEmailError}/>
+    </div>}
+    {mode==='sign-up'&&!enrollmentToken&&authNext?.split('?')[0]!=='/invitation' && <details>
+      <summary>Setting up a company?</summary>
+      <Input name="setupKey" label="Company setup key (optional)" type="password" autoComplete="off" required={false}/>
+    </details>}
+    {(mode==='sign-in'||mode==='reset-password'||enrollmentToken) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
     {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units (EUR 10.00 = 1000)" defaultValue="0" pattern="[0-9]{1,15}"/><Input name="setupKey" label="Company setup key" type="password" autoComplete="off"/></>}
-    {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form><Notice message={message}/>{mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
+    {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form><Notice message={enrollmentEmailError?'':message}/>{mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
 }
 export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
 export function useWorkspace() {
