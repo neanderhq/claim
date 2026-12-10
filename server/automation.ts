@@ -443,7 +443,7 @@ async function queueDueReminders(max:number) {
     await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
     if(!(await client.query("SELECT pg_try_advisory_xact_lock(hashtext('claim-due-reminders')) AS locked")).rows[0].locked)return {queued:0};
     // Legacy transaction timestamps can precede the revision they observed. Let an
-    // unbound reminder be replaced only when its old jobs never reached the gateway.
+    // unbound reminder be replaced only when its old jobs are known not to have been queued.
     await client.query(`
       WITH ambiguous AS (
         SELECT d.company_id,d.report_id,d.due_date,d.reminder_days
@@ -456,8 +456,8 @@ async function queueDueReminders(max:number) {
           AND EXISTS (SELECT 1 FROM report_revisions rev
             WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision
               AND rev.created_at>d.created_at)
-          AND (SELECT bool_and(j.attempts=0 AND j.managed_phase IS NULL
-              AND j.status IN ('pending','retry','cancelled','disabled','not_configured'))
+          AND (SELECT bool_and((j.managed_phase IS NOT DISTINCT FROM 'prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
+              AND j.provider_id IS NULL AND j.status IN ('pending','retry','cancelled','disabled','not_configured'))
             FROM delivery_jobs j
             WHERE j.company_id=d.company_id
               AND j.event_key LIKE 'report-due:'||d.report_id||':'||d.due_date||':'||d.reminder_days||':%'
