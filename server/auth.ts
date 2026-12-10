@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 import { getPasswordMutationPool, getPasswordSignInPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
@@ -27,32 +28,38 @@ async function withPublicIdentity(lane:keyof typeof activeIdentityCalls,work:()=
   try {return await work();} finally {activeIdentityCalls[lane]--;}
 }
 
-async function reservePasswordMutation(client:PoolClient,email:string) {
+async function tryPasswordMutation(client:PoolClient,email:string) {
   const {rows:[reservation]}=await client.query<{locked:boolean}>(
     "SELECT pg_try_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1)) AS locked",[email],
   );
-  if(!reservation.locked)throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
+  return reservation.locked;
 }
 
 async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,
   {pool=getPasswordMutationPool(),waitForReservation=false}={}) {
-  const client=await pool.connect();
-  try {
-    await client.query('BEGIN');
-    if(waitForReservation){
-      await client.query("SET LOCAL lock_timeout = '2s'");
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1))",[email]);
-    } else await reservePasswordMutation(client,email);
-    const result=await work(client);
-    await client.query('COMMIT');
-    return result;
-  } catch(error) {
-    await client.query('ROLLBACK');
-    if(waitForReservation&&(error as {code?:string})?.code==='55P03')
+  const deadline=performance.now()+2000;
+  let pause=25;
+  for(;;){
+    const client=await pool.connect();
+    try {
+      await client.query('BEGIN');
+      if(await tryPasswordMutation(client,email)){
+        const result=await work(client);
+        await client.query('COMMIT');
+        return result;
+      }
+      await client.query('ROLLBACK');
+    } catch(error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+    const remaining=deadline-performance.now();
+    if(!waitForReservation||remaining<=0)
       throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
-    throw error;
-  } finally {
-    client.release();
+    await delay(Math.min(pause,remaining));
+    pause=Math.min(pause*2,150);
   }
 }
 
@@ -219,13 +226,13 @@ async function profileById(client:PoolClient,id:string):Promise<Profile> {
   if(p?.id!==id)throw new HttpError(400,'This account is no longer available.');
   return p;
 }
-async function lockActiveSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
-  await lockIdentity(client,session.user.email.toLowerCase());
+async function lockActiveSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>,wait=true) {
+  await lockIdentity(client,session.user.email.toLowerCase(),wait);
   const active=await client.query('SELECT id FROM auth_session WHERE id=$1 AND expires_at>clock_timestamp()',[session.session.id]);
   if(!active.rowCount)throw new HttpError(401,'Sign in to continue.');
 }
 export async function requireVerifiedSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
-  await lockActiveSession(client,session);
+  await lockActiveSession(client,session,false);
   if(!session.user.emailVerified)throw new HttpError(403,'Verify your email before accepting this invitation.');
 }
 export async function authGet(request:Request) {

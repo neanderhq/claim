@@ -293,6 +293,10 @@ test('a verified mailbox reset can wait for an unsuccessful sign-in for the same
   const cookie=await signup(email);
   assert.equal((await auth('request-password-reset',{email})).status,200);
   const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const independent='reset-during-same-mailbox-wait@example.test';
+  await signup(independent);
+  assert.equal((await auth('request-password-reset',{email:independent})).status,200);
+  const independentToken=new URL((await queued(independent,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
   const hold=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
   const wrong='Incorrect fictional password for the overlap';
   const realFetch=globalThis.fetch;
@@ -306,24 +310,39 @@ test('a verified mailbox reset can wait for an unsuccessful sign-in for the same
   });
   const signIn=auth('sign-in/email',{email,password:wrong});
   const newPassword=randomUUID();
-  let resetting:Promise<Response>|undefined;
+  const waiting:Promise<Response>[]=[];
   try{
     await Promise.race([hold.promise,signIn.then(()=>assert.fail('Expected the password check to wait'))]);
-    resetting=auth('reset-password',{token,newPassword});
-    let waiting=false;
-    for(let attempt=0;attempt<100&&!waiting;attempt++){
-      const {rows:[row]}=await query<{waiting:boolean}>(`SELECT EXISTS(SELECT 1 FROM pg_locks
-        WHERE locktype='advisory' AND NOT granted AND classid=hashtext('claim-password-mutation')::oid
-          AND objid=hashtext($1)::oid) AS waiting`,[email]);
-      waiting=row.waiting;
-      if(!waiting)await delay(10);
-    }
-    assert.equal(waiting,true);
+    const bucket=createHash('sha256').update('auth:/api/auth/reset-password:').digest('hex');
+    const count=async()=>Number((await query('SELECT count FROM request_limits WHERE key=$1',[bucket])).rows[0]?.count??0);
+    const before=await count();
+    waiting.push(...[0,1].map(()=>auth('reset-password',{token,newPassword})));
+    for(let attempt=0;attempt<100&&await count()<before+2;attempt++)await delay(10);
+    assert.equal(await count(),before+2);
+    const recovery=auth('reset-password',{token:independentToken,newPassword:randomUUID()});
+    const deadline=delay(1200,undefined,{ref:false}).then(()=>assert.fail('The unrelated recovery waited for the other mailbox'));
+    assert.equal((await Promise.race([recovery,deadline])).status,200);
   }finally{release.resolve();}
   assert.equal((await signIn).status,401);
-  assert.equal((await resetting)?.status,200);
+  assert.deepEqual((await Promise.all(waiting)).map(response=>response.status).sort(),[200,400]);
   assert.equal((await me(request('/api/me',undefined,cookie))).status,401);
   await signin(email,newPassword);
+});
+
+test('an invitation held by an identity update leaves workspace reads available',async()=>{
+  const administrator=await signup('identity-lock-workspace-admin@example.test');
+  const company=await createCompany(administrator,'Identity lock fixture');
+  const email='identity-lock-invitee@example.test',invitee=await signup(email);
+  await mutate(administrator,company,{action:'invite',email,role:'employee'});
+  const token=new URL((await queued(email,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
+  const use=()=>accept(request('/api/invitations/accept',{token},invitee));
+  const deadline=delay(1000,undefined,{ref:false}).then(()=>assert.fail('Workspace requests waited for an identity update'));
+  await transaction(async gate=>{
+    await gate.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    assert.equal((await Promise.race([use(),deadline])).status,409);
+    assert.equal((await Promise.race([settings(request('/api/settings',undefined,administrator,company)),deadline])).status,200);
+  });
+  assert.equal((await use()).status,200);
 });
 
 test('an unavailable reset connection leaves the existing session and mailbox link intact',async()=>{
