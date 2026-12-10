@@ -16,7 +16,7 @@ import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { POST as importPOST } from '../app/api/import/route';
 import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
 import { POST as settingsPOST } from '../app/api/settings/route';
-import { runTick } from '../server/automation';
+import { runJobs, runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
@@ -342,10 +342,29 @@ test('reviewer access follows the current report assignment',async()=>{
   const reply=await mutate({action:'comment',reportId:id,body:'Owner reply'},'owner',201);
   const notices=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-comment:${reply.commentId}:%`]);
   assert.deepEqual(notices.rows.map(row=>unseal(row.payload).to),['batch-b-unassigned@example.test']);
+  const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+  await mutate({action:'dueDate',reportId:id,dueDate:due,version:(await view(id)).report.version},'admin');
+  await runTick();
+  const reminderKey=`report-due:${id}:%`;
+  const queuedReminders=(await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(queuedReminders.map(row=>unseal(row.payload).to).sort(),['batch-b-owner@example.test','batch-b-unassigned@example.test']);
   await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.unassigned.id]);
   await assertNoAccess('unassigned');
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE $2",[company,reminderKey]);
+  await runJobs(undefined,2);
+  const reminders=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(Object.fromEntries(reminders.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
   await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
-  await mutate({action:'withdraw',reportId:id,version:current.report.version});
+  let review=await view(id,'unassigned');
+  await mutate({action:'start_review',reportId:id,version:review.report.version,revision:review.report.revision},'unassigned');
+  review=await view(id,'unassigned');
+  await mutate({action:'decide',reportId:id,version:review.report.version,revision:review.report.revision,stage:'manager',decision:'changes_requested',reason:'Clarify the expense purpose.'},'unassigned');
+  assert.equal((await view(id,'unassigned')).report.state,'changes_requested');
+  await mutate({action:'revise',reportId:id,version:(await view(id)).report.version});
+  assert.equal((await view(id)).report.state,'draft');
   await assertNoAccess('unassigned');
  }finally{
   await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
