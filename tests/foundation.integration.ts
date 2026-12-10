@@ -343,6 +343,29 @@ test('an unavailable reset connection leaves the existing session and mailbox li
   await signin(email,newPassword);
 });
 
+test('enrollment preserves the existing session when mutation capacity is unavailable',async()=>{
+  const id=randomUUID(),email='enrollment-with-busy-mutation-pool@example.test';
+  await transaction(async client=>{
+    await client.query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Unverified fixture',email]);
+    await client.query("INSERT INTO auth_account (id,user_id,account_id,provider_id,password) VALUES ($1,$2,$2,'credential',$3)",
+      [randomUUID(),id,await hashPassword(password)]);
+  });
+  const cookie=await signin(email);
+  assert.equal((await auth('send-verification-email',{email},cookie)).status,200);
+  const token=new URL((await queued(email,'Verify')).text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  const occupied=await Promise.all([getPasswordMutationPool().connect(),getPasswordMutationPool().connect()]);
+  const form={email,token,name:'Verified fixture',password:randomUUID()};
+  try {
+    assert.equal((await auth('complete-sign-up',form)).status,503);
+    const session=await (await auth('get-session',undefined,cookie)).json();
+    assert.equal(session.user.id,id);
+  } finally { occupied.forEach(client=>client.release()); }
+  const completed=await auth('complete-sign-up',form);
+  assert.equal(completed.status,200);
+  assert.equal((await (await auth('get-session',undefined,cookies(completed))).json()).user.emailVerified,true);
+});
+
 function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie='',interruptBeforeProvider=false) {
   const program=`
     import {readFileSync} from 'node:fs';

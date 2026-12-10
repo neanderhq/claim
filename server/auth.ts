@@ -354,38 +354,35 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if(p?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       return p;
     };
-    return withPublicIdentity('enrollment',async()=>{
-      await transaction(async client=>{
-        await reservePasswordMutation(client,email);
-        await lockIdentity(client,email,false);
-        await readLink(client,identifier);
-        const p=await existingProfile(client);
-        if(p)await prepareRecovery(client,p.id,identifier);
+    return withPublicIdentity('enrollment',()=>withPasswordMutation(email,async client=>{
+      await transaction(async guard=>{
+        await lockIdentity(guard,email,false);
+        await readLink(guard,identifier);
+        const p=await existingProfile(guard);
+        if(p)await prepareRecovery(guard,p.id,identifier);
       });
-      return withPasswordMutation(email,async client=>{
-        await lockIdentity(client,email);
-        await consumeLink(client,identifier);
-        const p=await existingProfile(client);
-        if(p)await requirePreparedRecovery(client,p.id,identifier);
-        const uid=p?.uid??p?.id??'claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
-        const remote=await nativeUser(email);
-        if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-        if(remote) {
-          await tenantAuth().updateUser(uid,{password,displayName:name});
-          await tenantAuth().revokeRefreshTokens(uid);
-        } else {
-          const claims=await enrollPassword({uid,email,password,displayName:name,emailVerified:true});
-          if(claims.uid!==uid)throw failedCredentials();
-        }
-        const id=p?.id??randomUUID();
-        if(p) {
-          await client.query('UPDATE auth_user SET name=$2,email_verified=true,updated_at=now() WHERE id=$1',[id,name]);
-          await finishRecovery(client,id);
-        } else await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,name,email]);
-        await linkProfile(client,id,uid);
-        return openSession(client,{id,name,email,email_verified:true},request);
-      });
-    });
+      await lockIdentity(client,email);
+      await consumeLink(client,identifier);
+      const p=await existingProfile(client);
+      if(p)await requirePreparedRecovery(client,p.id,identifier);
+      const uid=p?.uid??p?.id??'claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
+      const remote=await nativeUser(email);
+      if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
+      if(remote) {
+        await tenantAuth().updateUser(uid,{password,displayName:name});
+        await tenantAuth().revokeRefreshTokens(uid);
+      } else {
+        const claims=await enrollPassword({uid,email,password,displayName:name,emailVerified:true});
+        if(claims.uid!==uid)throw failedCredentials();
+      }
+      const id=p?.id??randomUUID();
+      if(p) {
+        await client.query('UPDATE auth_user SET name=$2,email_verified=true,updated_at=now() WHERE id=$1',[id,name]);
+        await finishRecovery(client,id);
+      } else await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,name,email]);
+      await linkProfile(client,id,uid);
+      return openSession(client,{id,name,email,email_verified:true},request);
+    }));
   }
   if(action==='sign-in/email') {
     const email=validEmail(body.email);
