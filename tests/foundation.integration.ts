@@ -944,6 +944,23 @@ test('signup requires a queued email while invitations and password reset record
   assert.ok(await enrollmentToken(email));
 });
 
+test('public signup keeps an hourly admission budget across short windows',async context=>{
+  await clearOutbox();
+  await query('DELETE FROM request_limits');
+  context.after(clearOutbox);
+  for(let window=0;window<3;window++){
+    for(let index=0;index<16;index++){
+      const email=`signup-hour-${window}-${index}@example.test`;
+      assert.equal((await auth('sign-up/email',{email})).status,200);
+    }
+    await query("UPDATE delivery_jobs SET created_at=created_at-interval '6 minutes' WHERE starts_with(event_key,'enrollment:')");
+  }
+  const email='next-hourly-signup@example.test';
+  assert.equal((await auth('sign-up/email',{email})).status,503);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '61 minutes' WHERE starts_with(event_key,'enrollment:') AND created_at<now()-interval '17 minutes'");
+  assert.equal((await auth('sign-up/email',{email})).status,200);
+});
+
 test('deferred enrollment keeps password reset and invitation delivery available',async()=>{
   await query('DELETE FROM auth_rate_limit');
   await query('DELETE FROM request_limits');

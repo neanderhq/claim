@@ -32,7 +32,7 @@ export async function seedSyntheticCompany(){
   const signupBody=await responseJson(signup),userId=String((signupBody.user as JsonObject).id),cookie=signup.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');if(!cookie)throw new Error('Synthetic signup did not return an authenticated session.');
   // Each synthetic actor represents a separate signup window in this dedicated local database.
   const recipientKey=createHash('sha256').update('public-enrollment:'+email).digest('base64url');
-  await query(`UPDATE delivery_jobs SET created_at=now()-interval '6 minutes'
+  await query(`UPDATE delivery_jobs SET created_at=now()-interval '61 minutes'
     WHERE starts_with(event_key,'enrollment:') AND split_part(event_key,':',3)=$1`,[recipientKey]);
   await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[memberId,company,userId,role]);
   actors.push({id:memberId,userId,cookie,company,role});

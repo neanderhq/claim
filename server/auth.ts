@@ -271,11 +271,16 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       );
       if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // A consumed mailbox link leaves the admission record for the full public window.
-        const {rowCount}=await client.query(`SELECT 1 FROM delivery_jobs
-          WHERE starts_with(event_key,'enrollment:') AND payload<>''
-            AND created_at>clock_timestamp()-interval '5 minutes' LIMIT $1`,[lane.pending]);
-        if((rowCount??0)>=lane.pending)return false;
+        // Keep a short burst and an hourly budget even when dispatch falls behind.
+        // Finishing enrollment never releases either admission early.
+        const {rows:[count]}=await client.query<{burst:number;hourly:number}>(`SELECT
+          (SELECT count(*)::int FROM (SELECT 1 FROM delivery_jobs
+            WHERE starts_with(event_key,'enrollment:') AND payload<>''
+              AND created_at>now()-interval '5 minutes' LIMIT $1) recent) AS burst,
+          (SELECT count(*)::int FROM (SELECT 1 FROM delivery_jobs
+            WHERE starts_with(event_key,'enrollment:') AND payload<>''
+              AND created_at>now()-interval '1 hour' LIMIT $2) recent) AS hourly`,[lane.pending,48]);
+        if(count.burst>=lane.pending||count.hourly>=48)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
           SELECT j.payload,v.value AS email
