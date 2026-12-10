@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium,request } from '@playwright/test';
+import { chromium,expect,request } from '@playwright/test';
 import { Client } from 'pg';
 import { companyId,people,reports } from './template-fixtures.mjs';
 import { startAuthEmulator } from './test-native-auth.mjs';
@@ -74,7 +74,7 @@ async function main(){
   const [schedule]=aws.schedules.values();
   assert.equal(aws.schedules.size,1);assert.equal(schedule.ScheduleExpression,'rate(1 minute)');
   const callback=JSON.parse(schedule.Target.Input);
-  const invitee='image-fixture@claim.example.invalid';
+  const invitee=`image-fixture-${randomUUID()}@claim.example.invalid`;
   await json(await admin.post('/api/settings',{data:{action:'invite',email:invitee,role:'employee'}}));
   await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
   const invited=aws.inbox.find(mail=>mail.to.includes(invitee));
@@ -120,6 +120,43 @@ async function main(){
   else await exec('docker',['restart',name],{timeout:60000});
   await ready();
   const edited=await json(await employee.get(`/api/claims?id=${reports[0].id}`));assert.ok(edited.comments.some(comment=>comment.body==='Verified persistent template edit'));assert.deepEqual((await db.query('SELECT id,user_id,provider_id,account_id,password FROM auth_account ORDER BY id')).rows,migrated);
+
+  browser=await chromium.launch();
+  const enrollmentPage=await browser.newPage({ignoreHTTPSErrors:true});
+  const invitationURL=new URL(invited.text.match(/https?:\/\/\S+/)[0]);
+  assert.equal(invitationURL.origin,origin);
+  assert.equal(invitationURL.pathname,'/invitation');
+  await enrollmentPage.goto(invitationURL.href);
+  await enrollmentPage.getByRole('link',{name:'Create account',exact:true}).click();
+  await enrollmentPage.waitForURL(url=>url.pathname==='/sign-up'&&url.searchParams.get('next')===invitationURL.pathname+invitationURL.search);
+  const signupPageURL=new URL(enrollmentPage.url());
+  await expect(enrollmentPage.getByLabel('Your name')).toHaveCount(0);
+  await expect(enrollmentPage.getByLabel('Password')).toHaveCount(0);
+  await enrollmentPage.getByLabel('Email address').fill(invitee);
+  const submitSignup=enrollmentPage.getByRole('button',{name:'Create account',exact:true});
+  await submitSignup.click();
+  await expect(enrollmentPage.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
+  await expect(enrollmentPage).toHaveURL(signupPageURL.href);
+  await json(await enrollmentPage.request.get(origin+'/api/me'),401);
+  await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
+  const findSignupMail=()=>aws.inbox.find(mail=>mail.to.includes(invitee)&&mail.subject.startsWith('Verify your email'));
+  await expect.poll(()=>Boolean(findSignupMail())).toBe(true);
+  const signupMail=findSignupMail();
+  const enrollmentLink=signupMail?.text.match(/https?:\/\/\S+/)?.[0];
+  assert.ok(enrollmentLink,'Enrollment email contains a link');
+  const enrollmentURL=new URL(enrollmentLink);
+  assert.equal(enrollmentURL.origin,origin);
+  assert.equal(enrollmentURL.pathname,'/sign-up');
+  assert.ok(enrollmentURL.searchParams.get('next')===invitationURL.pathname+invitationURL.search);
+  await enrollmentPage.goto(enrollmentURL.href);
+  await enrollmentPage.getByLabel('Email address').fill(invitee);
+  await enrollmentPage.getByLabel('Your name').fill('Template invitee');
+  await enrollmentPage.getByLabel('Password').fill(randomUUID());
+  await submitSignup.click();
+  await enrollmentPage.waitForURL(url=>url.href===invitationURL.href);
+  await expect(enrollmentPage.getByRole('button',{name:'Accept invitation',exact:true})).toBeEnabled();
+  assert.equal((await json(await enrollmentPage.request.get(origin+'/api/me'))).user.emailVerified,true);
+
   console.info(`PASS: Claim ${localCapture?'standalone build':'production image'} with PostgreSQL/TLS, four roles, managed provider fixtures, private receipt bytes, image/PDF OCR, immutable finance exports, browser gallery and edit/reseed/restart persistence.`);
  }finally{await browser?.close();for(const context of contexts)await context.dispose();if(started)await exec('docker',['rm','--force',name],{timeout:30000});await stopLocal();if(proxy)await new Promise(resolve=>proxy.close(resolve));await aws?.close();await identity?.close();await db.end();await rm(directory,{recursive:true,force:true});}
 }
