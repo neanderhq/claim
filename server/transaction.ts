@@ -1,13 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { PoolClient } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { getPool } from '../db/client';
 export const connection = new AsyncLocalStorage<PoolClient>();
 const maxPendingAbortableCheckouts=2;
 let pendingAbortableCheckouts=0;
 export class BackupCheckoutUnavailable extends Error {}
 
-function checkout(signal?:AbortSignal) {
-  if(!signal)return getPool().connect();
+function checkout(pool:Pool,signal?:AbortSignal) {
+  if(!signal)return pool.connect();
   signal.throwIfAborted();
   if(pendingAbortableCheckouts>=maxPendingAbortableCheckouts)throw new BackupCheckoutUnavailable('Backup database checkouts are still pending.');
   pendingAbortableCheckouts++;
@@ -18,7 +18,7 @@ function checkout(signal?:AbortSignal) {
       pendingAbortableCheckouts--;
       signal.removeEventListener('abort',abort);
     };
-    void Promise.resolve().then(()=>getPool().connect()).then(client=>{
+    void Promise.resolve().then(()=>pool.connect()).then(client=>{
       settled();
       if(signal.aborted)client.release();
       else resolve(client);
@@ -28,8 +28,8 @@ function checkout(signal?:AbortSignal) {
     });
   });
 }
-export async function transaction<T>(work: (client: PoolClient) => Promise<T>, signal?:AbortSignal) {
-  const client = await checkout(signal);
+export async function transaction<T>(work: (client: PoolClient) => Promise<T>, signal?:AbortSignal, pool=getPool()) {
+  const client = await checkout(pool,signal);
   let discarded=false;
   const {promise:deadline,reject}=Promise.withResolvers<never>();
   const abort=()=>{
