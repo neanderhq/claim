@@ -375,17 +375,54 @@ test('the company receipt allowance includes retained originals and concurrent u
  const first = await add(report, fields, who);
  const otherReport = await create(who);
  const other = await add(otherReport, fields, who);
+ const line = first.lines[0].id;
+ const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
+   SELECT count(*)::int AS receipts, coalesce(sum(octet_length(original)),0)::int AS bytes,
+          (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
+   FROM receipts WHERE company_id=$1
+ `, [second])).rows[0];
+ const fixtureLimit = async (rows: { line: string; size: number }[], target: 'expense' | 'company') => {
+  const ids = (await query<{id:string}>(`
+    WITH fixture AS MATERIALIZED (
+      SELECT line_id, size, $4::bytea || decode(repeat('00', size-octet_length($4::bytea)), 'hex') AS bytes
+      FROM unnest($2::uuid[], $3::int[]) AS rows(line_id, size)
+    )
+    INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+    SELECT gen_random_uuid(),$1,line_id,'quota-fixture.png','image/png',size,encode(sha256(bytes),'hex'),bytes,$5
+    FROM fixture RETURNING id
+  `, [second, rows.map(row=>row.line), rows.map(row=>row.size), bytes, people[who].userId])).rows.map(row=>row.id);
+  try {
+   const before = await usage();
+   assert.ok(before.receipts < 1_000);
+   const denied = await result(await uploadBytes(report,line,bytes,'image/png','limit-check.png',who),413);
+   assert.match(denied.error, new RegExp(`This ${target} has reached its receipt storage limit`));
+   assert.deepEqual(await usage(),before);
+  } finally {
+   await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,ids]);
+  }
+ };
+ await fixtureLimit(Array.from({length:10},()=>({line,size:bytes.length})),'expense');
+ await fixtureLimit(Array.from({length:3},()=>({line,size:10_000_000})),'expense');
+
+ const companyLines = [retainedLine];
+ for(let index=0;index<3;index++) {
+  const sibling = await add(await create(who),fields,who);
+  companyLines.push(sibling.lines[0].id);
+ }
+ const companyRows: {line:string;size:number}[] = [];
+ let remaining = 100_000_000 - (await usage()).bytes;
+ while(remaining > 0) {
+  const size = Math.min(10_000_000,remaining);
+  companyRows.push({line:companyLines[Math.floor(companyRows.length/3)],size});
+  remaining-=size;
+ }
+ await fixtureLimit(companyRows,'company');
 
  await query(`
    INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
    SELECT gen_random_uuid(),$1,$2,'retained.png','image/png',$3,$4,$5,$6
    FROM generate_series(1, 999 - (SELECT count(*)::int FROM receipts WHERE company_id=$1))
  `, [second, retainedLine, bytes.length, hash, bytes, people[who].userId]);
- const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
-   SELECT count(*)::int AS receipts, sum(octet_length(original))::int AS bytes,
-          (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
-   FROM receipts WHERE company_id=$1
- `, [second])).rows[0];
  const before = await usage();
  assert.equal(before.receipts, 999);
  const uploads = await Promise.all([
