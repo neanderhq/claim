@@ -649,18 +649,42 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
    VALUES($1,$2,$3,'missing_receipt',$4,'Fictional superseded evidence',$5)`,
  [staleDecision,scaleCompany,staleLine.id,'0'.repeat(64),scaleAdmin.id]);
+ const {rows:[sourceLine]}=await query(`SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2
+   AND removed_at IS NULL AND normalized_merchant<>'' AND expense_date IS NOT NULL AND company_minor IS NOT NULL ORDER BY id LIMIT 1`,[scaleCompany,reportIds[0]]);
+ assert.ok(sourceLine);
+ await query(`INSERT INTO expense_lines (id,company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,
+    original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,entered_by)
+   SELECT gen_random_uuid(),company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,
+    original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,entered_by
+   FROM expense_lines CROSS JOIN generate_series(1,140) WHERE id=$1`,[sourceLine.id]);
+ const {rows:matchIds}=await query(`SELECT l.id FROM expense_lines l JOIN expense_reports r ON r.company_id=l.company_id AND r.id=l.report_id
+   WHERE l.company_id=$1 AND l.id<>$2 AND l.normalized_merchant=$3 AND l.expense_date=$4 AND l.company_minor=$5
+     AND r.owner_id=(SELECT owner_id FROM expense_reports WHERE company_id=$1 AND id=$6) AND l.removed_at IS NULL ORDER BY l.id`,
+   [scaleCompany,sourceLine.id,sourceLine.normalized_merchant,sourceLine.expense_date,sourceLine.company_minor,reportIds[0]]);
+ assert.ok(matchIds.length>128);
+ const {rows:receiptEvidence}=await query('SELECT id,sha256 FROM receipts WHERE company_id=$1 AND line_id=$2 ORDER BY created_at',[scaleCompany,sourceLine.id]);
+ const {rows:[policy]}=await query('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[scaleCompany]);
+ const decisionId=randomUUID(),reason='Fictional finance confirmation for a repeated expense';
+ const evidence=createHash('sha256').update(JSON.stringify({
+   line:sourceLine,receipts:receiptEvidence.map(row=>[row.id,row.sha256]),policy,details:matchIds,
+ })).digest('hex');
+ await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
+   VALUES($1,$2,$3,'possible_duplicate',$4,$5,$6)`,[decisionId,scaleCompany,sourceLine.id,evidence,reason,scaleAdmin.id]);
  const pool=getPool(),realConnect=pool.connect.bind(pool);
  let metadataFetches=0,statements=0;
+ const evidencePageSizes:number[]=[];
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
   if(args.length)return Reflect.apply(realConnect,undefined,args);
   return realConnect().then(client=>{
    const query=client.query.bind(client);
    const release=client.release.bind(client);
    const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
-    if(typeof text==='string'&&text.startsWith('FETCH FORWARD'))metadataFetches++;
+    if(typeof text==='string'&&text.endsWith('FROM backup_rows'))metadataFetches++;
     statements++;
     await delay(12);
-    return Reflect.apply(query,undefined,[text,...args]);
+    const result=await Reflect.apply(query,undefined,[text,...args]);
+    if(typeof text==='string'&&text.endsWith('FROM claim_related_evidence'))evidencePageSizes.push(result.rows.length);
+    return result;
    });
    context.mock.method(client,'release',(error?:Error|boolean)=>{
     delayed.mock.restore();
@@ -673,6 +697,14 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  connect.mock.restore();
  assert.ok(metadataFetches>0&&metadataFetches<200,`expected bounded metadata fetches, saw ${metadataFetches}`);
  assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
+ assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
  assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
- assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
+ assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
+   JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
+   WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);
+ const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
+ assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
+ console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
 });
