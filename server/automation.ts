@@ -177,7 +177,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
         ORDER BY CASE
           WHEN $1::boolean AND company_id IS NOT NULL THEN 0
           WHEN company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
-            AND managed_phase IS DISTINCT FROM 'unknown' AND managed_phase IS DISTINCT FROM 'receipted' THEN 1
+            AND managed_phase IS DISTINCT FROM 'receipted' THEN 1
           ELSE 2
         END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )

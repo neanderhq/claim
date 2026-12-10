@@ -300,8 +300,22 @@ test('a bounded delivery batch reserves a company claim when older account recei
   const unavailableReceipt:typeof fetch=async()=>new Response(null,{status:404});
   assert.equal((await runJobs(unavailableReceipt,1)).processed,1);
   assert.equal((await state('reset:new-send')).status,'qa_blocked');
-  assert.equal((await runJobs(unavailableReceipt,2)).processed,2);
+  const recipient='retry@claim.example.invalid';
+  const body=JSON.stringify({to:[recipient],subject:message.subject,text:message.text,html:'<p>Fictional queue notice</p>'});
+  await queueEmail({...message,to:recipient},'reset:retry-send');
+  const retry=await state('reset:retry-send');
+  await query(`UPDATE delivery_jobs SET status='retry',managed_phase='unknown',managed_request=$2,attempts=1
+    WHERE id=$1`,[retry.id,sealRequest(body)]);
+  const aws=await startAwsFixture({autoAccept:false});
+  await mockMail(aws,async()=>{
+    assert.equal((await runJobs(fetch,2)).processed,2);
+    assert.equal((await state('reset:retry-send')).status,'queued');
+    assert.deepEqual(aws.emailRequests.map(({key,body})=>({key,body})),[{key:'claim-'+retry.id,body}]);
+    assert.equal(aws.receiptReads.length,0);
+  });
   assert.equal((await state('company-mail')).status,'qa_blocked');
+  assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE status='uncertain' AND next_at<=now()")).rows[0].n,2);
+  assert.equal((await runJobs(unavailableReceipt,1)).processed,1);
   assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE status='uncertain' AND next_at<=now()")).rows[0].n,1);
 });
 
