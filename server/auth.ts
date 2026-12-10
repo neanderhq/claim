@@ -268,10 +268,10 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       );
       if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // The reservation ends with the mailbox proof, independently of delivery.
+        // Reserve short-term admission capacity independently of delivery status and link expiry.
         const {rowCount}=await client.query(`SELECT 1 FROM auth_verification v
           JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
-          WHERE v.expires_at>clock_timestamp() LIMIT $1`,[lane.pending]);
+          WHERE j.created_at>clock_timestamp()-interval '5 minutes' LIMIT $1`,[lane.pending]);
         if((rowCount??0)>=lane.pending)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`

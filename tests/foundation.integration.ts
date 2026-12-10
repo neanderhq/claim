@@ -228,7 +228,8 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   assert.equal(link.pathname,'/sign-up');
   assert.equal(link.searchParams.get('next'),destination);
   const {rows:[{count:reserved}]}=await query<{count:number}>(`SELECT count(*)::int AS count
-    FROM auth_verification v JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier WHERE v.expires_at>now()`);
+    FROM auth_verification v JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+    WHERE j.created_at>now()-interval '5 minutes'`);
   for(let index=reserved;index<16;index++){
     assert.equal((await auth('sign-up/email',{email:`recent-enrollment-${index}@example.test`})).status,200);
   }
@@ -258,6 +259,16 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   await query("UPDATE delivery_jobs SET created_at=now()-interval '2 minutes' WHERE event_key LIKE 'enrollment:%'");
   await query("UPDATE request_limits SET expires_at=now()-interval '1 second'");
   assert.equal((await auth('sign-up/email',{email:extra})).status,503);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '6 minutes' WHERE event_key LIKE 'enrollment:%'");
+  const stillLive=await query(`SELECT v.identifier FROM auth_verification v
+    JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+    WHERE v.expires_at>now() AND v.value=ANY($1::text[])`,[[email,freshEmail]]);
+  assert.equal(stillLive.rowCount,2);
+  for(const address of [email,freshEmail,extra]){
+    const resumed=await auth('sign-up/email',{email:address});
+    assert.equal(resumed.status,200);
+    assert.deepEqual(await resumed.json(),{success:true});
+  }
   const pending=(await query<{payload:string}>("SELECT payload FROM delivery_jobs WHERE payload<>'' AND event_key LIKE 'reset:%'")).rows;
   assert.ok(pending.every(({payload})=>unseal(payload).to!==email));
   for(let attempt=0;attempt<3;attempt++){
