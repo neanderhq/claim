@@ -97,6 +97,11 @@ x-neander:
     required: false
     source: user
     provider: null
+  - service: web
+    name: CLAIM_RECEIPT_CAPACITY_MULTIPLIER
+    required: false
+    source: user
+    provider: null
   probes:
   - path: /api/health
     success_status_range: 2xx
