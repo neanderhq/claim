@@ -932,6 +932,12 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   const cookie=await signup(email);
   const company=await createCompany(cookie,'Legacy reminder fixture');
   const owner=(await snapshot(cookie,company)).people[0].id;
+  const reviewerEmail='legacy-reminder-reviewer@example.invalid', reviewerCookie=await signup(reviewerEmail);
+  await mutate(cookie,company,{action:'invite',email:reviewerEmail,role:'manager'});
+  const invitation=new URL((await queued(reviewerEmail,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
+  assert.equal((await accept(request('/api/invitations/accept',{token:invitation},reviewerCookie))).status,200);
+  const {rows:[{id:reviewer}]}=await query<{id:string}>(`SELECT m.id FROM memberships m JOIN auth_user u ON u.id=m.user_id
+    WHERE m.company_id=$1 AND u.email=$2`,[company,reviewerEmail]);
   const {rows:[{user_id:userId}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
   const {rows:[{day:date}]}=await query<{day:string}>('SELECT current_date::text AS day');
   const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID(),ambiguous=randomUUID(),precise=randomUUID(),throttled=randomUUID();
@@ -972,6 +978,12 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   await revision(accepted,2,'1 minute');
   await revision(superseded,2,'1 minute');
   await query('UPDATE expense_reports SET revision=2 WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,[superseded,accepted]]);
+  await query(`INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id,decision)
+    VALUES($1,$2,$3,2,'manager',$4,'pending')`,[randomUUID(),company,accepted,reviewer]);
+  const legacyReviewerKey=`report-due:${accepted}:${date}:0:${reviewerEmail}`;
+  await queueEmail({...message,to:reviewerEmail},legacyReviewerKey,undefined,company);
+  const legacyReviewer=await state(legacyReviewerKey);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '3 minutes' WHERE id=$1",[legacyReviewer.id]);
   await query("UPDATE report_due_reminders SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE report_id=$1",[precise,commonTime]);
   await query("UPDATE delivery_jobs SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE event_key=$1",[key(precise),commonTime]);
   const migration=await readFile(new URL('../drizzle/0013_claim_reminder_revision.sql',import.meta.url),'utf8');
@@ -983,6 +995,7 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
     await mockMail(aws,async()=>{
       await runTick();
       assert.equal((await state(key(accepted))).id,acceptedJob.id);
+      assert.equal((await state(legacyReviewerKey)).status,'cancelled');
       assert.equal((await state(key(superseded))).status,'cancelled');
       assert.equal((await state(key(ambiguous))).status,'cancelled');
       assert.equal((await state(key(throttled))).status,'cancelled');
@@ -995,11 +1008,13 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       const current=(await state(`report-due:${superseded}:${date}:0:r2:${email}`)).id;
       const replacement=(await state(`report-due:${ambiguous}:${date}:0:r1:${email}`)).id;
       const throttledReplacement=(await state(`report-due:${throttled}:${date}:0:r1:${email}`)).id;
+      const reviewerReplacement=(await state(`report-due:${accepted}:${date}:0:r2:${reviewerEmail}`)).id;
       await runJobs();
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+current).length,1);
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+replacement).length,1);
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+throttledReplacement).length,1);
-      const oldKeys=[acceptedJob.id,supersededJob.id,ambiguousJob.id,throttledJob.id].map(id=>'claim-'+id);
+      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reviewerReplacement).length,1);
+      const oldKeys=[acceptedJob.id,supersededJob.id,ambiguousJob.id,throttledJob.id,legacyReviewer.id].map(id=>'claim-'+id);
       assert.ok(aws.emailRequests.every(({key})=>!oldKeys.includes(key)));
     });
   } finally { await aws.close(); }
