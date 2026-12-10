@@ -49,7 +49,7 @@ async function uploadBytes(id:string,line:string,bytes:Buffer,mime:string,filena
 before(async()=>{
  company=randomUUID();second=randomUUID();category=randomUUID();center=randomUUID();team=randomUUID();
  for(const [id,name] of [[company,'Claims B company'],[second,'Claims B isolated']]){await query('INSERT INTO companies(id,name,currency) VALUES($1,$2,$3)',[id,name,'EUR']);await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,1000)',[id]);}
- for(const [key,role,tenant] of [['owner','employee',company],['peer','employee',company],['manager','manager',company],['unassigned','manager',company],['finance','finance',company],['financePeer','finance',company],['admin','admin',company],['adminPeer','admin',company],['foreign','finance',second],['foreignAdmin','admin',second]]){
+ for(const [key,role,tenant] of [['owner','employee',company],['peer','employee',company],['manager','manager',company],['unassigned','manager',company],['finance','finance',company],['financePeer','finance',company],['admin','admin',company],['adminPeer','admin',company],['foreign','finance',second],['foreignAdmin','admin',second],['foreignQuota','employee',second]]){
   // Each fixture identity is an independent onboarding event, not a burst test.
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const response=await completeSyntheticSignup(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:`batch-b-${key}@example.test`,name:`B ${key}`,password:'Synthetic-claims-password-123'})}));
@@ -512,8 +512,6 @@ test('the company receipt allowance includes retained originals and concurrent u
  const retainedLine = retained.lines[0].id;
  await mutate({ action: 'remove_line', reportId: report, version: retained.report.version, lineId: retainedLine }, who);
  const first = await add(report, fields, who);
- const otherReport = await create(who);
- const other = await add(otherReport, fields, who);
  const recipient='foreign';
  const evidenceCategory=randomUUID();
  await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Frozen evidence fixture')",[evidenceCategory,second]);
@@ -607,16 +605,26 @@ test('the company receipt allowance includes retained originals and concurrent u
  await query(`
    INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
    SELECT gen_random_uuid(),$1,$2,'retained.png','image/png',$3,$4,$5,
-     CASE WHEN i<=499-(SELECT count(*)::int FROM receipts WHERE company_id=$1 AND uploaded_by=$6) THEN $6 ELSE $7 END
+     ($6::text[])[1 + (i % 3)]
    FROM generate_series(1, 999 - (SELECT count(*)::int FROM receipts WHERE company_id=$1)) i
- `, [second, retainedLine, bytes.length, hash, bytes, people[who].userId,people[recipient].userId]);
+ `, [second, retainedLine, bytes.length, hash, bytes, [who,recipient,'foreignQuota'].map(key=>people[key].userId)]);
  const before = await usage();
  assert.equal(before.receipts, 999);
+ const uploaderCounts = (await query<{count:number}>(
+  'SELECT count(*)::int AS count FROM receipts WHERE company_id=$1 AND uploaded_by=ANY($2::text[]) GROUP BY uploaded_by',
+  [second,[people[who].userId,people[recipient].userId]],
+ )).rows;
+ assert.equal(uploaderCounts.length,2);
+ assert.ok(uploaderCounts.every(({count})=>count<499));
+ const recipientRaceReport=await create(recipient);
+ const recipientRaceLine=(await add(recipientRaceReport,{...fields,currency:recipientCurrency},recipient)).lines[0].id;
  const uploads = await Promise.all([
   uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'first.png', who),
-  uploadBytes(otherReport, other.lines[0].id, bytes, 'image/png', 'second.png', who),
+  uploadBytes(recipientRaceReport, recipientRaceLine, bytes, 'image/png', 'second.png', recipient),
  ]);
  assert.deepEqual(uploads.map(response => response.status).sort(), [201, 413]);
+ const blockedUpload = uploads.find(response=>response.status===413)!;
+ assert.equal((await blockedUpload.json()).error,'This company has reached its receipt storage limit.');
  const full = { receipts: 1000, bytes: before.bytes + bytes.length, jobs: before.jobs + 1 };
  assert.deepEqual(await usage(), full);
  await result(await uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'next.png', who), 413);
@@ -650,7 +658,8 @@ test('the company receipt allowance includes retained originals and concurrent u
 
  const draft=(await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'4.00'},recipient));
  const occupiedLine=draft.lines[0].id;
- const provenance=await result(await uploadBytes(evidenceReport,occupiedLine,bytes,'image/png','amount-evidence.png',recipient),201);
+ const provenanceBytes=await sharp({create:{width:4,height:5,channels:3,background:'tomato'}}).png().toBuffer();
+ const provenance=await result(await uploadBytes(evidenceReport,occupiedLine,provenanceBytes,'image/png','amount-evidence.png',recipient),201);
  await query(`INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values,source,receipt_id,field,confidence,state)
    VALUES($1,$2,$3,$4,$5::jsonb,'ocr',$6,'amount',95,'ok')`,
    [randomUUID(),second,occupiedLine,people[recipient].userId,JSON.stringify({value:'4.00'}),provenance.id]);
@@ -660,10 +669,11 @@ test('the company receipt allowance includes retained originals and concurrent u
  const duplicate=await result(await uploadBytes(evidenceReport,occupiedLine,duplicateBytes,'image/png','inactive-duplicate.png',recipient),201);
  await result(await uploadBytes(activeReport,activeLine,duplicateBytes,'image/png','active-duplicate.png',who),201);
  const unusedBytes=await sharp({create:{width:3,height:3,channels:3,background:'indigo'}}).png().toBuffer();
- await query(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+ const unusedReceipts=await query<{id:string}>(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
    SELECT gen_random_uuid(),$1,$2,'unused-draft.png','image/png',octet_length(bytes),encode(sha256(bytes),'hex'),bytes,$4
    FROM generate_series(1,1000-(SELECT count(*)::int FROM receipts WHERE company_id=$1)) i
-   CROSS JOIN LATERAL (SELECT $3::bytea || int4send(i) AS bytes) fixture`,
+   CROSS JOIN LATERAL (SELECT $3::bytea || int4send(i) AS bytes) fixture
+   RETURNING id`,
    [second,occupiedLine,unusedBytes,people[recipient].userId]);
  const releaseInactive={...reclaimedAction,reportId:evidenceReport};
  const beforeInactive=(await usage()).receipts;
@@ -676,6 +686,8 @@ test('the company receipt allowance includes retained originals and concurrent u
  await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','before-inactive-reclaim.png',who),413);
  const released=(await result(await settingsPOST(request('/api/settings',who,releaseInactive)))).reclaimed;
  assert.ok(released.receipts>0);
+ assert.ok(unusedReceipts.rows.length>0);
+ assert.equal((await query('SELECT id FROM receipts WHERE id=ANY($1::uuid[])',[unusedReceipts.rows.map(row=>row.id)])).rowCount,0);
  const sameLineCleanup=await settingsPOST(request('/api/settings',who,{...reclaimedAction,reportId:recipientReport}));
  assert.deepEqual((await result(sameLineCleanup)).reclaimed,{receipts:0,bytes:0});
  assert.equal((await query('SELECT id FROM receipts WHERE id=$1',[sameLineDuplicate.id])).rowCount,1);
@@ -687,7 +699,7 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.equal((await usage()).receipts,beforeInactive-released.receipts);
  assert.deepEqual(await revision(),frozen);
  assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,[evidence.id,separateReceipt.id]])).rowCount,2);
- assert.deepEqual((await query('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[second,provenance.id])).rows[0].original,bytes);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[second,provenance.id])).rows[0].original,provenanceBytes);
  assert.equal((await query('SELECT id FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[second,provenance.id])).rowCount,1);
  assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=$2',[second,duplicate.id])).rowCount,1);
  const active=await view(activeReport,who);
