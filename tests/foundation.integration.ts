@@ -1545,15 +1545,33 @@ test('deferred enrollment keeps password reset and invitation delivery available
     assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,429);
     const operatorEmail='enrollment-operator@example.invalid';
     assert.equal((await auth('sign-up/email',{email:operatorEmail,setupKey:'incorrect-setup-key'})).status,429);
-    const operator=await auth('sign-up/email',{email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY});
-    assert.equal(operator.status,200);
-    assert.equal(cookies(operator),'');
+    const previousKey=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+    const requester=randomBytes(32).toString('hex'),signingKey=randomBytes(32).toString('hex');
+    const signedSignup=(body:Record<string,unknown>)=>{
+      const signal=`${Math.floor(Date.now()/1000)}.${requester}`;
+      const signature=createHmac('sha256',signingKey).update(signal).digest('hex');
+      return authPOST(request('/api/auth/sign-up/email',body,'','',{'x-claim-edge-requester':`${signal}.${signature}`}));
+    };
+    process.env.CLAIM_EDGE_REQUESTER_SECRET=signingKey;
+    try {
+      for(let index=0;index<5;index++) {
+        assert.equal((await signedSignup({email:`limited-signup-${index}@example.invalid`})).status,429);
+      }
+      const requesterBudget=createHash('sha256').update(`auth:requester:sign-up/email:${requester}`).digest('hex');
+      assert.equal((await query('SELECT count FROM request_limits WHERE key=$1',[requesterBudget])).rows[0].count,5);
+      const operator=await signedSignup({email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY});
+      assert.equal(operator.status,200);
+      assert.equal(cookies(operator),'');
+      const invitee=await signedSignup({email:inviteEmail,callbackURL});
+      assert.equal(invitee.status,200);
+      assert.equal(cookies(invitee),'');
+    } finally {
+      if(previousKey===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+      else process.env.CLAIM_EDGE_REQUESTER_SECRET=previousKey;
+    }
     assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[operatorEmail])).rowCount,0);
     const operatorToken=await enrollmentToken(operatorEmail);
     assert.ok(operatorToken);
-    const invitee=await auth('sign-up/email',{email:inviteEmail,callbackURL});
-    assert.equal(invitee.status,200);
-    assert.equal(cookies(invitee),'');
     const firstInviteToken=await enrollmentToken(inviteEmail);
     assert.ok(firstInviteToken);
     assert.equal((await auth('sign-up/email',{email:inviteEmail,callbackURL})).status,200);

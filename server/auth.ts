@@ -394,10 +394,10 @@ export function resolveAuthPostAction(action: string) {
 
 export async function authPost(request:Request,action:AuthPostAction,body:Record<string,unknown>) {
   const max=publicLimits.get(action);
-  if(max!==undefined) {
-    const requester=edgeRequester(request);
+  const requester=max===undefined ? undefined : edgeRequester(request);
+  if(max!==undefined&&action!=='sign-up/email') {
     if(requester)await limit(`auth:requester:${action}:${requester}`,max);
-    if(action!=='sign-up/email')await limit(`auth:/api/auth/${action}`,400);
+    await limit(`auth:/api/auth/${action}`,400);
   }
   if(action==='sign-up/email') {
     const email=validEmail(body.email);
@@ -411,6 +411,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       ? {name:':setup',limit:12,pending:4,prefix:'enrollment-setup:'}
       : {name:'',limit:400,pending:16,prefix:'enrollment:'};
     const signupBudget='auth:/api/auth/sign-up/email'+lane.name;
+    if(requester)await limit(`auth:requester:sign-up/email${lane.name}:${requester}`,authPostLimits['sign-up/email']);
     await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
     const emailQueued=await transaction(async client=>{
