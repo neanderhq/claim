@@ -329,6 +329,32 @@ const state=async (event:string)=>(await query<{id:string;status:string;attempts
   'SELECT id,status,attempts,provider_id,managed_request,managed_phase FROM delivery_jobs WHERE event_key=$1',[event],
 )).rows[0];
 
+test('a company lock timeout does not consume the last managed delivery attempt',async()=>{
+  await clearOutbox();
+  const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
+  const event='company-contention-retry';
+  const aws=await startAwsFixture({autoAccept:false});
+  try {
+    await mockMail(aws,async()=>{
+      const message={to:'retry@claim.example.invalid',subject:'Fictional retry',text:'Retry fixture'};
+      await queueEmail(message,event,undefined,companyId);
+      const prepared=sealRequest(JSON.stringify({...message,to:[message.to],html:'<p>Retry fixture</p>'}));
+      await query("UPDATE delivery_jobs SET attempts=4,status='retry',managed_phase='prepared',managed_request=$2 WHERE event_key=$1",[event,prepared]);
+      await transaction(async client=>{
+        await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyId]);
+        assert.equal((await runJobs(undefined,1)).processed,1);
+      });
+      const deferred=await state(event);
+      assert.deepEqual([deferred.status,deferred.attempts,deferred.managed_phase],['retry',4,'prepared']);
+      assert.equal(aws.emailRequests.length,0);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '1 second' WHERE event_key=$1",[event]);
+      assert.equal((await runJobs(undefined,1)).processed,1);
+      assert.equal(aws.emailRequests.length,1);
+      assert.deepEqual([(await state(event)).status,(await state(event)).attempts],['queued',5]);
+    });
+  } finally { await aws.close(); }
+});
+
 test('a bounded delivery batch reserves a company claim when older account receipts are due',async()=>{
   await clearOutbox();
   const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
@@ -659,8 +685,9 @@ test('queued comments and legacy approval notices respect current review access'
   }
   const legacyOwnerReminder=`report-due:${reminderReport.report}:2030-01-03:7:${ownerEmail}`;
   const legacyRevokedReminder=`report-due:${reminderReport.report}:2030-01-03:7:${formerEmail}`;
+  const {title:reminderTitle}=(await query('SELECT title FROM expense_reports WHERE company_id=$1 AND id=$2',[company,reminderReport.report])).rows[0];
   for (const [event,to] of [[legacyOwnerReminder,ownerEmail],[legacyRevokedReminder,formerEmail]]) {
-    await queueEmail({to,subject:'Claim report due date reminder',text:`Sign in: ${origin}/claims?id=${reminderReport.report}`},event,undefined,company);
+    await queueEmail({to,subject:'Claim report due date reminder · '+reminderTitle,text:`Sign in: ${origin}/claims?id=${reminderReport.report}`},event,undefined,company);
   }
   const aws=await startAwsFixture();
   await mockMail(aws,async()=>{
@@ -765,7 +792,7 @@ test('restoring a report due date requeues its unsent reminder exactly once',asy
     VALUES($1,$2,$3,'Restored reminder','EUR','submitted',1,$4)
   `,[report,company,owner,date]);
   await clearOutbox();
-  const event=`report-due:${report}:${date}:0:${email}`;
+  const event=`report-due:${report}:${date}:0:r1:${email}`;
   const changeDate=async (dueDate:string)=>{
     const {version}=(await query('SELECT version FROM expense_reports WHERE company_id=$1 AND id=$2',[company,report])).rows[0];
     const response=await createClaim(request('/api/claims',{action:'dueDate',reportId:report,version,dueDate},cookie,company));
@@ -788,6 +815,38 @@ test('restoring a report due date requeues its unsent reminder exactly once',asy
     assert.equal((await state(event)).attempts,1);
     assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id).length,1);
   });
+});
+
+test('the worker skips stale report revisions and the scheduler queues the current reminder',async()=>{
+  await query('DELETE FROM request_limits');
+  const email='revised-reminder-owner@example.invalid';
+  const cookie=await signup(email);
+  const company=await createCompany(cookie,'Revised reminder fixture');
+  const owner=(await snapshot(cookie,company)).people[0].id;
+  const report=randomUUID();
+  const date=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+  await query(`INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
+    VALUES($1,$2,$3,'First title','EUR','submitted',1,$4)`,[report,company,owner,date]);
+  await clearOutbox();
+  const oldEvent=`report-due:${report}:${date}:0:r1:${email}`;
+  const currentEvent=`report-due:${report}:${date}:0:r2:${email}`;
+  const aws=await startAwsFixture();
+  try {
+    await mockMail(aws,async()=>{
+      await runTick();
+      const old=(await state(oldEvent)).id;
+      await query("UPDATE expense_reports SET revision=2,title='New title' WHERE company_id=$1 AND id=$2",[company,report]);
+      await runJobs();
+      assert.equal((await state(oldEvent)).status,'cancelled');
+      await runTick();
+      const current=(await state(currentEvent)).id;
+      await runJobs();
+      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+old));
+      const sent=aws.emailRequests.find(({key})=>key==='claim-'+current);
+      assert.ok(sent?.body.includes('New title'));
+      assert.ok(!sent.body.includes('First title'));
+    });
+  } finally { await aws.close(); }
 });
 
 test('definite HTTP 429 retries recover or hit the cap, and terminal receipt states remain distinct',async()=>{
