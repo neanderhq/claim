@@ -398,6 +398,7 @@ test('queued comments and legacy approval notices respect current review access'
   const current=await assignment(active,'pending'), revoked=await assignment(active,'revoked');
   const ownerDecision=await assignment(active,'changes_requested');
   const disabledDecision=await assignment(active,'changes_requested');
+  await query("UPDATE expense_reports SET state='changes_requested' WHERE id=ANY($1::uuid[])",[[ownerDecision.report,disabledDecision.report]]);
   await query('UPDATE expense_reports SET owner_id=$1 WHERE company_id=$2 AND id=$3',[retired,company,disabledDecision.report]);
   const financeReport=await assignment(active,'approved');
   await query("UPDATE expense_reports SET state='finance_review' WHERE company_id=$1 AND id=$2",[company,financeReport.report]);
@@ -528,6 +529,45 @@ test('signed 503 and lost responses replay exactly one managed key and body acro
     assert.equal(aws.receiptReads.length,2);
     const final=await state(event);
     assert.deepEqual([final.status,final.provider_id,final.attempts],['provider_accepted',firstProviderId,3]);
+  });
+});
+
+test('restoring a report due date requeues its unsent reminder exactly once',async()=>{
+  await query('DELETE FROM auth_rate_limit');
+  await query('DELETE FROM request_limits');
+  const email='restored-reminder-owner@example.invalid';
+  const cookie=await signup(email);
+  const company=await createCompany(cookie,'Restored reminder fixture');
+  const owner=(await snapshot(cookie,company)).people[0].id;
+  const report=randomUUID();
+  const date=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+  await query(`
+    INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
+    VALUES($1,$2,$3,'Restored reminder','EUR','submitted',1,$4)
+  `,[report,company,owner,date]);
+  await clearOutbox();
+  const event=`report-due:${report}:${date}:0:${email}`;
+  const changeDate=async (dueDate:string)=>{
+    const {version}=(await query('SELECT version FROM expense_reports WHERE company_id=$1 AND id=$2',[company,report])).rows[0];
+    const response=await createClaim(request('/api/claims',{action:'dueDate',reportId:report,version,dueDate},cookie,company));
+    assert.equal(response.status,200,await response.text());
+  };
+  const aws=await startAwsFixture();
+  await mockMail(aws,async()=>{
+    await runTick();
+    const reminder=await state(event);
+    assert.equal(reminder.status,'pending');
+    await changeDate('2099-01-15');
+    await runJobs();
+    assert.equal((await state(event)).status,'cancelled');
+    assert.equal((await state(event)).attempts,0);
+    await changeDate(date);
+    await runTick();
+    assert.equal((await state(event)).status,'pending');
+    await runTick();
+    await runTick();
+    assert.equal((await state(event)).attempts,1);
+    assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id).length,1);
   });
 });
 

@@ -409,6 +409,33 @@ test('removed comments and withdrawn reports cancel unsent notices for recipient
  assert.deepEqual((await jobs()).rows.map(({status})=>status),['cancelled','cancelled','cancelled']);
 });
 
+test('withdrawal and correction cancel decision emails about superseded revisions', async () => {
+ const withdrawn=await create();
+ const corrected=await create();
+ for(const id of [withdrawn,corrected]) {
+  const draft=await add(id,{amount:'2.00'});
+  await mutate({action:'submit',reportId:id,version:draft.report.version});
+  let v=await view(id,'manager');
+  await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},'manager');
+  v=await view(id,'manager');
+  await mutate({action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'approved'},'manager');
+ }
+ const financeReview=await view(corrected,'finance');
+ await mutate({action:'decide',reportId:corrected,version:financeReview.report.version,revision:1,stage:'finance',decision:'approved'},'finance');
+ const targeted=[`decision:${withdrawn}:1:manager:%`,`decision:${corrected}:1:finance`];
+ const readJobs=()=>query<{status:string; attempts:number}>(`
+   SELECT status,attempts FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)
+ `,[company,targeted]);
+ const queued=(await readJobs()).rows;
+ assert.equal(queued.length,3);
+ assert.ok(queued.every(job=>job.status==='pending'));
+ await mutate({action:'withdraw',reportId:withdrawn,version:(await view(withdrawn)).report.version});
+ await mutate({action:'correct',reportId:corrected,version:(await view(corrected,'finance')).report.version},'finance');
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,targeted]);
+ await runJobs(undefined,queued.length);
+ assert.ok((await readJobs()).rows.every(job=>job.status==='cancelled'&&job.attempts===0));
+});
+
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
  const id=await create();const added=await add(id,{amount:'5.00'});lineId=added.lines[0].id;let v=await view(id);
  const today=String((await query('SELECT current_date::text AS day')).rows[0].day);

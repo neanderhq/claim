@@ -25,6 +25,9 @@ const reminderRecipients = `
     AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
     AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role',true)})
 `;
+const reminderDateChanged = 'Report due date changed before this reminder was sent';
+const reminderDays = `CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1
+  WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END`;
 
 export { emailConfigured };
 export function emailKindForEvent(message: Message, eventKey: string) {
@@ -79,6 +82,33 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
   const reportReminder = job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):(-?\d+):(.+)$/i);
   const reportComment = job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
   const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
+  const financeDecision = job.event_key.match(/^decision:([0-9a-f-]{36}):([1-9][0-9]{0,8}):manager:([0-9a-f-]{36})$/i);
+  if (financeDecision) {
+    const [,reportId,revision,recipientId]=financeDecision;
+    return Boolean((await c.query(`
+      SELECT 1 FROM expense_reports r
+      JOIN memberships m ON m.company_id=r.company_id AND m.id::text=lower($4)
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision=$3 AND r.state='finance_review'
+        AND m.active AND m.role='finance' AND lower(u.email)=lower($5)
+    `,[job.company_id,reportId,revision,recipientId,message.to])).rowCount);
+  }
+  const ownerDecision = job.event_key.match(/^decision:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([1-9][0-9]{0,8}):(manager|finance)$/i);
+  if (ownerDecision) {
+    const [,reportId,revision,stage] = ownerDecision;
+    return Boolean((await c.query(`
+      SELECT 1 FROM expense_reports r
+      JOIN memberships m ON m.company_id=r.company_id AND m.id=r.owner_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE r.company_id=$1 AND r.id=$2 AND r.revision=$3 AND m.active AND lower(u.email)=lower($5)
+        AND EXISTS (
+          SELECT 1 FROM report_approvals ap
+          WHERE ap.company_id=r.company_id AND ap.report_id=r.id AND ap.revision=$3 AND ap.stage=$4
+            AND ((ap.decision='changes_requested' AND r.state='changes_requested')
+              OR (ap.stage='finance' AND ap.decision='approved' AND r.state IN ('approved','exported')))
+        )
+    `,[job.company_id,reportId,revision,stage,message.to])).rowCount);
+  }
   if (message.report) {
     const {id, recipientId, approvalId, role} = message.report;
     return Boolean((await c.query(`
@@ -113,17 +143,6 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
           OR (ap.stage='finance' AND r.state='finance_review'))
     `,[job.company_id,legacyApproval,message.to])).rowCount);
   }
-  const legacyFinance = job.event_key.match(/^decision:([0-9a-f-]{36}):([1-9][0-9]{0,8}):manager:([0-9a-f-]{36})$/i);
-  if (legacyFinance) {
-    const [,reportId,revision,recipientId]=legacyFinance;
-    return Boolean((await c.query(`
-      SELECT 1 FROM expense_reports r
-      JOIN memberships m ON m.company_id=r.company_id AND m.id::text=lower($4)
-      JOIN auth_user u ON u.id=m.user_id
-      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision=$3 AND r.state='finance_review'
-        AND m.active AND m.role='finance' AND lower(u.email)=lower($5)
-    `,[job.company_id,reportId,revision,recipientId,message.to])).rowCount);
-  }
   if (reportReminder) {
     const [,reportId,dueDate,threshold,email]=reportReminder;
     if(email.toLowerCase()!==message.to.toLowerCase())return false;
@@ -154,21 +173,6 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
         AND ${reportVisibility('m.id','m.role')}
     `,[job.company_id,commentId,message.to])).rowCount);
   }
-  const legacyOwnerDecision = job.event_key.match(/^decision:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([1-9][0-9]{0,8}):(manager|finance)$/i);
-  if (legacyOwnerDecision) {
-    const [,reportId,revision,stage] = legacyOwnerDecision;
-    return Boolean((await c.query(`
-      SELECT 1 FROM expense_reports r
-      JOIN memberships m ON m.company_id=r.company_id AND m.id=r.owner_id
-      JOIN auth_user u ON u.id=m.user_id
-      WHERE r.company_id=$1 AND r.id=$2 AND m.active AND lower(u.email)=lower($5)
-        AND EXISTS (
-          SELECT 1 FROM report_approvals ap
-          WHERE ap.company_id=r.company_id AND ap.report_id=r.id AND ap.revision=$3 AND ap.stage=$4
-            AND (ap.decision='changes_requested' OR (ap.stage='finance' AND ap.decision='approved'))
-        )
-    `,[job.company_id,reportId,revision,stage,message.to])).rowCount);
-  }
   if (!job.event_key.startsWith('invitation:')) {
     // Old report jobs lack a trustworthy recipient binding.
     return !/^(report-due|report-comment|approval|decision):/.test(job.event_key) && !message.text.includes('/claims?id=');
@@ -179,18 +183,26 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
   )).rowCount);
 }
 
+async function ineligibleEmailReason(c: PoolClient, job: Job, message: Message) {
+  if (await eligibleEmail(c,job,message)) return null;
+  if (message.accountId || job.event_key.startsWith('invitation:')) return 'Account or invitation link is no longer eligible';
+  const reminder=job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):/i);
+  if (reminder && (await c.query(`
+    SELECT 1 FROM expense_reports WHERE company_id=$1 AND id::text=lower($2)
+      AND state IN ('submitted','manager_review','finance_review','changes_requested')
+      AND due_date::text IS DISTINCT FROM $3
+  `,[job.company_id,reminder[1],reminder[2]])).rowCount) return reminderDateChanged;
+  return 'Report recipient is no longer eligible';
+}
+
 async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | null> {
   const key = 'claim-' + job.id;
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
-  if (message && !await transaction(c=>eligibleEmail(c,job,message))) {
-    if (!mayHaveSubmitted) return {
-      status:'cancelled',
-      detail:message.accountId || job.event_key.startsWith('invitation:')
-        ? 'Account or invitation link is no longer eligible'
-        : 'Report recipient is no longer eligible',
-    };
+  const reason = message ? await transaction(c=>ineligibleEmailReason(c,job,message)) : null;
+  if (reason) {
+    if (!mayHaveSubmitted) return {status:'cancelled',detail:reason};
     lookup = true;
   }
   if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
@@ -226,8 +238,8 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
     const submission = await transaction(async c => {
       await c.query("SET LOCAL lock_timeout = '5s'");
       const company = await c.query('SELECT id FROM companies WHERE id=$1 FOR SHARE',[job.company_id]);
-      if (!company.rowCount || !await eligibleEmail(c,job,message)) return null;
-      return {response:await send(body)};
+      const reason = company.rowCount ? await ineligibleEmailReason(c,job,message) : 'Company is unavailable';
+      return reason ? {eligible:false as const,reason} : {eligible:true as const,response:await send(body)};
     }).catch((error: unknown)=>{
       if (error && typeof error==='object' && 'code' in error && error.code==='55P03') return 'lock_busy' as const;
       throw error;
@@ -237,9 +249,9 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
       phase:mayHaveSubmitted?undefined:'prepared',
       detail:'Company access is changing; the gateway was not contacted for this attempt',
     };
-    if (submission) res=submission.response;
+    if (submission.eligible) res=submission.response;
     else {
-      if (!mayHaveSubmitted) return {status:'cancelled',detail:'Company recipient is no longer eligible',phase:'prepared'};
+      if (!mayHaveSubmitted) return {status:'cancelled',detail:submission.reason,phase:'prepared'};
       lookup=true;
       res=await send(undefined);
     }
@@ -342,8 +354,22 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
 async function queueDueReminders(max:number) {
   return transaction(async client=>{
     if(!(await client.query("SELECT pg_try_advisory_xact_lock(hashtext('claim-due-reminders')) AS locked")).rows[0].locked)return {queued:0};
-    const reports=(await client.query("SELECT r.id,r.company_id,r.owner_id,r.title,r.due_date::text,CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1 WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END AS threshold_days,r.due_date-current_date AS days_until FROM expense_reports r JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 AND NOT EXISTS (SELECT 1 FROM report_due_reminders d WHERE d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date AND d.reminder_days=CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1 WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END) ORDER BY r.due_date,r.id LIMIT $1",[max])).rows;
-    let queued=0;
+    const requeued=await client.query(`
+      WITH restored AS (
+        SELECT j.id FROM delivery_jobs j
+        JOIN expense_reports r ON r.company_id=j.company_id AND r.id::text=split_part(j.event_key,':',2)
+        JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
+        WHERE j.status='cancelled' AND j.last_error=$1 AND j.attempts<5
+          AND (j.managed_phase='prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
+          AND r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7
+          AND j.event_key LIKE 'report-due:' || r.id::text || ':' || r.due_date::text || ':' || (${reminderDays})::text || ':%'
+        ORDER BY r.due_date,j.id LIMIT $2 FOR UPDATE OF j SKIP LOCKED
+      )
+      UPDATE delivery_jobs SET status='pending',next_at=now(),last_error=NULL
+      FROM restored WHERE delivery_jobs.id=restored.id
+    `,[reminderDateChanged,max]);
+    const reports=(await client.query(`SELECT r.id,r.company_id,r.owner_id,r.title,r.due_date::text,${reminderDays} AS threshold_days,r.due_date-current_date AS days_until FROM expense_reports r JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 AND NOT EXISTS (SELECT 1 FROM report_due_reminders d WHERE d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date AND d.reminder_days=${reminderDays}) ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
+    let queued=requeued.rowCount??0;
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query('INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING report_id',[report.company_id,report.id,report.due_date,threshold]);if(!inserted.rowCount)continue;
