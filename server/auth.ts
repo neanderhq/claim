@@ -253,13 +253,14 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       // Dispatch validates whether the mailbox needs enrollment. Keep request admission
       // independent of existing account state and use the explicit reset endpoint for recovery.
       const enrollmentPrefix=lane.prefix;
-      const recent=await client.query<{payload:string}>(`
-        SELECT j.payload FROM auth_verification v JOIN delivery_jobs j
+      const recent=await client.query<{payload:string;event_key:string}>(`
+        SELECT j.payload,j.event_key FROM auth_verification v JOIN delivery_jobs j
           ON j.event_key=$2||v.identifier OR ($2='enrollment-invite:' AND j.event_key LIKE $2||v.identifier||':%')
         WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
-          AND j.status NOT IN ('failed','cancelled','rejected','expired')
+          AND j.status NOT IN ('failed','rejected','expired')
         ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix]);
-      if(invitationId ? recent.rows.some(row=>enrollmentInvitation(row.payload)===invitationId) : recent.rowCount){
+      if(invitationId ? recent.rows.some(row=>row.event_key.endsWith(':'+invitationId)
+        ||enrollmentInvitation(row.payload)===invitationId) : recent.rowCount){
         return true;
       }
       const {rows:[admission]}=await client.query<{locked:boolean}>(

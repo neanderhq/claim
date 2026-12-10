@@ -226,6 +226,21 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   const link=new URL(mail.text.split(' ').at(-1)!);
   assert.equal(link.pathname,'/sign-up');
   assert.equal(link.searchParams.get('next'),destination);
+  await runJobs();
+  const admissions=await query<{email:string;status:string}>(`
+    SELECT v.value AS email,j.status FROM auth_verification v
+    JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+    WHERE v.value=ANY($1::text[])`,[[email,freshEmail]]);
+  assert.ok(admissions.rows.some(row=>row.email===email&&row.status==='cancelled'));
+  assert.ok(admissions.rows.some(row=>row.email===freshEmail&&row.status==='qa_blocked'));
+  await transaction(async client=>{
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext('enrollment:'))");
+    for(const address of [email,freshEmail]){
+      const repeated=await auth('sign-up/email',{email:address,callbackURL:origin+destination});
+      assert.equal(repeated.status,200,await repeated.clone().text());
+      assert.deepEqual(await repeated.json(),{success:true});
+    }
+  });
   const pending=(await query<{payload:string}>("SELECT payload FROM delivery_jobs WHERE payload<>'' AND event_key LIKE 'reset:%'")).rows;
   assert.ok(pending.every(({payload})=>unseal(payload).to!==email));
   for(let attempt=0;attempt<3;attempt++){
