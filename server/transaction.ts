@@ -2,18 +2,27 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PoolClient } from 'pg';
 import { getPool } from '../db/client';
 export const connection = new AsyncLocalStorage<PoolClient>();
+const maxPendingAbortableCheckouts=2;
+let pendingAbortableCheckouts=0;
+
 function checkout(signal?:AbortSignal) {
   if(!signal)return getPool().connect();
   signal.throwIfAborted();
+  if(pendingAbortableCheckouts>=maxPendingAbortableCheckouts)throw new Error('Backup database checkouts are still pending.');
+  pendingAbortableCheckouts++;
   return new Promise<PoolClient>((resolve,reject)=>{
     const abort=()=>reject(signal.reason);
     signal.addEventListener('abort',abort,{once:true});
-    void getPool().connect().then(client=>{
+    const settled=()=>{
+      pendingAbortableCheckouts--;
       signal.removeEventListener('abort',abort);
+    };
+    void Promise.resolve().then(()=>getPool().connect()).then(client=>{
+      settled();
       if(signal.aborted)client.release();
       else resolve(client);
     },error=>{
-      signal.removeEventListener('abort',abort);
+      settled();
       reject(error);
     });
   });

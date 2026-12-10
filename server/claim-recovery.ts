@@ -22,21 +22,26 @@ const backupIdleMs=30_000;
 const backupStagingMs=30_000;
 const backupChunkCharacters=64*1024;
 let activeBackups=0;
+let activeBackupCancellations=0;
 
 function backupTooLarge(){
  return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
 }
 
 async function cancelBackupQuery(pid:number){
- const {connectionString,ssl}=getPool().options;
- const control=new Client({connectionString,ssl,connectionTimeoutMillis:1000,statement_timeout:1000,query_timeout:1500});
+ if(activeBackupCancellations>=maxConcurrentBackups)return;
+ activeBackupCancellations++;
+ let control:Client|undefined;
  try {
+  const {connectionString,ssl}=getPool().options;
+  control=new Client({connectionString,ssl,connectionTimeoutMillis:1000,statement_timeout:1000,query_timeout:1500});
   await control.connect();
   await control.query('SELECT pg_cancel_backend($1)',[pid]);
  } catch {
   // The discarded staging connection also has a server-side statement timeout.
  } finally {
-  await control.end().catch(()=>undefined);
+  await control?.end().catch(()=>undefined);
+  activeBackupCancellations--;
  }
 }
 

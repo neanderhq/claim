@@ -7,7 +7,7 @@ import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { query, getPool } from '../db/client';
-import type { PoolClient } from 'pg';
+import { Client, type PoolClient } from 'pg';
 import { completeSyntheticSignup } from '../scripts/synthetic-signup';
 import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
@@ -43,7 +43,7 @@ async function add(id=reportId,overrides:Record<string,unknown>={},who='owner'){
  const v=await view(id,who);await mutate({action:'line',reportId:id,version:v.report.version,merchant:'North Star, Coffee!',expenseDate:'2026-11-23',categoryId:category,purpose:'Client meeting',billable:true,costCenterId:center,notes:'No real expense',amount:'18.40',currency:'EUR',...overrides},who);return view(id,who);
 }
 
-test('aborting queued backup requests frees both slots before a database checkout completes',async context=>{
+test('cancelled checkouts remain bounded until the pool settles them',async context=>{
  const pool=getPool(), realConnect=pool.connect.bind(pool);
  const pending:Array<(client:PoolClient)=>void>=[];
  context.mock.method(pool,'connect',(...args:unknown[])=>{
@@ -57,16 +57,21 @@ test('aborting queued backup requests frees both slots before a database checkou
    assert.equal(pending.length,2);
    for(const controller of requests)controller.abort();
    assert.deepEqual((await Promise.all(responses)).map(response=>response.status),[408,408]);
-   const nextBackup=await backupGET(request('/api/recovery','admin'));
-   assert.equal(nextBackup.status,200);
-   await nextBackup.body?.cancel();
+   for(let retry=0;retry<4;retry++) {
+    assert.equal((await backupGET(request('/api/recovery','admin'))).status,503);
+   }
+   assert.equal(pending.length,2);
  } finally {
    for(const controller of requests)controller.abort();
    for(const resolve of pending)resolve(await realConnect());
+   context.mock.restoreAll();
    await Promise.allSettled(responses);
  }
  for(let attempt=0;pool.idleCount<pool.totalCount&&attempt<100;attempt++)await delay(20);
  assert.equal(pool.idleCount,pool.totalCount);
+ const nextBackup=await backupGET(request('/api/recovery','admin'));
+ assert.equal(nextBackup.status,200);
+ await nextBackup.body?.cancel();
 });
 test('stalled backup transaction I/O frees both slots at the staging deadline',{timeout:5000},async context=>{
  const pool=getPool(), realConnect=pool.connect.bind(pool);
@@ -157,6 +162,48 @@ test('aborting a staged backup discards its connection and cancels its database 
  }
  const backup=await result(await backupGET(request('/api/recovery','foreignAdmin')));
  assert.equal(backup.companyId,second);
+});
+
+test('successive backup cancellations keep detached cleanup connections bounded',{timeout:12000},async context=>{
+ const pool=getPool(),lock=await pool.connect();
+ const realConnect=Client.prototype.connect;
+ const blocked:Array<(reason:Error)=>void>=[];
+ const connected=context.mock.method(Client.prototype,'connect',function(this:Client,...args:unknown[]){
+  if(args.length)return Reflect.apply(realConnect,this,args);
+  return new Promise<void>((_,reject)=>blocked.push(reject));
+ });
+ const observed=new Set<number>();
+ const requests:AbortController[]=[];
+ try{
+  await lock.query('BEGIN');
+  await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
+  for(let index=0;index<4;index++){
+   const controller=new AbortController();
+   requests.push(controller);
+   const backup=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+   let pid:number|undefined;
+   for(let attempt=0;attempt<100&&pid===undefined;attempt++){
+    const {rows}=await lock.query<{pid:number}>(`SELECT pid FROM pg_locks
+      WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
+    pid=rows.find(row=>!observed.has(row.pid))?.pid;
+    if(pid===undefined)await delay(20);
+   }
+   assert.ok(pid,'A new backup reached the held database row');
+   observed.add(pid);
+   controller.abort();
+   assert.equal((await backup).status,408);
+   assert.equal(blocked.length,Math.min(index+1,2));
+  }
+ }finally{
+  for(const request of requests)request.abort();
+  connected.mock.restore();
+  for(const reject of blocked)reject(new Error('Release the fixture cancellation connection.'));
+  await lock.query('ROLLBACK');
+  lock.release();
+ }
+ const fresh=await backupGET(request('/api/recovery','foreignAdmin'));
+ assert.equal(fresh.status,200);
+ assert.equal((await fresh.json()).companyId,second);
 });
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
