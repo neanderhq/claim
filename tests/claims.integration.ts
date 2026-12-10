@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { query, getPool } from '../db/client';
+import { Pool } from 'pg';
 import { completeSyntheticSignup } from '../scripts/synthetic-signup';
 import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
@@ -41,6 +45,78 @@ async function create(who='owner'){return (await mutate({action:'create',title:'
 async function add(id=reportId,overrides:Record<string,unknown>={},who='owner'){
  const v=await view(id,who);await mutate({action:'line',reportId:id,version:v.report.version,merchant:'North Star, Coffee!',expenseDate:'2026-11-23',categoryId:category,purpose:'Client meeting',billable:true,costCenterId:center,notes:'No real expense',amount:'18.40',currency:'EUR',...overrides},who);return view(id,who);
 }
+
+test('a saturated database pool expires cancelled backup checkouts',async context=>{
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ assert.ok((pool.options.connectionTimeoutMillis??0)>0);
+ const saturated=new Pool({...pool.options,max:1,connectionTimeoutMillis:250});
+ const occupied=await saturated.connect();
+ let pending=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+   if(args.length||pending===2)return Reflect.apply(realConnect,undefined,args);
+   pending++;
+   return saturated.connect();
+ });
+ const controllers=[new AbortController(),new AbortController()];
+ const responses=controllers.map((controller,index)=>
+   backupGET(new Request(request('/api/recovery',index===0?'admin':'foreignAdmin'),{signal:controller.signal})));
+ try {
+   for(let attempt=0;pending<2&&attempt<100;attempt++)await delay(10);
+   assert.equal(pending,2);
+   for(const controller of controllers)controller.abort();
+   assert.deepEqual((await Promise.all(responses)).map(response=>response.status),[408,408]);
+   assert.equal((await backupGET(request('/api/recovery','admin'))).status,503);
+   for(let attempt=0;saturated.waitingCount>0&&attempt<100;attempt++)await delay(10);
+   assert.equal(saturated.waitingCount,0);
+   const next=await backupGET(request('/api/recovery','foreignAdmin'));
+   assert.equal(next.status,200);
+   await next.body?.cancel();
+ } finally {
+   for(const controller of controllers)controller.abort();
+   connect.mock.restore();
+   occupied.release();
+   await saturated.end();
+   await Promise.allSettled(responses);
+ }
+});
+test('stalled backup transaction I/O frees both slots at the staging deadline',{timeout:5000},async context=>{
+ const pool=getPool(), realConnect=pool.connect.bind(pool);
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const seen:string[]=[];
+ let stages=0;
+ const deadline=context.mock.method(AbortSignal,'timeout',(ms:number)=>realTimeout(ms===30_000?250:ms));
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length||stages===2)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const query=client.query.bind(client);
+   let stallRollback=false;
+   context.mock.method(client,'query',(text:unknown,...args:unknown[])=>{
+    if(text==='SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'&&stages<2){
+     if(stages++===0){
+      seen.push('staging isolation');
+      return new Promise(()=>{});
+     }
+     stallRollback=true;
+     return Promise.reject(new Error('Fixture read failed.'));
+    }
+    if(stallRollback&&text==='ROLLBACK'){
+     seen.push(text as string);
+     return new Promise(()=>{});
+    }
+    return Reflect.apply(query,undefined,[text,...args]);
+   });
+   return client;
+  });
+ });
+ const stalled=await Promise.all([backupGET(request('/api/recovery','admin')),backupGET(request('/api/recovery','foreignAdmin'))]);
+ assert.deepEqual(stalled.map(response=>response.status),[503,503]);
+ assert.deepEqual(seen.sort(),['ROLLBACK','staging isolation']);
+ connect.mock.restore();
+ deadline.mock.restore();
+ const next=await backupGET(request('/api/recovery','foreignAdmin'));
+ assert.equal(next.status,200);
+ assert.equal((await next.json()).companyId,second);
+});
 async function uploadBytes(id:string,line:string,bytes:Buffer,mime:string,filename:string,who='owner',extra:Record<string,string>={}){
  const version=(await view(id,who==='peer'?'owner':who)).report.version;
  const req=new Request(`${origin}/api/claims/${id}/receipts?lineId=${line}`,{method:'POST',headers:{Origin:origin,cookie:people[who].cookie,'x-claim-company':people[who].company,'x-claim-version':String(version),'x-claim-filename':encodeURIComponent(filename),'content-type':mime,...extra},body:new Uint8Array(bytes)});
@@ -63,6 +139,201 @@ before(async()=>{
 });
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
 after(async()=>{await getPool().end();});
+
+test('another app process shares backup limits and admits an unrelated company',async()=>{
+ const crossCompanyMembership=randomUUID();
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+   [crossCompanyMembership,second,people.admin.userId]);
+ const first=await backupGET(request('/api/recovery','admin'));
+ assert.equal(first.status,200);
+ try{
+  const cases=[
+   [people.adminPeer,company],
+   [people.admin,second],
+   [people.foreignAdmin,second],
+  ].map(([person,tenant])=>({cookie:(person as Person).cookie,tenant}));
+  const runner=`
+   import {GET} from './app/api/recovery/route.ts';
+   import {getPool} from './db/client.ts';
+   const results=[];
+   try {
+    for(const {cookie,tenant} of JSON.parse(process.env.CLAIM_BACKUP_TEST_CASES)){
+     const response=await GET(new Request('http://127.0.0.1:3000/api/recovery',{
+      headers:{Cookie:cookie,'x-claim-company':tenant,Origin:'http://127.0.0.1:3000'},
+     }));
+     const record=await response.json();
+     results.push([response.status,record.companyId??null]);
+    }
+    console.log(JSON.stringify(results));
+   } finally { await getPool().end(); }
+  `;
+  const {stdout}=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',runner],{
+   env:{...process.env,CLAIM_BACKUP_TEST_CASES:JSON.stringify(cases)},timeout:12_000,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()),[[503,null],[503,null],[200,second]]);
+ }finally{
+  await first.body?.cancel();
+  await query('DELETE FROM memberships WHERE id=$1',[crossCompanyMembership]);
+ }
+});
+
+test('cancelling after a reservation commit releases its slot without the commit acknowledgement',async context=>{
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const controller=new AbortController();
+ const committed=Promise.withResolvers<void>(),acknowledge=Promise.withResolvers<void>();
+ let holdNext=true;
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length||!holdNext)return Reflect.apply(connect,undefined,args);
+  holdNext=false;
+  return connect().then(client=>{
+   const query=client.query.bind(client);
+   context.mock.method(client,'query',async (statement:unknown,...args:unknown[])=>{
+    const response=await Reflect.apply(query,undefined,[statement,...args]);
+    if(statement==='COMMIT'){
+     committed.resolve();
+     await acknowledge.promise;
+    }
+    return response;
+   });
+   return client;
+  });
+ });
+ const cancelled=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+ try{
+  await Promise.race([committed.promise,cancelled.then(()=>assert.fail('Expected the lease COMMIT to remain unacknowledged'))]);
+  controller.abort();
+  await result(await cancelled,408);
+  const next=await backupGET(request('/api/recovery','adminPeer'));
+  assert.equal(next.status,200);
+  await next.body?.cancel();
+ }finally{
+  intercepted.mock.restore();
+  controller.abort();
+  acknowledge.resolve();
+  await Promise.allSettled([cancelled]);
+ }
+});
+
+test('cancelling both queued staging checkouts releases committed backup leases',async context=>{
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const waitingPool=new Pool({...pool.options,max:1,connectionTimeoutMillis:500});
+ const occupied=await waitingPool.connect();
+ const requests=new AsyncLocalStorage<{checkouts:number}>();
+ const queued=Promise.withResolvers<void>();
+ let waiting=0;
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  const state=requests.getStore();
+  if(args.length||!state||state.checkouts++!==1)return Reflect.apply(connect,undefined,args);
+  const checkout=waitingPool.connect();
+  if(++waiting===2)queued.resolve();
+  return checkout;
+ });
+ const controllers=[new AbortController(),new AbortController()];
+ const actors=['admin','foreignAdmin'];
+ const third=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Independent backup fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+  [randomUUID(),third,people.finance.userId]);
+ const pending=controllers.map((controller,i)=>requests.run({checkouts:0},()=>
+  backupGET(new Request(request('/api/recovery',actors[i]),{signal:controller.signal}))));
+ const independent=()=>backupGET(request('/api/recovery','finance',undefined,{'x-claim-company':third}));
+ try{
+  await Promise.race([queued.promise,Promise.all(pending).then(()=>assert.fail('Both staging checkouts should be pending'))]);
+  assert.equal((await query('SELECT count(*)::int AS leases FROM backup_leases')).rows[0].leases,2);
+  controllers.forEach(controller=>controller.abort());
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[408,408]);
+  const admitted=await independent();
+  assert.equal(admitted.status,200);
+  await admitted.body?.cancel();
+ }finally{
+  intercepted.mock.restore();
+  controllers.forEach(controller=>controller.abort());
+  occupied.release();
+  await waitingPool.end();
+  await Promise.allSettled(pending);
+ }
+});
+
+test('continued reads cannot extend the deadline for a backup download',async context=>{
+ const third=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Download deadline fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+   [randomUUID(),third,people.finance.userId]);
+ const timer=setTimeout;
+ const deadline=context.mock.method(globalThis,'setTimeout',
+   (callback:(...args:unknown[])=>void,milliseconds:number,...args:unknown[])=>
+     timer(callback,milliseconds===120000?550:milliseconds===30000?425:milliseconds,...args));
+ const readers:ReadableStreamDefaultReader<Uint8Array>[]=[];
+ const thirdRequest=()=>backupGET(request('/api/recovery','finance',undefined,{'x-claim-company':third}));
+ try{
+  for(const actor of ['admin','foreignAdmin']){
+   const response=await backupGET(request('/api/recovery',actor));
+   assert.equal(response.status,200);
+   assert.ok(response.body);
+   readers.push(response.body.getReader());
+  }
+  for(const reader of readers)assert.equal((await reader.read()).done,false);
+  await delay(260);
+  for(const reader of readers)assert.equal((await reader.read()).done,false);
+  assert.equal((await thirdRequest()).status,503);
+  await delay(330);
+  for(const reader of readers)await assert.rejects(reader.read(),/backup download timed out/);
+  const admitted=await thirdRequest();
+  assert.equal(admitted.status,200);
+  await admitted.body?.cancel();
+ }finally{
+  deadline.mock.restore();
+  await Promise.allSettled(readers.map(reader=>reader.cancel()));
+ }
+});
+
+test('an aborted backup stops waiting in PostgreSQL before the backup slot reopens',{timeout:18000},async()=>{
+ const lock=await getPool().connect();
+ const independent=await getPool().connect();
+ const controller=new AbortController();
+ let pending:Promise<Response>|undefined;
+ const waitingForReceipts=async ()=>(await independent.query<{pid:number}>(`
+  SELECT pid FROM pg_locks WHERE relation='receipts'::regclass
+    AND mode='AccessShareLock' AND NOT granted
+ `)).rows.map(row=>row.pid);
+ try{
+  await lock.query('BEGIN');
+  await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
+  pending=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+  let waiting:number[]=[];
+  for(let attempt=0;attempt<100&&!waiting.length;attempt++){
+   waiting=await waitingForReceipts();
+   if(!waiting.length)await delay(20);
+  }
+  assert.equal(waiting.length,1);
+  const abandoned=waiting[0];
+  controller.abort();
+  await result(await pending,408);
+  await result(await backupGET(request('/api/recovery','adminPeer')),503);
+  // Hold the table lock until the abandoned database-side statement stops waiting.
+  // Closing the client alone does not prove PostgreSQL released its work.
+  for(let attempt=0;attempt<110&&waiting.includes(abandoned);attempt++){
+   await delay(100);
+   waiting=await waitingForReceipts();
+  }
+  assert.ok(!waiting.includes(abandoned),'PostgreSQL must stop the abandoned receipt query while the table is still locked');
+ }finally{
+  controller.abort();
+  await lock.query('ROLLBACK');
+  lock.release();
+  independent.release();
+  if(pending)await Promise.allSettled([pending]);
+ }
+ const surviving=await result(await backupGET(request('/api/recovery','foreignAdmin')));
+ assert.equal(surviving.companyId,second);
+ for(let retry=0;retry<10;retry++){
+  const backup=await backupGET(request('/api/recovery','admin'));
+  if(backup.status===200){assert.equal((await result(backup)).companyId,company);return;}
+  assert.equal(backup.status,503);
+  await delay(100);
+ }
+ assert.fail('The original company did not recover its backup slot after PostgreSQL stopped the query');
+});
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
  assert.equal(exponent('JPY'),0);assert.equal(exponent('EUR'),2);assert.equal(exponent('BHD'),3);
@@ -557,11 +828,90 @@ test('foreign company, role and object denials preserve tenant boundaries',async
  const batch=(await query('SELECT id FROM export_batches WHERE company_id=$1 ORDER BY version DESC LIMIT 1',[company])).rows[0];assert.ok(batch,'foreign batch denial fixture must include an export');assert.ok([403,404].includes((await exportGET(request(`/api/export?id=${batch.id}&format=csv`,'foreign'))).status));
 });
 
-test('three 9.9 MB receipts are backed up once each and restore under the size limit',async()=>{
+test('an unfinished line with no merchant does not need duplicate expense evidence',async context=>{
+ const id=await create();
+ await add(id,{merchant:'',amount:'19.00'});
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let duplicateReads=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',(sql:unknown,...args:unknown[])=>{
+    if(typeof sql==='string'&&sql.includes('SELECT source.id AS line_id'))duplicateReads++;
+    return Reflect.apply(read,undefined,[sql,...args]);
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ try {
+  const report=await view(id);
+  assert.ok(report.exceptions.some((e:{type:string})=>e.type==='missing_fields'));
+  assert.equal(duplicateReads,0);
+ } finally {connect.mock.restore();}
+});
+
+test('three 9.9 MB receipts are backed up once each and restore under the size limit',async context=>{
  const id=await create(),fixture=await readFile(new URL('fixtures/coffee.png',import.meta.url)),receiptIds:string[]=[];
  for(let i=0;i<3;i++){const viewNow=await add(id,{amount:`${i+1}.00`}),line=viewNow.lines.at(-1)!,source=await sharp(fixture).resize(321+i).jpeg({quality:80}).toBuffer(),large=Buffer.concat([source,Buffer.alloc(9_900_000-source.length)]);const receipt=await result(await uploadBytes(id,line.id,large,'image/jpeg',`large-${i}.jpg`),201);receiptIds.push(receipt.id);}
  const started=performance.now(),backupResponse=await backupGET(request('/api/recovery','admin')),backupBytes=Buffer.from(await backupResponse.arrayBuffer()),backup=JSON.parse(backupBytes.toString('utf8')) as {bytes:{id:string;base64:string}[];tables:{receipts:Record<string,unknown>[]};signature:string};assert.equal(backupResponse.status,200);for(const receiptId of receiptIds){const byteRows=backup.bytes.filter(r=>r.id===receiptId);assert.equal(byteRows.length,1);assert.equal(backup.tables.receipts.some(r=>r.id===receiptId&&'original_base64'in r),false);assert.equal(backupBytes.toString('utf8').split(byteRows[0].base64).length-1,1);}
  const backedUp=performance.now(),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));console.log(`Large receipt backup+restore: ${backupBytes.length} bytes, ${(performance.now()-started).toFixed(0)} ms total; backup ${(backedUp-started).toFixed(0)} ms`);
+
+ const editReport=await create(),numbers=Array.from({length:1400},()=>1e-260);
+ const edit=await add(editReport,{fixtureNumbers:numbers});
+ const editLine=edit.lines[0].id;
+ const {rows:[expanded]}=await query<{bytes:number}>(`SELECT octet_length("values"::text) AS bytes
+   FROM expense_line_edits WHERE line_id=$1`,[editLine]);
+ assert.ok(expanded.bytes>300*1024,'PostgreSQL expands the exponent-form values');
+ const cap=64*1024*1024;
+ let padding=Math.floor((cap-backupBytes.length-64*1024)*3/4);
+ for(let count=0;padding>0;count++){
+  const row=await add(editReport,{amount:`${count+1}.00`}),line=row.lines.at(-1)!;
+  const source=await sharp(fixture).resize(290+count).jpeg().toBuffer();
+  const size=Math.min(9_900_000,padding);
+  if(size<source.length)break;
+  await result(await uploadBytes(editReport,line.id,Buffer.concat([source,Buffer.alloc(size-source.length)]),'image/jpeg',`padding-${count}.jpg`),201);
+  padding-=size;
+ }
+ const nearCapResponse=await backupGET(request('/api/recovery','admin'));
+ if(nearCapResponse.status!==200)assert.fail(await nearCapResponse.text());
+ const nearCapBytes=Buffer.from(await nearCapResponse.arrayBuffer());
+ assert.ok(nearCapBytes.length<cap&&cap-nearCapBytes.length<128*1024);
+ const nearCap=JSON.parse(nearCapBytes.toString('utf8'));
+ const nearCapRestore=await result(await restorePOST(request('/api/recovery','admin',nearCap)));
+ const {rows:[restoredEdit]}=await query<{numbers:number[]}>(`SELECT "values"->'fixtureNumbers' AS numbers
+   FROM expense_line_edits WHERE company_id=$1 AND "values"?'fixtureNumbers'`,[nearCapRestore.companyId]);
+ assert.deepEqual(restoredEdit.numbers,numbers);
+
+ const revisionId=randomUUID();
+ await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,created_by,snapshot,sha256)
+   VALUES($1,$2,$3,1,$4,jsonb_build_object('fixture',repeat('f',$5::integer)),repeat('a',64))`,
+   [revisionId,company,id,people.owner.userId,30*1024*1024]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let oversizedRows=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async(sql:unknown,...args:unknown[])=>{
+    const result=await Reflect.apply(read,undefined,[sql,...args]);
+    if(typeof sql==='string'&&sql.includes('FROM "report_revisions"')&&sql.includes('ctid=$2::tid')){
+     assert.ok(result.rows[0]?.row===null,'PostgreSQL returns no oversized metadata payload');
+     oversizedRows++;
+    }
+    return result;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ try {
+  await result(await backupGET(request('/api/recovery','admin')),413);
+  assert.equal(oversizedRows,1);
+ } finally {
+  connect.mock.restore();
+ }
 });
 
 test('the company receipt allowance includes retained originals and concurrent uploads', async () => {
@@ -839,7 +1189,7 @@ test('an operator can increase receipt capacity without removing frozen evidence
  }
 });
 
-test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async()=>{
+test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async context=>{
  const configuredDatabase=process.env.DATABASE_URL;try{process.env.DATABASE_URL='postgresql://example.invalid/not_safe';await assert.rejects(seedSyntheticCompany(),/Refusing synthetic seed/);}finally{if(configuredDatabase===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=configuredDatabase;}const synthetic=await seedSyntheticCompany(),scaleCompany=synthetic.company,reportIds=synthetic.reportIds,scaleAdmin=synthetic.actors[0],scaleManager=synthetic.actors[1],scaleFinance=synthetic.actors[9];await query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[randomUUID(),scaleCompany,reportIds[1],scaleManager.id,'Synthetic manager review comment.']);
  for(const [key,actor] of [['syntheticAdmin',scaleAdmin],['syntheticManager',scaleManager],['syntheticFinance',scaleFinance],['syntheticFinancePeer',synthetic.actors[10]]] as const)people[key]={id:actor.id,userId:actor.userId,cookie:actor.cookie,company:scaleCompany};
  assert.equal(Number((await query('SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND active',[scaleCompany])).rows[0].n),200);assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND active AND role='finance'",[scaleCompany])).rows[0].n),2);assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND active AND role='manager'",[scaleCompany])).rows[0].n),8);assert.equal(Number((await query('SELECT count(*)::int AS n FROM teams WHERE company_id=$1 AND active',[scaleCompany])).rows[0].n),8);
@@ -851,5 +1201,89 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  const [managerQueue,financeQueue]=await Promise.all([GET(request('/api/claims?page=0&size=100&queue=mine','syntheticManager',undefined,{'x-claim-company':scaleCompany})),GET(request('/api/claims?page=0&size=100&queue=mine','syntheticFinance',undefined,{'x-claim-company':scaleCompany}))]);const managerBody=await result(managerQueue),financeBody=await result(financeQueue);assert.ok(managerBody.reports.length>0);assert.ok(financeBody.reports.length>0);assert.ok(managerBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));assert.ok(financeBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));
  const totalsBody=await result(await GET(request('/api/claims?page=0&size=100','syntheticAdmin',undefined,{'x-claim-company':scaleCompany}))),actualTotals=(await query<{state:string;total_minor:string}>('SELECT r.state,COALESCE(sum(l.company_minor),0)::text AS total_minor FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 GROUP BY r.state ORDER BY r.state',[scaleCompany])).rows;for(const expected of actualTotals)assert.equal(totalsBody.statusTotals.find((entry:{state:string})=>entry.state===expected.state)?.total_minor,expected.total_minor,`status total for ${expected.state}`);
  const adminPrivate=await result(await GET(request('/api/claims?page=0&size=100&q=SECOND-COMPANY-PRIVATE-MARKER','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})));assert.equal(adminPrivate.count,0);const foreignStatus=(await GET(request('/api/claims?page=0','foreignAdmin',undefined,{'x-claim-company':scaleCompany}))).status;assert.equal(foreignStatus,403);
- const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
+ const smallPng=await sharp({create:{width:4,height:4,channels:3,background:'white'}}).png().toBuffer();
+ const originals=Array.from({length:2400},(_,index)=>Buffer.concat([smallPng,Buffer.from(String(index))]));
+ const hashes=originals.map(original=>createHash('sha256').update(original).digest('hex'));
+ await query(`WITH sample_lines AS (
+   SELECT receipt.line_id,receipt.uploaded_by,row_number() OVER (ORDER BY receipt.id) AS ordinal,
+     count(*) OVER () AS size
+   FROM receipts receipt JOIN expense_lines line ON line.company_id=receipt.company_id AND line.id=receipt.line_id
+   WHERE receipt.company_id=$1 AND line.report_id<>$4
+ )
+ INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+ SELECT gen_random_uuid(),$1,line.line_id,'small-fixture-'||fixture.ordinal||'.png','image/png',
+   octet_length(fixture.original),fixture.sha256,fixture.original,line.uploaded_by
+ FROM unnest($2::bytea[],$3::text[]) WITH ORDINALITY AS fixture(original,sha256,ordinal)
+ JOIN sample_lines line ON line.ordinal=1+(fixture.ordinal-1)%line.size`,
+ [scaleCompany,originals,hashes,reportIds[0]]);
+ const {rows:[staleLine]}=await query<{id:string}>('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 LIMIT 1',
+   [scaleCompany,reportIds[0]]);
+ const staleDecision=randomUUID();
+ await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
+   VALUES($1,$2,$3,'missing_receipt',$4,'Fictional superseded evidence',$5)`,
+ [staleDecision,scaleCompany,staleLine.id,'0'.repeat(64),scaleAdmin.id]);
+ const {rows:[sourceLine]}=await query(`SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2
+   AND removed_at IS NULL AND normalized_merchant<>'' AND expense_date IS NOT NULL AND company_minor IS NOT NULL ORDER BY id LIMIT 1`,[scaleCompany,reportIds[0]]);
+ assert.ok(sourceLine);
+ await query(`INSERT INTO expense_lines (id,company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,
+    original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,entered_by)
+   SELECT gen_random_uuid(),company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,
+    original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,entered_by
+   FROM expense_lines CROSS JOIN generate_series(1,140) WHERE id=$1`,[sourceLine.id]);
+ const {rows:matchIds}=await query(`SELECT l.id FROM expense_lines l JOIN expense_reports r ON r.company_id=l.company_id AND r.id=l.report_id
+   WHERE l.company_id=$1 AND l.id<>$2 AND l.normalized_merchant=$3 AND l.expense_date=$4 AND l.company_minor=$5
+     AND r.owner_id=(SELECT owner_id FROM expense_reports WHERE company_id=$1 AND id=$6) AND l.removed_at IS NULL ORDER BY l.id`,
+   [scaleCompany,sourceLine.id,sourceLine.normalized_merchant,sourceLine.expense_date,sourceLine.company_minor,reportIds[0]]);
+ assert.ok(matchIds.length>128);
+ const {rows:receiptEvidence}=await query('SELECT id,sha256 FROM receipts WHERE company_id=$1 AND line_id=$2 ORDER BY created_at',[scaleCompany,sourceLine.id]);
+ const {rows:[policy]}=await query('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[scaleCompany]);
+ const decisionId=randomUUID(),reason='Fictional finance confirmation for a repeated expense';
+ const evidence=createHash('sha256').update(JSON.stringify({
+   line:sourceLine,receipts:receiptEvidence.map(row=>[row.id,row.sha256]),policy,details:matchIds,
+ })).digest('hex');
+ await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
+   VALUES($1,$2,$3,'possible_duplicate',$4,$5,$6)`,[decisionId,scaleCompany,sourceLine.id,evidence,reason,scaleAdmin.id]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let metadataFetches=0,statements=0;
+ const byteFetches:number[]=[];
+ const evidencePageSizes:number[]=[];
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const query=client.query.bind(client);
+   const release=client.release.bind(client);
+   const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
+    if(typeof text==='string'&&text.endsWith('FROM backup_rows'))metadataFetches++;
+    statements++;
+    await delay(12);
+    const result=await Reflect.apply(query,undefined,[text,...args]);
+    if(typeof text==='string'&&text.endsWith('FROM claim_related_evidence'))evidencePageSizes.push(result.rows.length);
+    if(typeof text==='string'&&text.startsWith('SELECT id,original FROM receipts')){
+     byteFetches.push(result.rows.reduce((sum:number,row:{original:Buffer})=>sum+row.original.length,0));
+    }
+    return result;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{
+    delayed.mock.restore();
+    release(error);
+   });
+   return client;
+  });
+ });
+ const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
+ connect.mock.restore();
+ assert.ok(metadataFetches>0&&metadataFetches<300,`expected bounded metadata fetches, saw ${metadataFetches}`);
+ assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
+ assert.ok(byteFetches.length>1&&byteFetches.length<60);
+ assert.ok(byteFetches.every(bytes=>bytes<=10_000_000));
+ assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
+ assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
+ assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
+   JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
+   WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);
+ const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
+ assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
+ console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
 });
