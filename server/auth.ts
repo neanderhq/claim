@@ -16,7 +16,7 @@ const identityProvider='neander-identity';
 const sessionCookie='claim-session';
 const sessionSeconds=60*60*24*7;
 const tokenAge=60*60*1000;
-type Profile={id:string;name:string;email:string;email_verified:boolean;uid:string|null;legacy_password:string|null};
+type Profile={id:string;name:string;email:string;email_verified:boolean;uid:string|null;legacy_password:string|null;password_version:string|null};
 const digest=(value:string)=>createHash('sha256').update(value).digest('base64url');
 const wireUser=(p:Pick<Profile,'id'|'name'|'email'|'email_verified'>)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
 // Keep public identity requests from queuing for shared database connections.
@@ -192,7 +192,8 @@ function redirectPath(value:unknown,fallback:string) {
 }
 
 async function profile(email:string, client?:PoolClient):Promise<Profile|undefined>{
-  const sql=`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,l.password AS legacy_password
+  const sql=`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,l.password AS legacy_password,
+     (SELECT value FROM auth_verification WHERE identifier='password-version:'||u.id) AS password_version
      FROM auth_user u
      LEFT JOIN auth_account n ON n.user_id=u.id AND n.provider_id=$2
      LEFT JOIN auth_account l ON l.user_id=u.id AND l.provider_id='credential'
@@ -564,14 +565,16 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if(!existing)throw failedCredentials();
       if(!existing.uid&&(!existing.legacy_password||!await verifyPassword({hash:existing.legacy_password,password})))
         throw failedCredentials();
+      const recovery=recoveryIdentifier(existing.id);
+      if(existing.uid&&(await query('SELECT id FROM auth_verification WHERE identifier=$1',[recovery])).rowCount)
+        throw failedCredentials();
+      const nativeClaims=existing.uid ? await passwordSignIn(email,password) : undefined;
       const signIn=async (client:PoolClient)=>{
-        const recovery=recoveryIdentifier(existing.id);
-        if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recovery])).rowCount)
-          throw failedCredentials();
         await lockIdentity(client,email,!existing.uid);
         let p=await profile(email,client);
-        if(!p)throw failedCredentials();
-        if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(p.id)])).rowCount)throw failedCredentials();
+        if(p?.id!==existing.id||p.uid!==existing.uid||p.password_version!==existing.password_version)
+          throw failedCredentials();
+        if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recovery])).rowCount)throw failedCredentials();
         if(!p.uid) {
           if(existing.uid||p.id!==existing.id||p.legacy_password!==existing.legacy_password)throw failedCredentials();
           const remote=await nativeUser(email);
@@ -582,9 +585,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
           await linkProfile(client,p.id,claims.uid);
           p={...p,uid:claims.uid,legacy_password:null};
         } else {
-          const claims=await passwordSignIn(email,password);
-          if(claims.uid!==p.uid)throw failedCredentials();
-          if(claims.email_verified&&!p.email_verified) {
+          if(nativeClaims?.uid!==p.uid)throw failedCredentials();
+          if(nativeClaims.email_verified&&!p.email_verified) {
             await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
             p.email_verified=true;
           }
@@ -653,11 +655,12 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
   if(action==='send-verification-email') {
     const next=redirectPath(body.callbackURL,'/account');
     if(validEmail(body.email)!==session.user.email.toLowerCase())throw new HttpError(403,'Request verification for your own email address.');
-    await transaction(async client=>{
-      await lockActiveSession(client,session);
+    if(session.user.emailVerified)return Response.json({success:true});
+    await retryIdentityLock(()=>transaction(async client=>{
+      await lockActiveSession(client,session,false);
       const p=await profile(session.user.email.toLowerCase(),client);
       if(p&&!p.email_verified)await issueLink(client,p,'verify-email',next);
-    });
+    }));
     return Response.json({success:true});
   }
   if(action==='sign-out'||action==='revoke-session') {

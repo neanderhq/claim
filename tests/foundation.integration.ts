@@ -370,6 +370,56 @@ test('a slow reset lookup leaves verification and workspace reads available',asy
   assert.equal((await reset).status,200);
 });
 
+test('two slow managed provider checks leave an independent sign-in slot',async context=>{
+  const held=['managed-provider-wait-one@example.test','managed-provider-wait-two@example.test'];
+  for(const email of held)await signup(email);
+  const independent='managed-provider-available@example.test';
+  await signup(independent);
+  const entered=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  const received=new Set<string>();
+  const fetchRequest=globalThis.fetch;
+  context.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,options?:RequestInit)=>{
+    if(String(url).includes('/accounts:signInWithPassword')&&typeof options?.body==='string'){
+      const {email}=JSON.parse(options.body);
+      if(held.includes(email)){
+        received.add(email);
+        if(received.size===held.length)entered.resolve();
+        await resume.promise;
+      }
+    }
+    return fetchRequest(url,options);
+  });
+  const pending=held.map(email=>auth('sign-in/email',{email,password}));
+  try{
+    await Promise.race([entered.promise,Promise.all(pending).then(()=>assert.fail('Both provider checks should be held'))]);
+    const deadline=delay(1_200,undefined,{ref:false}).then(()=>assert.fail('The independent sign-in waited for a provider check'));
+    const unrelated=await Promise.race([auth('sign-in/email',{email:independent,password}),deadline]);
+    assert.equal(unrelated.status,200);
+  }finally{resume.resolve();}
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[200,200]);
+});
+
+test('verification leaves shared connections available while its mailbox lock is held',async()=>{
+  const email='verifywhile-mailbox-locked@example.test';
+  const cookie=await signup(email);
+  await query('UPDATE auth_user SET email_verified=false WHERE email=$1',[email]);
+  const independent=await signup('workspace-while-verification-waits@example.test');
+  const pending:Promise<Response>[]=[];
+  try{
+    await transaction(async client=>{
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      pending.push(...Array.from({length:6},()=>auth('send-verification-email',{email},cookie)));
+      await delay(150);
+      const deadline=delay(1_200,undefined,{ref:false}).then(()=>assert.fail('Workspace waited for verification to release connections'));
+      assert.equal((await Promise.race([me(request('/api/me',undefined,independent)),deadline])).status,200);
+    });
+  }finally{
+    const responses=await Promise.all(pending);
+    assert.ok(responses.every(response=>[200,429].includes(response.status)));
+    assert.ok(responses.some(response=>response.status===200));
+  }
+});
+
 test('a verified mailbox reset can wait for an unsuccessful sign-in for the same address',async context=>{
   const email='reset-waits-for-sign-in@example.test';
   const cookie=await signup(email);
