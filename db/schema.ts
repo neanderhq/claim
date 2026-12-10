@@ -19,6 +19,12 @@ export const deliveryJobs = pgTable('delivery_jobs', { id: uuid('id').primaryKey
 export const deliveryAttempts = pgTable('delivery_attempts', { id: uuid('id').primaryKey(), jobId: uuid('job_id').notNull().references(() => deliveryJobs.id), status: text('status').notNull(), detail: text('detail').notNull(), createdAt: time('created_at') });
 export const audit = pgTable('foundation_audit', { id: uuid('id').primaryKey(), companyId: uuid('company_id').notNull().references(() => companies.id), actorId: text('actor_id').notNull().references(() => user.id), action: text('action').notNull(), target: text('target').notNull(), createdAt: time('created_at') });
 export const requestLimits = pgTable('request_limits', { key: text('key').primaryKey(), count: integer('count').notNull(), expiresAt: time('expires_at') });
+export const backupLeases = pgTable('backup_leases', {
+ id: uuid('id').primaryKey(),
+ companyId: uuid('company_id').notNull().unique(),
+ userId: text('user_id').notNull().unique(),
+ expiresAt: timestamp('expires_at', { withTimezone:true }).notNull(),
+});
 
 // Legacy encrypted outbox retained for explicit upgrade; dispatch reads delivery_jobs only.
 export const outbox = pgTable('email_outbox', { id: uuid('id').primaryKey(), companyId: uuid('company_id').references(() => companies.id), encryptedMessage: text('encrypted_message').notNull(), attempts: integer('attempts').notNull().default(0), availableAt: time('available_at'), leasedUntil: timestamp('leased_until', { withTimezone: true }), sentAt: timestamp('sent_at', { withTimezone: true }), lastError: text('last_error'), createdAt: time('created_at') });

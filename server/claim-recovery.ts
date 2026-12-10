@@ -21,6 +21,7 @@ const backupIdleMs=30_000;
 const backupDownloadMs=120_000;
 const backupStagingMs=30_000;
 const backupStatementMs=10_000;
+const backupLeaseMs=backupStagingMs+backupDownloadMs+backupStatementMs;
 const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
 const maxReceiptBatchBytes=10_000_000;
@@ -28,8 +29,6 @@ const maxReceiptBatchRows=128;
 // Line edits retain a request body capped at 16 KB. PostgreSQL can expand each
 // exponent-form number into hundreds of decimal characters before transmission.
 const expandedEditRowBytes=1024*1024;
-const activeBackupOwners=new Map<string,string>();
-
 function backupTooLarge(){
  return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
 }
@@ -196,23 +195,30 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  return chunks;
 }
 
-export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSlot:()=>void,idleMs=backupIdleMs){
+export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSlot:()=>void|Promise<void>,idleMs=backupIdleMs){
  chunks.reverse();
  let finished=false;
+ let cancelled=false;
+ let releasing:void|Promise<void>;
  let current='';
  let offset=0;
  let abort:()=>void;
  let idleTimer:ReturnType<typeof setTimeout>|undefined;
  let downloadTimer:ReturnType<typeof setTimeout>|undefined;
  function release(){
-  if(finished)return;
+  if(finished)return releasing;
   finished=true;
   clearTimeout(idleTimer);
   clearTimeout(downloadTimer);
   chunks.length=0;
   current='';
   signal.removeEventListener('abort',abort);
-  releaseSlot();
+  releasing=releaseSlot();
+  return releasing;
+ }
+ async function finish(controller:ReadableStreamDefaultController<Uint8Array>){
+  await release();
+  if(!cancelled)controller.close();
  }
  function resetIdleDeadline(controller:ReadableStreamDefaultController<Uint8Array>){
   clearTimeout(idleTimer);
@@ -234,9 +240,9 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
      },backupDownloadMs);
     }
    },
-   pull(controller){
+   async pull(controller){
     while(!current&&chunks.length){current=chunks.pop()??'';offset=0;}
-    if(!current){controller.close();release();return;}
+    if(!current)return finish(controller);
     let end=Math.min(current.length,offset+backupChunkCharacters);
     if(end<current.length){
      const last=current.charCodeAt(end-1);
@@ -247,28 +253,51 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
     offset=end;
     if(offset===current.length)current='';
     if(current||chunks.length)resetIdleDeadline(controller);
-    else {controller.close();release();}
+    else await finish(controller);
    },
-   cancel:release
+   cancel(){
+    cancelled=true;
+    return release();
+   }
  });
+}
+
+async function reserveBackup(id:string,a:Actor,signal:AbortSignal) {
+ return transaction(async c=>{
+  // All instances share this transaction lock. The lease survives the staging
+  // commit and needs no database connection while the client reads the download.
+  await c.query("SET LOCAL statement_timeout = '2s'");
+  await c.query("SELECT pg_advisory_xact_lock(hashtext('claim-backup-admission'))");
+  await c.query('DELETE FROM backup_leases WHERE expires_at<=now()');
+  const lease=await c.query(`
+   INSERT INTO backup_leases (id,company_id,user_id,expires_at)
+   SELECT $1,$2,$3,clock_timestamp()+$4::int*interval '1 millisecond'
+   WHERE (SELECT count(*) FROM backup_leases)<$5
+   ON CONFLICT DO NOTHING
+  `,[id,a.company_id,a.user_id,backupLeaseMs,maxConcurrentBackups]);
+  return lease.rowCount===1;
+ },signal);
+}
+
+async function releaseBackup(id:string) {
+ try {
+  await transaction(c=>c.query('DELETE FROM backup_leases WHERE id=$1',[id]),AbortSignal.timeout(2_000));
+ } catch {
+  // An instance crash or database outage is recovered by the lease expiry.
+ }
 }
 
 export async function backupCompany(request:Request){
  const a=await actor(request,['admin']);
- if(activeBackupOwners.size>=maxConcurrentBackups||activeBackupOwners.has(a.company_id)||
-    [...activeBackupOwners.values()].includes(a.user_id))
-  throw new HttpError(503,'Company backups are busy. Try again shortly.');
- activeBackupOwners.set(a.company_id,a.user_id);
- let released=false;
- function release(){
-  if(released)return;
-  released=true;
-  activeBackupOwners.delete(a.company_id);
- }
+ const leaseId=randomUUID();
+ const release=()=>releaseBackup(leaseId);
  const deadline=AbortSignal.timeout(backupStagingMs);
  const stagingSignal=AbortSignal.any([request.signal,deadline]);
+ let reserved=false;
  let cancelledDuringCollection=false;
  try{
+  reserved=await reserveBackup(leaseId,a,stagingSignal);
+  if(!reserved)throw new HttpError(503,'Company backups are busy. Try again shortly.');
   const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal,()=>{cancelledDuringCollection=true;}),stagingSignal);
   const body=streamCompanyBackup(chunks,request.signal,release);
   return new Response(body,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
@@ -276,7 +305,7 @@ export async function backupCompany(request:Request){
   if(cancelledDuringCollection){
    // Let this transaction's statement expire without sending a process-ID cancellation.
    setTimeout(release,backupStatementMs).unref();
-  }else release();
+  }else if(reserved)await release();
   if(request.signal.aborted)throw new HttpError(408,'The backup request was cancelled.');
   if(error instanceof BackupCheckoutUnavailable)throw new HttpError(503,'Company backups are busy. Try again shortly.');
   if(deadline.aborted||(error as {code?:string})?.code==='57014')throw new HttpError(503,'Backup preparation timed out. Try again shortly.');

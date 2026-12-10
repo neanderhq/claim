@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -80,16 +82,23 @@ test('stalled backup transaction I/O frees both slots at the staging deadline',{
  const pool=getPool(), realConnect=pool.connect.bind(pool);
  const realTimeout=AbortSignal.timeout.bind(AbortSignal);
  const seen:string[]=[];
- let claimed=0;
+ let stages=0;
  const deadline=context.mock.method(AbortSignal,'timeout',(ms:number)=>realTimeout(ms===30_000?250:ms));
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
-  if(args.length||claimed===2)return Reflect.apply(realConnect,undefined,args);
-  const stage=claimed++;
+  if(args.length||stages===2)return Reflect.apply(realConnect,undefined,args);
   return realConnect().then(client=>{
    const query=client.query.bind(client);
+   let stallRollback=false;
    context.mock.method(client,'query',(text:unknown,...args:unknown[])=>{
-    if(stage===1&&text==='SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')return Promise.reject(new Error('Fixture read failed.'));
-    if(text===(stage===0?'BEGIN':'ROLLBACK')){
+    if(text==='SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'&&stages<2){
+     if(stages++===0){
+      seen.push('staging isolation');
+      return new Promise(()=>{});
+     }
+     stallRollback=true;
+     return Promise.reject(new Error('Fixture read failed.'));
+    }
+    if(stallRollback&&text==='ROLLBACK'){
      seen.push(text as string);
      return new Promise(()=>{});
     }
@@ -100,7 +109,7 @@ test('stalled backup transaction I/O frees both slots at the staging deadline',{
  });
  const stalled=await Promise.all([backupGET(request('/api/recovery','admin')),backupGET(request('/api/recovery','foreignAdmin'))]);
  assert.deepEqual(stalled.map(response=>response.status),[503,503]);
- assert.deepEqual(seen.sort(),['BEGIN','ROLLBACK']);
+ assert.deepEqual(seen.sort(),['ROLLBACK','staging isolation']);
  connect.mock.restore();
  deadline.mock.restore();
  const next=await backupGET(request('/api/recovery','foreignAdmin'));
@@ -130,17 +139,37 @@ before(async()=>{
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
 after(async()=>{await getPool().end();});
 
-test('an open download leaves a backup slot for another company',async()=>{
+test('another app process shares backup limits and admits an unrelated company',async()=>{
  const crossCompanyMembership=randomUUID();
  await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
    [crossCompanyMembership,second,people.admin.userId]);
  const first=await backupGET(request('/api/recovery','admin'));
  assert.equal(first.status,200);
  try{
-  await result(await backupGET(request('/api/recovery','adminPeer')),503);
-  await result(await backupGET(request('/api/recovery','admin',undefined,{'x-claim-company':second})),503);
-  const independent=await result(await backupGET(request('/api/recovery','foreignAdmin')));
-  assert.equal(independent.companyId,second);
+  const cases=[
+   [people.adminPeer,company],
+   [people.admin,second],
+   [people.foreignAdmin,second],
+  ].map(([person,tenant])=>({cookie:(person as Person).cookie,tenant}));
+  const runner=`
+   import {GET} from './app/api/recovery/route.ts';
+   import {getPool} from './db/client.ts';
+   const results=[];
+   try {
+    for(const {cookie,tenant} of JSON.parse(process.env.CLAIM_BACKUP_TEST_CASES)){
+     const response=await GET(new Request('http://127.0.0.1:3000/api/recovery',{
+      headers:{Cookie:cookie,'x-claim-company':tenant,Origin:'http://127.0.0.1:3000'},
+     }));
+     const record=await response.json();
+     results.push([response.status,record.companyId??null]);
+    }
+    console.log(JSON.stringify(results));
+   } finally { await getPool().end(); }
+  `;
+  const {stdout}=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',runner],{
+   env:{...process.env,CLAIM_BACKUP_TEST_CASES:JSON.stringify(cases)},timeout:12_000,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()),[[503,null],[503,null],[200,second]]);
  }finally{
   await first.body?.cancel();
   await query('DELETE FROM memberships WHERE id=$1',[crossCompanyMembership]);
