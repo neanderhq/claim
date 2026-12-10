@@ -297,24 +297,27 @@ for(const action of ['change-password','reset-password'] as const) {
   });
 }
 
-test('invitation acceptance rejects a session when password recovery starts after authentication',async context=>{
+for(const action of ['reset-password','change-password'] as const) {
+ test(`invitation acceptance rejects a session when ${action} starts after authentication`,async context=>{
   await query('DELETE FROM request_limits');
-  const email='invitation-during-recovery@example.test';
+  const email=`invitation-during-${action}@example.test`;
   const recipient=await signup(email);
-  const admin=await signup('inviter-during-recovery@example.test');
+  const current=action==='change-password'?await signin(email):undefined;
+  const admin=await signup(`inviter-during-${action}@example.test`);
   const company=await createCompany(admin,'Pending recovery invitation');
   await mutate(admin,company,{action:'invite',email,role:'employee'});
   const invite=new URL((await queued(email,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
   assert.ok(invite);
-  const {token}=await requestReset(email);
+  const reset=action==='reset-password'?await requestReset(email):undefined;
   const account=(await query<{id:string;uid:string}>(`SELECT u.id,a.account_id AS uid FROM auth_user u
     JOIN auth_account a ON a.user_id=u.id AND a.provider_id='neander-identity' WHERE u.email=$1`,[email])).rows[0];
   const provider=tenantAuth(), find=provider.getUser.bind(provider), updatePassword=provider.updateUser.bind(provider);
   const authenticated=Promise.withResolvers<void>(),allowSession=Promise.withResolvers<void>();
   const providerStarted=Promise.withResolvers<void>(),allowUpdate=Promise.withResolvers<void>();
+  let held=false;
   context.mock.method(provider,'getUser',async (uid:string)=>{
     const result=await find(uid);
-    if(uid===account.uid){authenticated.resolve();await allowSession.promise;}
+    if(uid===account.uid&&!held){held=true;authenticated.resolve();await allowSession.promise;}
     return result;
   });
   context.mock.method(provider,'updateUser',async (...args:Parameters<typeof provider.updateUser>)=>{
@@ -325,18 +328,23 @@ test('invitation acceptance rejects a session when password recovery starts afte
   let resetting:Promise<Response>|undefined;
   try {
     await Promise.race([authenticated.promise,accepting]);
-    resetting=auth('reset-password',{token,newPassword:randomUUID()});
+    const newPassword=randomUUID();
+    resetting=reset?auth('reset-password',{token:reset.token,newPassword})
+      :auth('change-password',{currentPassword:password,newPassword},current);
     await Promise.race([providerStarted.promise,resetting]);
     allowSession.resolve();
     assert.equal((await accepting).status,401);
     assert.equal((await query('SELECT 1 FROM memberships WHERE company_id=$1 AND user_id=$2',[company,account.id])).rowCount,0);
+    const tokenHash=createHash('sha256').update(invite).digest('hex');
+    assert.equal((await query('SELECT accepted_at FROM invitations WHERE token_hash=$1',[tokenHash])).rows[0].accepted_at,null);
   } finally {
     allowSession.resolve();
     allowUpdate.resolve();
     await Promise.allSettled([accepting,resetting]);
   }
   assert.equal((await resetting)?.status,200);
-});
+ });
+}
 
 test('a reset link and its pending email survive a deferred enrollment',async t=>{
   await clearOutbox();

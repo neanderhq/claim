@@ -287,6 +287,7 @@ async function lockActiveSession(client:PoolClient,session:NonNullable<Awaited<R
   if(!active.rowCount)throw new HttpError(401,'Sign in to continue.');
 }
 export async function requireVerifiedSession(client:PoolClient,session:NonNullable<Awaited<ReturnType<typeof getSession>>>) {
+  if(!await reservePasswordMutation(client,session.user.email))throw new HttpError(401,'Sign in to continue.');
   await lockActiveSession(client,session);
   if(!session.user.emailVerified)throw new HttpError(403,'Verify your email before accepting this invitation.');
 }
