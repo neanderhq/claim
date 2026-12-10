@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { transaction, connection } from './transaction';
 import { appOrigin } from './config';
-export type Message = { to: string; subject: string; text: string; accountId?: string; expiresAt?: number; resetIdentifier?: string; verification?: boolean; enrollmentIdentifier?: string; enrollmentInvitationId?: string; templateOrigin?: string };
+export type Message = {
+  to: string; subject: string; text: string; accountId?: string; expiresAt?: number;
+  resetIdentifier?: string; verification?: boolean; enrollmentIdentifier?: string;
+  enrollmentInvitationId?: string; templateOrigin?: string;
+  report?: { id: string; recipientId: string; approvalId?: string; role?: 'finance' };
+};
 function key() {
   const value = process.env.EMAIL_OUTBOX_KEY;
   if (!value || value.length < 32) throw new Error('EMAIL_OUTBOX_KEY must contain at least 32 characters');

@@ -52,7 +52,7 @@ test('report links stay on Claim and long user copy remains text', () => {
 });
 
 test('reminder headings follow the actual due state without losing the title or action', () => {
-  for (const [status,heading] of [['due today','is due today'],['9 days overdue','is overdue'],['due in 7 days','is nearing its due date']]) {
+  for (const [status,heading] of [['due today','is due today'],['9 days overdue','is overdue'],['due in 7 days','has a due date']]) {
     const text = `Your Claim report “Travel is due today” is ${status}. Sign in to review it: ${reportUrl}`;
     const result = renderEmail({kind:'reminder',templateOrigin:'https://claim.example',subject:'Your report',text});
     assert.ok(result.html.includes(`A Claim report ${heading}</h1>`));
