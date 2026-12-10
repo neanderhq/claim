@@ -7,9 +7,9 @@ export function POST(request: Request) { return handle(async () => {
   const body = await jsonBody(request);
   const path = new URL(request.url).pathname;
   const action = path.replace('/api/auth/','');
-  if (action === 'complete-sign-up') return authPost(request,action,body);
+  if (action === 'sign-up/email' || action === 'complete-sign-up') return authPost(request,action,body);
   const email=typeof body.email==='string'?body.email.trim().toLowerCase().slice(0,254):'';
   await limit(`auth:${path}`,400);
-  await limit(`auth:${path}:${email}`,path.endsWith('/request-password-reset')?3:path.endsWith('/sign-in/email')||path.endsWith('/sign-up/email')?5:40);
+  await limit(`auth:${path}:${email}`,path.endsWith('/request-password-reset')?3:path.endsWith('/sign-in/email')?5:40);
   return authPost(request,action,body);
 }); }

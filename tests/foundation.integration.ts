@@ -604,6 +604,16 @@ test('deferred enrollment keeps password reset and invitation delivery available
     const invitation=await queued(inviteEmail,'Your invitation');
     const callbackURL=invitation.text.split(' ').at(-1)!;
     assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,503);
+    const publicBudget='auth:/api/auth/sign-up/email';
+    async function exhaust(key:string,count:number) {
+      const hash=createHash('sha256').update(key).digest('hex');
+      await query(`INSERT INTO request_limits (key,count,expires_at) VALUES ($1,$2,now()+interval '1 minute')
+        ON CONFLICT (key) DO UPDATE SET count=excluded.count,expires_at=excluded.expires_at`,[hash,count]);
+    }
+    await exhaust(`${publicBudget}:${inviteEmail}`,5);
+    assert.equal((await auth('sign-up/email',{email:inviteEmail})).status,429);
+    await exhaust(publicBudget,400);
+    assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,429);
     const invitee=await auth('sign-up/email',{email:inviteEmail,callbackURL});
     assert.equal(invitee.status,200);
     assert.equal(cookies(invitee),'');
@@ -614,7 +624,9 @@ test('deferred enrollment keeps password reset and invitation delivery available
       await runManagedTick();
       const recipients=aws.emailRequests.flatMap(request=>request.recipients);
       assert.ok(recipients.includes(ownerEmail),'The managed tick sends the password reset despite older enrollments');
-      assert.ok(recipients.includes(inviteEmail),'The managed tick sends the invitation despite older enrollments');
+      const mail=aws.emailRequests.filter(request=>request.recipients.includes(inviteEmail)).map(request=>JSON.parse(request.body).subject);
+      assert.ok(mail.includes('Your invitation · Claim'),'The managed tick sends the invitation despite older enrollments');
+      assert.ok(mail.includes('Verify your email · Claim'),'The managed tick sends the invitee enrollment separately');
     });
   } finally {
     await clearOutbox();

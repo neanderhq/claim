@@ -111,12 +111,12 @@ async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-
   if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},undefined,client);
   else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},undefined,client);
 }
-async function activeEnrollmentInvitation(client:PoolClient,email:string,next:string) {
+async function activeEnrollmentInvitation(email:string,next:string) {
   const destination=new URL(next,appOrigin());
   const token=destination.searchParams.get('token');
   if(destination.pathname!=='/invitation'||!token||!/^[a-f0-9]{64}$/.test(token))return false;
   const hash=createHash('sha256').update(token).digest('hex');
-  const result=await client.query(`
+  const result=await query(`
     SELECT 1 FROM invitations i
     JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
     WHERE i.token_hash=$1 AND i.email=$2 AND i.expires_at>now()
@@ -210,10 +210,13 @@ export async function authPost(request:Request,action:string,body:Record<string,
   if(action==='sign-up/email') {
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
+    const invited=await activeEnrollmentInvitation(email,next);
+    const signupBudget=invited?'auth:/api/auth/sign-up/email:invited':'auth:/api/auth/sign-up/email';
+    await limit(signupBudget,invited?40:400);
+    await limit(`${signupBudget}:${email}`,5);
     const emailQueued=await transaction(async client=>{
       await lockIdentity(client,email);
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
-      const invited=await activeEnrollmentInvitation(client,email,next);
       const enrollmentPrefix=invited?'enrollment-invite:':'enrollment:';
       const recent=await client.query(`
         SELECT 1 FROM auth_verification v JOIN delivery_jobs j ON j.event_key=$2||v.identifier
