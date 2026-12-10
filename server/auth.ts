@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
 import { query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
-import { queueEmail } from './email';
+import { queueEmail, unseal } from './email';
 import { HttpError, limit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
@@ -115,15 +115,20 @@ async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-
 async function activeEnrollmentInvitation(email:string,next:string) {
   const destination=new URL(next,appOrigin());
   const token=destination.searchParams.get('token');
-  if(destination.pathname!=='/invitation'||!token||!/^[a-f0-9]{64}$/.test(token))return false;
+  if(destination.pathname!=='/invitation'||!token||!/^[a-f0-9]{64}$/.test(token))return;
   const hash=createHash('sha256').update(token).digest('hex');
-  const result=await query(`
-    SELECT 1 FROM invitations i
+  const result=await query<{id:string}>(`
+    SELECT i.id FROM invitations i
     JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
     WHERE i.token_hash=$1 AND i.email=$2 AND i.expires_at>now()
       AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND m.active AND m.role='admin'
   `,[hash,email]);
-  return Boolean(result.rowCount);
+  return result.rows[0]?.id;
+}
+
+function enrollmentMatchesInvitation(payload:string,invitationId:string) {
+  try { return unseal(payload).enrollmentInvitationId===invitationId; }
+  catch { return false; }
 }
 async function enrollmentLink(client:PoolClient,email:string,next:string,expiresBy=Infinity) {
   const token=randomBytes(32).toString('base64url');
@@ -232,12 +237,12 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     const next=redirectPath(body.callbackURL,'/account');
     const setupKey=configuredCompanySetupKey();
     const companySetup=Boolean(setupKey&&matchesCompanySetupKey(setupKey,body.setupKey));
-    const invited=!companySetup&&await activeEnrollmentInvitation(email,next);
-    const lane=companySetup
+    const invitationId=await activeEnrollmentInvitation(email,next);
+    const lane=invitationId
+      ? {name:':invited',limit:40,pending:4,prefix:'enrollment-invite:'}
+      : companySetup
       ? {name:':setup',limit:12,pending:4,prefix:'enrollment-setup:'}
-      : invited
-        ? {name:':invited',limit:40,pending:4,prefix:'enrollment-invite:'}
-        : {name:'',limit:400,pending:16,prefix:'enrollment:'};
+      : {name:'',limit:400,pending:16,prefix:'enrollment:'};
     const signupBudget='auth:/api/auth/sign-up/email'+lane.name;
     await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
@@ -245,12 +250,14 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       await lockIdentity(client,email);
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       const enrollmentPrefix=lane.prefix;
-      const recent=await client.query(`
-        SELECT 1 FROM auth_verification v JOIN delivery_jobs j ON j.event_key=$2||v.identifier
+      const recent=await client.query<{payload:string}>(`
+        SELECT j.payload FROM auth_verification v JOIN delivery_jobs j ON j.event_key=$2||v.identifier
         WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
           AND j.status NOT IN ('failed','cancelled','rejected','expired')
-        LIMIT 1`,[email,enrollmentPrefix]);
-      if(recent.rowCount)return true;
+        ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix]);
+      if(invitationId ? recent.rows.some(row=>enrollmentMatchesInvitation(row.payload,invitationId)) : recent.rowCount){
+        return true;
+      }
       const {rows:[admission]}=await client.query<{locked:boolean}>(
         "SELECT pg_try_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext($1)) AS locked",[enrollmentPrefix],
       );
@@ -265,7 +272,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         )`,[enrollmentPrefix]);
       if(pending.count>=lane.pending)return false;
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
-      const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},enrollmentPrefix+identifier,client);
+      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},enrollmentPrefix+identifier,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
       return queued;
     });

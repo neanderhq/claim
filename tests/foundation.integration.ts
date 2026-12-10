@@ -664,7 +664,21 @@ test('deferred enrollment keeps password reset and invitation delivery available
     const invitee=await auth('sign-up/email',{email:inviteEmail,callbackURL});
     assert.equal(invitee.status,200);
     assert.equal(cookies(invitee),'');
-    assert.ok(await enrollmentToken(inviteEmail));
+    const firstInviteToken=await enrollmentToken(inviteEmail);
+    assert.ok(firstInviteToken);
+    assert.equal((await auth('sign-up/email',{email:inviteEmail,callbackURL})).status,200);
+    assert.equal(await enrollmentToken(inviteEmail),firstInviteToken);
+    await mutate(owner,company,{action:'invite',email:inviteEmail,role:'employee'});
+    const replacementInvite=await queued(inviteEmail,'Your invitation');
+    const replacementCallback=replacementInvite.text.split(' ').at(-1)!;
+    assert.notEqual(replacementCallback,callbackURL);
+    assert.equal((await auth('sign-up/email',{email:inviteEmail,callbackURL:replacementCallback})).status,200);
+    const replacementEnrollment=await queued(inviteEmail,'Verify');
+    const enrollmentUrl=new URL(replacementEnrollment.text.split(' ').at(-1)!);
+    const target=new URL(replacementCallback);
+    assert.equal(enrollmentUrl.searchParams.get('next'),target.pathname+target.search);
+    const replacementToken=enrollmentUrl.searchParams.get('token');
+    assert.ok(replacementToken&&replacementToken!==firstInviteToken);
     assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[inviteEmail])).rowCount,0);
     const aws=await startAwsFixture();
     await mockMail(aws,async()=>{
@@ -682,6 +696,10 @@ test('deferred enrollment keeps password reset and invitation delivery available
     assert.equal(confirmed.status,200);
     assert.ok(cookies(confirmed));
     assert.ok(await createCompany(cookies(confirmed),'Verified operator fixture'));
+    const inviteeConfirmed=await auth('complete-sign-up',{email:inviteEmail,token:replacementToken,name:'Invited operator fixture',password});
+    assert.equal(inviteeConfirmed.status,200);
+    const accepted=await accept(request('/api/invitations/accept',{token:target.searchParams.get('token')},cookies(inviteeConfirmed)));
+    assert.equal(accepted.status,200);
   } finally {
     await clearOutbox();
     await query("DELETE FROM auth_verification WHERE value LIKE 'enrollment-fixture-%@example.invalid'");
