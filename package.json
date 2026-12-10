@@ -22,6 +22,7 @@
     "test:browser:followup": "node scripts/test-followup-browser.mjs",
     "test:mobile-input-size": "node scripts/test-mobile-input-size.mjs",
     "seed:synthetic": "tsx scripts/seed-synthetic.ts",
+    "local:signup-link": "node --env-file-if-exists=.env.local --import tsx scripts/synthetic-signup.ts",
     "email:deliver": "tsx scripts/email-worker.ts",
     "test:unit": "tsx --test tests/*.test.mjs",
     "db:seed:template": "node --env-file-if-exists=.env.local --import tsx scripts/seed-template.ts",

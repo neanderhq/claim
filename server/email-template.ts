@@ -36,7 +36,8 @@ function actionContent(text: string, kind: string, origin: string) {
   const match = /: (https?:\/\/\S+)\s*$/.exec(text);
   if (match) {
     const parsed = URL.parse(match[1]);
-    if (parsed?.origin === origin && !parsed.username && !parsed.password && parsed.pathname === (actionPaths[kind] ?? "/claims")) {
+    if (parsed?.origin === origin && !parsed.username && !parsed.password &&
+      (parsed.pathname === (actionPaths[kind] ?? "/claims") || (kind === "verification" && parsed.pathname === "/sign-up" && parsed.searchParams.has("token")))) {
       return { url: match[1], body: text.slice(0, match.index) };
     }
   }
