@@ -182,7 +182,10 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-type DeliveryPreference = 'account-send' | 'account-receipt' | 'company';
+type DeliveryPreference = 'account-send' | 'account-reset' | 'account-receipt' | 'company';
+
+const eligibleAccountSend = `company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
+  AND (managed_phase IS NULL OR managed_phase='prepared' OR (status='retry' AND managed_phase='unknown'))`;
 
 const overdueInvitationReceipt = `COALESCE(managed_phase IN ('unknown','receipted'),false) AND EXISTS (
   SELECT 1 FROM invitations i WHERE i.company_id=delivery_jobs.company_id
@@ -222,11 +225,10 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         ) AND NOT (${overdueInvitationReceipt})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
+          WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%' THEN 0
           WHEN $1::text='account-receipt' AND company_id IS NULL
             AND status IN ('queued','uncertain') THEN 0
-          WHEN company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
-            AND (managed_phase IS NULL OR managed_phase='prepared'
-              OR (status='retry' AND managed_phase='unknown')) THEN 1
+          WHEN ${eligibleAccountSend} THEN 1
           ELSE 2
         END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
@@ -313,7 +315,8 @@ export async function runManagedTick() {
   const [,due,ocr,...delivery]=await Promise.all([
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     runJobs(undefined,2,'account-receipt'),
-    ...Array.from({length:3},()=>runJobs(undefined,2)),
+    runJobs(undefined,2,'account-reset'),
+    ...Array.from({length:2},()=>runJobs(undefined,2)),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }

@@ -374,13 +374,22 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
       const reset=await queued(message.to,'Reset');
       assert.ok(reset.resetIdentifier);
-      const [retry]=(await query<{id:string}>("SELECT id FROM delivery_jobs WHERE company_id IS NULL AND status='pending'")).rows;
+      const retry=await state('reset:'+reset.resetIdentifier);
       assert.equal((await runJobs(fetch,1)).processed,1);
       const [initialRequest]=aws.emailRequests;
       assert.equal(initialRequest.key,'claim-'+retry.id);
       assert.equal(initialRequest.status,503);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '4 minutes' WHERE id=$1 AND status='retry'",[retry.id]);
 
+      const verificationEmail='backlogged-verification@example.test';
+      const verificationSession=await signup(verificationEmail);
+      for(let index=0;index<8;index++){
+        assert.equal((await auth('send-verification-email',{email:verificationEmail},verificationSession)).status,200);
+      }
+      const verificationJobs=(await query<{id:string;payload:string}>("SELECT id,payload FROM delivery_jobs WHERE status='pending'")).rows
+        .filter(job=>unseal(job.payload).to===verificationEmail).map(job=>job.id);
+      assert.equal(verificationJobs.length,9);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '5 minutes' WHERE id=ANY($1)",[verificationJobs]);
       await queueEmail(message,'account:receipt');
       await queueEmail({...message,accountId:randomUUID(),expiresAt:Date.now()-1000},'account:expired-replay');
       const receipt=await state('account:receipt'),expired=await state('account:expired-replay');
@@ -401,7 +410,8 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       const replay=aws.emailRequests.slice(1).find(({key})=>key===initialRequest.key);
       assert.equal(replay?.body,initialRequest.body);
       assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expired.id));
-      assert.ok((await query("SELECT id FROM delivery_jobs WHERE event_key LIKE 'account:competing:%' AND status='qa_blocked'")).rowCount);
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='pending'",[verificationJobs])).rowCount);
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='qa_blocked'",[verificationJobs])).rowCount);
       assert.ok((await query("SELECT id FROM delivery_jobs WHERE company_id=$1 AND status='qa_blocked'",[companyId])).rowCount);
     });
   } finally {
