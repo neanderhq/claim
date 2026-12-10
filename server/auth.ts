@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import type { PoolClient } from 'pg';
-import { query } from '../db/client';
+import { getPasswordMutationPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
@@ -19,10 +19,25 @@ const wireUser=(p:Pick<Profile,'id'|'name'|'email'|'email_verified'>)=>({id:p.id
 
 // Keep public identity requests from queuing for shared database connections.
 let publicIdentityCalls=0;
-export async function withPublicIdentity(work:()=>Promise<Response>) {
+async function withPublicIdentity(work:()=>Promise<Response>) {
   if(publicIdentityCalls>=4)throw new HttpError(429,'Too many account requests. Try again shortly.');
   publicIdentityCalls++;
   try {return await work();} finally {publicIdentityCalls--;}
+}
+
+async function withPasswordMutation<T>(email:string,work:()=>Promise<T>) {
+  // Hold only the dedicated identity connection while the remote password write finishes.
+  const client=await getPasswordMutationPool().connect();
+  try {
+    await client.query('BEGIN');
+    const {rows:[reservation]}=await client.query<{locked:boolean}>(
+      "SELECT pg_try_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1)) AS locked",[email],
+    );
+    if(!reservation.locked)throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
+    return await work();
+  } finally {
+    try {await client.query('ROLLBACK');} finally {client.release();}
+  }
 }
 
 const pendingByEmail=new Map<string,Promise<void>>();
@@ -190,7 +205,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const email=validEmail(body.email);
     const password=action==='sign-up/email'?validPassword(body.password):typeof body.password==='string'?body.password:'';
     if(!password||password.length>128)throw failedCredentials();
-    return withIdentityEmail(email,async ()=>{
+    return withIdentityEmail(email,()=>withPublicIdentity(async ()=>{
       const p=await profile(email);
       if(action==='sign-up/email') {
         const next=redirectPath(body.callbackURL,'/account');
@@ -242,7 +257,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         }
         return openSession(client,current,request);
       });
-    });
+    }));
   }
   if(action==='request-password-reset') {
     redirectPath(body.redirectTo,'/reset-password');
@@ -257,7 +272,8 @@ export async function authPost(request:Request,action:string,body:Record<string,
     const password=validPassword(body.newPassword);
     const identifier=linkIdentifier(action,body.token);
     const initial=await linkProfileFor(identifier);
-    return withIdentityEmail(initial.email.toLowerCase(),async ()=>{
+    const email=initial.email.toLowerCase();
+    return withIdentityEmail(email,()=>withPasswordMutation(email,async ()=>{
       // Reserve the link before mutating the provider, including across app processes.
       const reservation='reset-pending:';
       const {p,linkId}=await transaction(async client=>{
@@ -288,7 +304,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         throw error;
       }
       return Response.json({success:true});
-    });
+    }));
   }
   const session=await getSession(request);
   if(!session)throw new HttpError(401,'Sign in to continue.');
@@ -311,7 +327,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
     const email=session.user.email.toLowerCase();
-    await withIdentityEmail(email,async ()=>{
+    await withIdentityEmail(email,()=>withPasswordMutation(email,async ()=>{
       const p=await profile(email);
       if(!p||p.id!==session.user.id||p.uid!==session.uid)throw failedCredentials();
       const active=await query('SELECT id FROM auth_session WHERE id=$1 AND user_id=$2 AND expires_at>now()',[session.session.id,p.id]);
@@ -326,7 +342,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
         await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
       });
-    });
+    }));
     return Response.json({success:true});
   }
   throw new HttpError(404,'Unknown account action.');
