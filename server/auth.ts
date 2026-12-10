@@ -231,10 +231,10 @@ async function linkProfile(client:PoolClient,id:string,uid:string) {
 function cookie(value:string,maxAge=sessionSeconds) {
   return `${sessionCookie}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${appOrigin().startsWith('https:')?'; Secure':''}`;
 }
-async function openSession(client:PoolClient,p:Pick<Profile,'id'|'name'|'email'|'email_verified'>,request:Request) {
+async function openSession(client:PoolClient,p:Pick<Profile,'id'|'name'|'email'|'email_verified'>,request:Request,nativeAuthenticatedAt?:Date) {
   const raw=randomBytes(32).toString('base64url'),id=randomUUID();
-  await client.query("INSERT INTO auth_session (id,token,user_id,expires_at,created_at,user_agent) VALUES ($1,$2,$3,clock_timestamp()+interval '7 days',clock_timestamp(),$4)",
-    [id,digest(raw),p.id,request.headers.get('user-agent')?.slice(0,500)||null]);
+  await client.query("INSERT INTO auth_session (id,token,user_id,expires_at,created_at,user_agent) VALUES ($1,$2,$3,clock_timestamp()+interval '7 days',COALESCE($5::timestamptz,clock_timestamp()),$4)",
+    [id,digest(raw),p.id,request.headers.get('user-agent')?.slice(0,500)||null,nativeAuthenticatedAt??null]);
   return Response.json({user:wireUser(p)}, {headers:{'Set-Cookie':cookie(raw)}});
 }
 
@@ -591,10 +591,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
             p.email_verified=true;
           }
         }
-        return openSession(client,p,request);
+        return openSession(client,p,request,nativeClaims&&new Date(nativeClaims.auth_time*1000));
       };
-      const pool=getPasswordSignInPool();
-      return existing.uid ? retryIdentityLock(()=>transaction(signIn,pool)) : withPasswordMutation(email,signIn,pool);
+      return existing.uid
+        ? retryIdentityLock(()=>transaction(signIn,getPasswordSignInPool()))
+        : withPasswordMutation(email,signIn);
     },email);
   }
   if(action==='request-password-reset') {

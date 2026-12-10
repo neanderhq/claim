@@ -399,6 +399,65 @@ test('two slow managed provider checks leave an independent sign-in slot',async 
   assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[200,200]);
 });
 
+test('two legacy provider lookups leave a managed session slot',async context=>{
+  const legacy=['legacy-provider-wait-one@example.test','legacy-provider-wait-two@example.test'];
+  const independent='session-during-legacy-lookups@example.test';
+  await signup(independent);
+  const hash=await hashPassword(password);
+  for(const email of legacy){
+    const id=randomUUID();
+    await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,true)',[id,'Legacy fixture',email]);
+    await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+      [randomUUID(),id,hash]);
+  }
+  const provider=tenantAuth(),lookup=provider.getUserByEmail.bind(provider);
+  const started=Promise.withResolvers<void>(),proceed=Promise.withResolvers<void>();
+  const waiting=new Set<string>();
+  context.mock.method(provider,'getUserByEmail',async(email:string)=>{
+    if(legacy.includes(email)){
+      waiting.add(email);
+      if(waiting.size===legacy.length)started.resolve();
+      await proceed.promise;
+    }
+    return lookup(email);
+  });
+  const pending=legacy.map(email=>auth('sign-in/email',{email,password}));
+  try{
+    await Promise.race([started.promise,Promise.all(pending).then(()=>assert.fail('Expected two paused legacy lookups'))]);
+    const deadline=delay(1_300,undefined,{ref:false}).then(()=>assert.fail('Legacy migration occupied the managed session pool'));
+    assert.equal((await Promise.race([auth('sign-in/email',{email:independent,password}),deadline])).status,200);
+  }finally{
+    proceed.resolve();
+    await Promise.allSettled(pending);
+  }
+});
+
+test('a password result obtained before provider revocation cannot create a usable session',async context=>{
+  const email='provider-only-revocation-during-sign-in@example.test';
+  await signup(email);
+  const provider=tenantAuth();
+  const identity=await provider.getUserByEmail(email);
+  const verify=provider.verifyIdToken.bind(provider);
+  const authenticated=Promise.withResolvers<void>();
+  context.mock.method(provider,'verifyIdToken',async(...inputs:Parameters<typeof verify>)=>{
+    const claims=await verify(...inputs);
+    if(claims.uid===identity.uid)authenticated.resolve();
+    return claims;
+  });
+  let pending:Promise<Response>|undefined;
+  await transaction(async client=>{
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    pending=auth('sign-in/email',{email,password});
+    await Promise.race([authenticated.promise,pending.then(()=>assert.fail('Provider authentication must precede the lock wait'))]);
+    await delay(1_100);
+    await provider.revokeRefreshTokens(identity.uid);
+  });
+  const result=await pending!;
+  if(result.status===200){
+    assert.equal((await me(request('/api/me',undefined,cookies(result)))).status,401);
+  }else assert.equal(result.status,401);
+});
+
 test('verification leaves shared connections available while its mailbox lock is held',async()=>{
   const email='verifywhile-mailbox-locked@example.test';
   const cookie=await signup(email);
