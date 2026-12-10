@@ -19,6 +19,8 @@ export class TenantPasswordEnrollmentError extends Error {
   }
 }
 
+export class TenantPasswordEnrollmentNotStarted extends TenantPasswordEnrollmentError {}
+
 export async function importTenantPasswordUser(
   { projectId, tenantId }: { projectId: string; tenantId: string },
   { uid, email, password, displayName, emailVerified = false }: Enrollment,
@@ -26,27 +28,30 @@ export async function importTenantPasswordUser(
 ) {
   if (!/^[a-z0-9-]+$/.test(projectId) || !/^[A-Za-z0-9_-]+$/.test(tenantId) ||
       !uid || uid.length > 128 || password.length < 6 || password.length > 4096) {
-    throw new Error('Invalid managed password enrollment.');
+    throw new TenantPasswordEnrollmentNotStarted();
   }
 
   // Standard scrypt uses 128 MiB per hash. Bound concurrent work in this server.
-  if (hashing) throw new Error('Managed password enrollment is busy. Try again.');
-  const salt = randomBytes(16);
+  if (hashing) throw new TenantPasswordEnrollmentNotStarted();
   hashing = true;
+  let salt: Buffer;
   let hash: Buffer;
   try {
+    salt = randomBytes(16);
     hash = await new Promise<Buffer>((resolve, reject) => {
       scrypt(password, salt, keyLength, { N: cost, r: blockSize, p: 1, maxmem: 256 * 1024 * 1024 },
         (error, key) => error ? reject(error) : resolve(key));
     });
+  } catch {
+    throw new TenantPasswordEnrollmentNotStarted();
   } finally {
     hashing = false;
   }
 
   const endpoint = `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/tenants/${tenantId}/accounts:batchCreate`;
+  const token = await Promise.resolve().then(accessToken).catch(() => '');
+  if (!token) throw new TenantPasswordEnrollmentNotStarted();
   try {
-    const token = await accessToken();
-    if (!token) throw new TenantPasswordEnrollmentError();
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },

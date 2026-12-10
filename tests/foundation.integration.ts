@@ -12,12 +12,12 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
-import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { eligibleResetLink } from '../server/auth';
 import { HttpError } from '../server/http';
-import { tenantAuth } from '../server/managed-auth';
 import { transaction } from '../server/transaction';
-import { nativeUser } from '../server/managed-auth';
+import { nativeUser, tenantAuth } from '../server/managed-auth';
+import { TenantPasswordEnrollmentNotStarted } from '../server/tenant-password-enrollment';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
@@ -52,6 +52,45 @@ test('workspace distinguishes missing account configuration from anonymous acces
   const response=await me(request('/api/me'));
   assert.equal(response.status,401);
   assert.equal((await response.json()).error,'Sign in to Claim to continue.');
+});
+test('auth rate limits use canonical action buckets and prune expired rows', async () => {
+  assert.equal((await auth('unknown', {})).status, 404);
+  assert.equal((await query('SELECT key FROM request_limits')).rowCount, 0);
+
+  const hash = (key: string) => createHash('sha256').update(key).digest('hex');
+  const signIn = 'auth:/api/auth/sign-in/email';
+  const reset = 'auth:/api/auth/request-password-reset';
+  assert.equal((await auth('sign-in/email', { email: ' Invalid ' })).status, 400);
+  assert.equal((await auth('sign-in/email?source=test', { email: 'invalid' })).status, 400);
+  assert.equal((await auth('request-password-reset', { email: 'invalid' })).status, 400);
+
+  const expiredKeys = [hash(signIn), hash(`${signIn}:invalid`)];
+  const activeKeys = [hash(reset), hash(`${reset}:invalid`)];
+  const counts = async () => new Map((await query<{key: string; count: number}>(
+    'SELECT key, count FROM request_limits',
+  )).rows.map(({ key, count }) => [key, count]));
+  assert.deepEqual(await counts(), new Map([
+    ...expiredKeys.map(key => [key, 2] as const),
+    ...activeKeys.map(key => [key, 1] as const),
+  ]));
+
+  await query("UPDATE request_limits SET expires_at = now() - interval '1 minute' WHERE key = ANY($1)", [expiredKeys]);
+  await runTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
+
+  await query(`
+    INSERT INTO request_limits (key, count, expires_at)
+    SELECT lpad(to_hex(n), 64, '0'), 1, now() - interval '1 minute'
+    FROM generate_series(1, 4097) AS fixture(n)
+  `);
+  await runManagedTick();
+  const remaining = await counts();
+  for (const key of activeKeys) assert.equal(remaining.get(key), 1);
+  assert.equal(remaining.size, activeKeys.length + 1);
+  assert.equal((await query('SELECT key FROM request_limits WHERE expires_at < now()')).rowCount, 1);
+
+  await runManagedTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
 });
 test('empty-install migrations, real authentication, company administration and isolation',async()=>{
   assert.equal((await query('SELECT count(*)::int AS n FROM claim_migrations')).rows[0].n,2);
@@ -209,7 +248,9 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const {token}=await requestReset(email), second=await requestReset(email);
   assert.notEqual(token,second.token);
   const results=await Promise.all([redeem(token),redeem(second.token)]);
-  assert.deepEqual(results.map(result=>result.status).sort(),[200,400]);
+  const statuses=results.map(result=>result.status).sort();
+  assert.equal(statuses[0],200);
+  assert.ok([400,409].includes(statuses[1]));
   for(const earlier of [token,second.token])assert.equal((await redeem(earlier,'Replay-password-12345')).status,400);
   assert.equal((await me(request('/api/me',undefined,updatedCookie))).status,401);
   const resetCookie=await signin(email,'Reset-password-12345');assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND user_id=(SELECT id FROM auth_user WHERE email=$2) AND active AND role='admin'",[securityCompany,email])).rows[0].n),1);
@@ -260,6 +301,23 @@ for(const action of ['change-password','reset-password'] as const) {
     }
   });
 }
+
+test('a reset can reuse its valid link after enrollment was deferred locally',async t=>{
+  await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
+  const email='deferred-enrollment@example.test',id=randomUUID();
+  await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,'Deferred enrollment',email]);
+  const {token,identifier}=await requestReset(email),newPassword=randomUUID();
+  const enrollment=t.mock.method(tenantAuth(),'createUser',async()=>{throw new TenantPasswordEnrollmentNotStarted();});
+  try {
+    const result=await auth('reset-password',{token,newPassword});
+    assert.equal(result.status,503);
+    assert.equal(enrollment.mock.callCount(),1);
+    assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),true);
+  } finally {enrollment.mock.restore();}
+  assert.equal((await auth('reset-password',{token,newPassword})).status,200);
+  assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),false);
+  await signin(email,newPassword);
+});
 
 async function clearOutbox() {
   await query('DELETE FROM delivery_attempts');
