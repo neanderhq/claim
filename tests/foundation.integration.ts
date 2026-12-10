@@ -417,6 +417,38 @@ test('pending current-password checks leave room for unrelated account recovery'
   assert.deepEqual((await Promise.all(changes)).map(response=>response.status),[401,401]);
 });
 
+test('unrelated password reset completes while two enrollment lookups wait for the provider',async context=>{
+  await clearOutbox();
+  const owner='reset-during-enrollment@example.test';
+  await signup(owner);
+  const reset=await requestReset(owner);
+  const emails=['enrollment-delay-one@example.test','enrollment-delay-two@example.test'];
+  const forms=[];
+  for(const email of emails){
+    assert.equal((await auth('sign-up/email',{email})).status,200);
+    forms.push({email,token:await enrollmentToken(email),name:'Enrollment delay fixture',password});
+  }
+  const provider=tenantAuth(),find=provider.getUserByEmail.bind(provider);
+  const pending=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let held=0;
+  context.mock.method(provider,'getUserByEmail',async (email:string)=>{
+    if(emails.includes(email)){
+      if(++held===2)pending.resolve();
+      await release.promise;
+    }
+    return find(email);
+  });
+  const signups=forms.map(form=>auth('complete-sign-up',form));
+  try {
+    await Promise.race([pending.promise,Promise.all(signups).then(()=>assert.fail('Expected both enrollment lookups to wait'))]);
+    assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+  } finally {
+    release.resolve();
+    await Promise.allSettled(signups);
+  }
+  assert.deepEqual((await Promise.all(signups)).map(response=>response.status),[200,200]);
+});
+
 test('settings denies a session revoked while provider authentication is pending',async context=>{
   await clearOutbox();
   const email='settings-recovery-overlap@example.test';
@@ -1155,6 +1187,34 @@ test('verification survives repeated opens and recovery failures without keeping
   assert.equal((await authGET(new Request(verificationURL))).status,400);
   assert.equal((await auth('sign-in/email',{email,password:oldPassword})).status,401);
   assert.ok(await signin(email,newPassword));
+});
+
+test('verification and enrollment require a link issued for the current password version',async()=>{
+  const id=randomUUID(),email='enrollment-current-version@example.test';
+  const newPassword=randomUUID();
+  await tenantAuth().createUser({uid:id,email,password,emailVerified:false});
+  await transaction(async client=>{
+    await client.query('INSERT INTO auth_user (id,name,email) VALUES ($1,$2,$3)',[id,'Version fixture',email]);
+    await client.query("INSERT INTO auth_account (id,user_id,account_id,provider_id) VALUES ($1,$2,$2,'neander-identity')",[randomUUID(),id]);
+  });
+  const active=await signin(email);
+  const sendVerification=async (cookie:string)=>{
+    assert.equal((await auth('send-verification-email',{email},cookie)).status,200);
+    return new URL((await queued(email,'Verify')).text.split(' ').at(-1)!);
+  };
+  const old=await sendVerification(active);
+  const changed=await auth('change-password',{currentPassword:password,newPassword},active);
+  assert.equal(changed.status,200);
+  assert.equal((await authGET(new Request(old))).status,400);
+  const current=await signin(email,newPassword);
+  const fresh=await sendVerification(current);
+  assert.notEqual(fresh.href,old.href);
+  const verified=await authGET(new Request(fresh));
+  assert.equal(verified.status,302);
+  const token=new URL(verified.headers.get('location')!).searchParams.get('token');
+  const completed=await auth('complete-sign-up',{token,email,name:'Version fixture',password:randomUUID()});
+  assert.equal(completed.status,200);
+  assert.equal((await (await auth('get-session',undefined,cookies(completed))).json()).user.emailVerified,true);
 });
 
 test('enrollment from a legacy verification link expires at the original deadline',async context=>{

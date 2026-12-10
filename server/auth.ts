@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
-import { getPasswordMutationPool, query } from '../db/client';
+import { getPasswordEnrollmentPool, getPasswordMutationPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail, unseal } from './email';
@@ -35,8 +35,8 @@ export async function reservePasswordMutation(client:PoolClient,email:string) {
   return reservation.locked;
 }
 
-async function withPasswordMutation<T>(email:string,work:()=>Promise<T>) {
-  const client=await getPasswordMutationPool().connect().catch(()=>{
+async function withPasswordMutation<T>(email:string,work:()=>Promise<T>,pool=getPasswordMutationPool()) {
+  const client=await pool.connect().catch(()=>{
     throw new HttpError(503,'Claim account services are busy. Try again shortly.');
   });
   try {
@@ -212,6 +212,12 @@ export async function getSession(request:Request) {
   return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid,startedExact:record.started_exact};
 }
 
+async function writeAccountLink(client:PoolClient,identifier:string,value:string,expiresAt:Date,accountId?:string) {
+  await client.query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
+    VALUES ($1||':'||COALESCE((SELECT value FROM auth_verification WHERE identifier='password-version:'||$5),''),$2,$3,$4)`,
+  [randomUUID(),identifier,value,expiresAt,accountId??null]);
+}
+
 async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-password',callback:string) {
   const token=randomBytes(32).toString('base64url');
   const identifier=digest(kind+':'+token);
@@ -219,11 +225,7 @@ async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-
   const target=new URL(kind==='verify-email'?'/api/auth/verify-email':'/reset-password',appOrigin());
   target.searchParams.set('token',token);
   if(kind==='verify-email')target.searchParams.set('callbackURL',callback);
-  const id=randomUUID();
-  if(kind==='reset-password') {
-    await client.query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
-      VALUES ($1||':'||COALESCE((SELECT value FROM auth_verification WHERE identifier='password-version:'||$3),''),$2,$3,$4)`,[id,identifier,p.id,expiry]);
-  } else await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[id,identifier,p.id,expiry]);
+  await writeAccountLink(client,identifier,p.id,expiry,p.id);
   if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},'verification:'+identifier,client);
   else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},'reset:'+identifier,client);
 }
@@ -250,7 +252,8 @@ async function enrollmentLink(client:PoolClient,email:string,next:string,expires
   const identifier=digest('complete-sign-up:'+token);
   const expiresAt=Math.min(Date.now()+tokenAge,expiresBy);
   const target=enrollmentTarget(token,next);
-  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,email,new Date(expiresAt)]);
+  const account=await profile(email,client);
+  await writeAccountLink(client,identifier,email,new Date(expiresAt),account?.id);
   return {target,identifier,expiresAt};
 }
 function enrollmentTarget(token:string,next:string) {
@@ -268,6 +271,14 @@ async function readLink(client:PoolClient,identifier:string):Promise<string> {
   const found=(await client.query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1 AND expires_at>clock_timestamp()',[identifier])).rows[0];
   if(!found)throw invalidLink();
   return found.value;
+}
+async function requireCurrentLink(client:PoolClient,identifier:string,accountId?:string) {
+  const current=await client.query(`SELECT 1 FROM auth_verification v
+    WHERE identifier=$1 AND expires_at>clock_timestamp() AND (split_part(v.id, ':', 2)=COALESCE((
+      SELECT value FROM auth_verification WHERE identifier='password-version:'||$2
+    ),'') OR EXISTS (SELECT 1 FROM auth_verification WHERE identifier=$3 AND value=$1))`,
+  [identifier,accountId??null,accountId?recoveryIdentifier(accountId):null]);
+  if(!current.rowCount)throw invalidLink();
 }
 async function consumeLink(client:PoolClient,identifier:string) {
   const result=await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND expires_at>clock_timestamp()',[identifier]);
@@ -309,8 +320,10 @@ export async function authGet(request:Request) {
       const token=url.searchParams.get('token')??'';
       if(token.length>512)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
       if(!token.includes('.')) {
-        const id=await readLink(client,linkIdentifier('verify-email',token));
+        const identifier=linkIdentifier('verify-email',token);
+        const id=await readLink(client,identifier);
         const p=await profileById(client,id);
+        await requireCurrentLink(client,identifier,p.id);
         return p.email_verified ? appOrigin()+next : enrollmentTarget(token,next).href;
       }
       // Honor unexpired mailbox links issued before the identity cutover.
@@ -319,7 +332,11 @@ export async function authGet(request:Request) {
       if(!legacy||typeof legacy.email!=='string'||typeof legacy.exp!=='number'||legacy.updateTo)throw invalidLink();
       const p=await profile(legacy.email.toLowerCase(),client);
       if(!p||legacy.userId!==p.id)throw invalidLink();
-      return p.email_verified ? appOrigin()+next : (await enrollmentLink(client,p.email.toLowerCase(),next,legacy.exp*1000)).target.href;
+      if(p.email_verified)return appOrigin()+next;
+      await lockIdentity(client,p.email);
+      const version=await client.query("SELECT 1 FROM auth_verification WHERE identifier='password-version:'||$1",[p.id]);
+      if(version.rowCount)throw invalidLink();
+      return (await enrollmentLink(client,p.email.toLowerCase(),next,legacy.exp*1000)).target.href;
     });
     return new Response(null,{status:302,headers:{Location:location,'Referrer-Policy':'no-referrer'}});
   }
@@ -434,9 +451,9 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const epoch=await transaction(async client=>{
         await lockIdentity(client,email);
-        await readLink(client,identifier);
         const p=await existingProfile(client);
         if(p?.id!==initial?.id||p?.uid!==initial?.uid)throw invalidLink();
+        await requireCurrentLink(client,identifier,p?.id);
         if(!p)return;
         await prepareRecovery(client,p.id,identifier);
         return advancePasswordVersion(client,p.id);
@@ -469,7 +486,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         }
         throw error;
       });
-    });
+    },getPasswordEnrollmentPool());
   }
   if(action==='sign-in/email') {
     const email=validEmail(body.email);
@@ -565,6 +582,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     const next=redirectPath(body.callbackURL,'/account');
     if(validEmail(body.email)!==session.user.email.toLowerCase())throw new HttpError(403,'Request verification for your own email address.');
     await transaction(async client=>{
+      await lockActiveSession(client,session);
       const p=await profile(session.user.email.toLowerCase(),client);
       if(p&&!p.email_verified)await issueLink(client,p,'verify-email',next);
     });
