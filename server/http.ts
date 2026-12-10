@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { getSession } from './auth';
 import { appOrigin } from './config';
 import { query } from '../db/client';
@@ -6,9 +7,10 @@ export class HttpError extends Error { constructor(public status: number, messag
 export function sameOrigin(request: Request) {
   if (request.headers.get('origin') !== appOrigin() || request.headers.get('sec-fetch-site') === 'cross-site') throw new HttpError(403, 'Open Claim from its configured address and try again.');
 }
-export async function limit(key: string, max = 60) {
+export async function limit(key: string, max = 60, client?: PoolClient) {
   const hash = createHash('sha256').update(key).digest('hex');
-  const result = await query(`INSERT INTO request_limits (key,count,expires_at) VALUES ($1,1,now()+interval '1 minute') ON CONFLICT (key) DO UPDATE SET count=CASE WHEN request_limits.expires_at < now() THEN 1 ELSE request_limits.count+1 END, expires_at=CASE WHEN request_limits.expires_at < now() THEN now()+interval '1 minute' ELSE request_limits.expires_at END RETURNING count`, [hash]);
+  const statement = `INSERT INTO request_limits (key,count,expires_at) VALUES ($1,1,now()+interval '1 minute') ON CONFLICT (key) DO UPDATE SET count=CASE WHEN request_limits.expires_at < now() THEN 1 ELSE request_limits.count+1 END, expires_at=CASE WHEN request_limits.expires_at < now() THEN now()+interval '1 minute' ELSE request_limits.expires_at END RETURNING count`;
+  const result = client ? await client.query(statement,[hash]) : await query(statement,[hash]);
   if (Number(result.rows[0].count) > max) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
 }
 export async function identity(request: Request) {

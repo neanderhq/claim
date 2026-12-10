@@ -208,10 +208,14 @@ test('empty-install migrations, real authentication, company administration and 
 });
 test('signup admits fresh and existing addresses uniformly without dispatching password resets',async context=>{
   await clearOutbox();
+  await query('DELETE FROM request_limits');
+  context.after(async()=>{
+    await clearOutbox();
+    await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update('public-enrollment-mail-admission').digest('hex')]);
+  });
   const email='signup-response@example.test',freshEmail='signup-fresh-response@example.test';
   const cookie=await signup(email);
   const destination='/claims/'+randomUUID()+'?tab=receipts&view=detail';
-  await query("DELETE FROM request_limits");
   const lookup=context.mock.method(tenantAuth(),'getUserByEmail',async()=>{throw new Error('Unavailable managed identity fixture');});
   try {
     for(const address of [email,freshEmail]){
@@ -226,6 +230,13 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   const link=new URL(mail.text.split(' ').at(-1)!);
   assert.equal(link.pathname,'/sign-up');
   assert.equal(link.searchParams.get('next'),destination);
+  const {rows:[{count:reserved}]}=await query<{count:number}>("SELECT count(*)::int AS count FROM delivery_jobs WHERE event_key LIKE 'enrollment:%'");
+  for(let index=reserved;index<16;index++){
+    assert.equal((await auth('sign-up/email',{email:`recent-enrollment-${index}@example.test`})).status,200);
+  }
+  const extra='extra-recent-enrollment@example.test';
+  const beforeDispatch=await auth('sign-up/email',{email:extra});
+  assert.equal(beforeDispatch.status,503);
   await runJobs();
   const admissions=await query<{email:string;status:string}>(`
     SELECT v.value AS email,j.status FROM auth_verification v
@@ -233,6 +244,9 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
     WHERE v.value=ANY($1::text[])`,[[email,freshEmail]]);
   assert.ok(admissions.rows.some(row=>row.email===email&&row.status==='cancelled'));
   assert.ok(admissions.rows.some(row=>row.email===freshEmail&&row.status==='qa_blocked'));
+  const afterDispatch=await auth('sign-up/email',{email:extra});
+  assert.equal(afterDispatch.status,503);
+  assert.deepEqual(await afterDispatch.json(),await beforeDispatch.json());
   await transaction(async client=>{
     await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext('enrollment:'))");
     for(const address of [email,freshEmail]){
@@ -922,13 +936,9 @@ test('deferred enrollment keeps password reset and invitation delivery available
     const ownerEmail='backlog-owner@example.invalid', inviteEmail='backlog-invite@example.invalid';
     const owner=await signup(ownerEmail);
     const company=await createCompany(owner,'Delivery backlog fixture');
-    for(let index=0;index<16;index++){
-      const identifier=randomUUID(), email=`enrollment-fixture-${index}@example.invalid`;
-      const expiresAt=Date.now()+60*60*1000;
-      await query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',
-        [randomUUID(),identifier,email,new Date(expiresAt)]);
-      await queueEmail({to:email,subject:'Verify your email · Claim',text:'Fictional enrollment link',
-        enrollmentIdentifier:identifier,expiresAt,verification:true},'enrollment:'+identifier);
+    for(let index=0;index<15;index++){
+      const email=`enrollment-fixture-${index}@example.invalid`;
+      assert.equal((await auth('sign-up/email',{email})).status,200);
     }
 
     const waiting='waiting-enrollment@example.invalid';

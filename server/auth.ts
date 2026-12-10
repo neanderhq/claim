@@ -267,27 +267,36 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         "SELECT pg_try_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext($1)) AS locked",[enrollmentPrefix],
       );
       if(!admission.locked)return false;
-      const {rows:pending}=await client.query<{payload:string;email:string}>(`
-        SELECT j.payload,v.value AS email
-        FROM auth_verification v JOIN delivery_jobs j
-          ON j.event_key=$1||v.identifier OR ($1='enrollment-invite:' AND j.event_key LIKE $1||v.identifier||':%')
-        WHERE v.expires_at>now() AND (
-          (j.status IN ('pending','retry','not_configured','disabled') AND j.attempts<5)
-          OR j.status='processing'
-          OR (j.status IN ('queued','uncertain') AND j.managed_phase IN ('unknown','receipted'))
-        ) LIMIT $2`,[enrollmentPrefix,invitationId?null:lane.pending]);
-      if(invitationId) {
-        const ids=pending.map(row=>enrollmentInvitation(row.payload));
-        const {rows:active}=await client.query<{id:string;email:string}>(`
-          SELECT i.id,i.email FROM invitations i
-          JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
-          WHERE i.id=ANY($1::uuid[]) AND i.expires_at>now() AND i.accepted_at IS NULL
-            AND i.revoked_at IS NULL AND m.active AND m.role='admin'`,[[invitationId,...ids.filter(id=>id!==undefined)]]);
-        const invited=new Map(active.map(row=>[row.id,row.email]));
-        if(invited.get(invitationId)!==email)return false;
-        const activePending=pending.filter((row,index)=>{const id=ids[index];return id!==undefined&&invited.get(id)===row.email;});
-        if(activePending.length>=lane.pending)return false;
-      } else if(pending.length>=lane.pending)return false;
+      if(enrollmentPrefix==='enrollment:'){
+        // Public reservations last a minute regardless of worker or account state.
+        try { await limit('public-enrollment-mail-admission',lane.pending,client); }
+        catch(error) {
+          if(error instanceof HttpError&&error.status===429)return false;
+          throw error;
+        }
+      } else {
+        const {rows:pending}=await client.query<{payload:string;email:string}>(`
+          SELECT j.payload,v.value AS email
+          FROM auth_verification v JOIN delivery_jobs j
+            ON j.event_key=$1||v.identifier OR ($1='enrollment-invite:' AND j.event_key LIKE $1||v.identifier||':%')
+          WHERE v.expires_at>now() AND (
+            (j.status IN ('pending','retry','not_configured','disabled') AND j.attempts<5)
+            OR j.status='processing'
+            OR (j.status IN ('queued','uncertain') AND j.managed_phase IN ('unknown','receipted'))
+          ) LIMIT $2`,[enrollmentPrefix,invitationId?null:lane.pending]);
+        if(invitationId) {
+          const ids=pending.map(row=>enrollmentInvitation(row.payload));
+          const {rows:active}=await client.query<{id:string;email:string}>(`
+            SELECT i.id,i.email FROM invitations i
+            JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
+            WHERE i.id=ANY($1::uuid[]) AND i.expires_at>now() AND i.accepted_at IS NULL
+              AND i.revoked_at IS NULL AND m.active AND m.role='admin'`,[[invitationId,...ids.filter(id=>id!==undefined)]]);
+          const invited=new Map(active.map(row=>[row.id,row.email]));
+          if(invited.get(invitationId)!==email)return false;
+          const activePending=pending.filter((row,index)=>{const id=ids[index];return id!==undefined&&invited.get(id)===row.email;});
+          if(activePending.length>=lane.pending)return false;
+        } else if(pending.length>=lane.pending)return false;
+      }
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
       const eventKey=enrollmentPrefix+identifier+(invitationId ? ':'+invitationId : '');
       const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},eventKey,client);
