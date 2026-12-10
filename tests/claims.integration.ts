@@ -624,11 +624,63 @@ test('foreign company, role and object denials preserve tenant boundaries',async
  const batch=(await query('SELECT id FROM export_batches WHERE company_id=$1 ORDER BY version DESC LIMIT 1',[company])).rows[0];assert.ok(batch,'foreign batch denial fixture must include an export');assert.ok([403,404].includes((await exportGET(request(`/api/export?id=${batch.id}&format=csv`,'foreign'))).status));
 });
 
-test('three 9.9 MB receipts are backed up once each and restore under the size limit',async()=>{
+test('an unfinished line with no merchant does not need duplicate expense evidence',async context=>{
+ const id=await create();
+ await add(id,{merchant:'',amount:'19.00'});
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let duplicateReads=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',(sql:unknown,...args:unknown[])=>{
+    if(typeof sql==='string'&&sql.includes('SELECT source.id AS line_id'))duplicateReads++;
+    return Reflect.apply(read,undefined,[sql,...args]);
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ try {
+  const report=await view(id);
+  assert.ok(report.exceptions.some((e:{type:string})=>e.type==='missing_fields'));
+  assert.equal(duplicateReads,0);
+ } finally {connect.mock.restore();}
+});
+
+test('three 9.9 MB receipts are backed up once each and restore under the size limit',async context=>{
  const id=await create(),fixture=await readFile(new URL('fixtures/coffee.png',import.meta.url)),receiptIds:string[]=[];
  for(let i=0;i<3;i++){const viewNow=await add(id,{amount:`${i+1}.00`}),line=viewNow.lines.at(-1)!,source=await sharp(fixture).resize(321+i).jpeg({quality:80}).toBuffer(),large=Buffer.concat([source,Buffer.alloc(9_900_000-source.length)]);const receipt=await result(await uploadBytes(id,line.id,large,'image/jpeg',`large-${i}.jpg`),201);receiptIds.push(receipt.id);}
  const started=performance.now(),backupResponse=await backupGET(request('/api/recovery','admin')),backupBytes=Buffer.from(await backupResponse.arrayBuffer()),backup=JSON.parse(backupBytes.toString('utf8')) as {bytes:{id:string;base64:string}[];tables:{receipts:Record<string,unknown>[]};signature:string};assert.equal(backupResponse.status,200);for(const receiptId of receiptIds){const byteRows=backup.bytes.filter(r=>r.id===receiptId);assert.equal(byteRows.length,1);assert.equal(backup.tables.receipts.some(r=>r.id===receiptId&&'original_base64'in r),false);assert.equal(backupBytes.toString('utf8').split(byteRows[0].base64).length-1,1);}
  const backedUp=performance.now(),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));console.log(`Large receipt backup+restore: ${backupBytes.length} bytes, ${(performance.now()-started).toFixed(0)} ms total; backup ${(backedUp-started).toFixed(0)} ms`);
+ const revisionId=randomUUID();
+ await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,created_by,snapshot,sha256)
+   VALUES($1,$2,$3,1,$4,jsonb_build_object('fixture',repeat('f',$5::integer)),repeat('a',64))`,
+   [revisionId,company,id,people.owner.userId,30*1024*1024]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let oversizedRows=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async(sql:unknown,...args:unknown[])=>{
+    const result=await Reflect.apply(read,undefined,[sql,...args]);
+    if(typeof sql==='string'&&sql.includes('FROM "report_revisions"')&&sql.includes('ctid=$2::tid')){
+     assert.ok(result.rows[0]?.row===null,'PostgreSQL returns no oversized metadata payload');
+     oversizedRows++;
+    }
+    return result;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ try {
+  await result(await backupGET(request('/api/recovery','admin')),413);
+  assert.equal(oversizedRows,1);
+ } finally {
+  connect.mock.restore();
+ }
 });
 
 test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async context=>{

@@ -22,6 +22,7 @@ const backupDownloadMs=120_000;
 const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupChunkCharacters=64*1024;
+const smallRowBytes=128*1024;
 const activeBackupOwners=new Map<string,string>();
 
 function backupTooLarge(){
@@ -63,9 +64,8 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
     FROM export_batches WHERE company_id=$1) AS bytes`,tenant);
  const signatureBytes=Buffer.byteLength(',"signature":""}')+64;
  let projectedBytes=Number(projection.rows[0].bytes)+signatureBytes;
- // PostgreSQL adds separator spaces to its JSON text. Limit each fetched row
- // independently and apply the download budget to the actual encoded bytes.
- const rowReadLimit=2*backupBudget;
+ // Allow bounded slack for PostgreSQL formatting, then charge the actual encoded bytes.
+ const remainingRowBytes=()=>backupBudget-projectedBytes+smallRowBytes;
  const chunks:string[]=[];
  function append(chunk:string){
   projectedBytes+=Buffer.byteLength(chunk);
@@ -75,7 +75,7 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  append('{"format":"claim-company-backup-v1"');
  const {rows:[companyResult]}=await read<{row:RecoveryRow|null}>(`SELECT
    CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $2 THEN to_jsonb(t) END AS row
-   FROM companies t WHERE id=$1`,[a.company_id,rowReadLimit]);
+   FROM companies t WHERE id=$1`,[a.company_id,remainingRowBytes()]);
  if(!companyResult)throw new HttpError(404,'Current company no longer exists.');
  const company=companyResult.row;
  if(company===null)throw backupTooLarge();
@@ -95,7 +95,6 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
   const order=table==='receipts'?'ORDER BY t.id ':'';
   // A metadata fetch returns at most 32 rows of 128 KiB each. Fetch larger
   // rows individually by their immutable tuple locations in this snapshot.
-  const smallRowBytes=128*1024;
   const projectedRow="(to_jsonb(t) - 'backup_tuple')";
   await read(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT t.backup_tuple::text AS tuple,
     CASE WHEN octet_length(convert_to(${projectedRow}::text,'UTF8')) <= $2 THEN ${projectedRow} END AS row
@@ -109,7 +108,7 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
     if(row===null){
      const {rows:[large]}=await read<{row:RecoveryRow|null}>(`SELECT
        CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $3 THEN to_jsonb(t) END AS row
-       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,rowReadLimit]);
+       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,remainingRowBytes()]);
      row=large?.row??null;
      if(row===null)throw backupTooLarge();
     }

@@ -90,13 +90,15 @@ async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:R
     await read('CLOSE claim_related_evidence');
     return evidence;
   }
-  const duplicates=await relatedEvidence(`SELECT source.id AS line_id, other.id
+  const duplicateLineIds=reviewedLines.filter(line=>line.normalized_merchant&&line.expense_date&&line.company_minor!==null)
+    .map(line=>line.id);
+  const duplicates=duplicateLineIds.length?await relatedEvidence(`SELECT source.id AS line_id, other.id
     FROM expense_lines source JOIN expense_lines other ON other.company_id=source.company_id AND other.id<>source.id
       AND other.normalized_merchant=source.normalized_merchant AND other.expense_date=source.expense_date
       AND other.company_minor=source.company_minor AND other.removed_at IS NULL
     JOIN expense_reports r ON r.company_id=other.company_id AND r.id=other.report_id
     WHERE source.company_id=$1 AND r.owner_id=$2 AND source.id=ANY($3::uuid[])
-    ORDER BY source.id,other.id`,[a.company_id,report.owner_id,lineIds]);
+    ORDER BY source.id,other.id`,[a.company_id,report.owner_id,duplicateLineIds]):new Map<string,string>();
   const identicalReceipts=await relatedEvidence(`SELECT DISTINCT own.line_id,other.id
     FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.id<>own.id
     JOIN expense_lines line ON line.company_id=other.company_id AND line.id=other.line_id AND line.removed_at IS NULL

@@ -88,6 +88,7 @@ test('backup rejects oversized metadata without fetching its payload or binary f
   const budget = 64 * 1024 * 1024;
   const projectedBinaryBytes = budget - 1024;
   let cursorTable;
+  let companyReadLimit;
   let rejectedRowSent = false;
   const company = { name: 'Example', currency: 'USD' };
   const stagedRows = {
@@ -103,7 +104,8 @@ test('backup rejects oversized metadata without fetching its payload or binary f
       if (sql.includes('FROM companies')) {
         assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$2 THEN to_jsonb\(t\) END AS row/);
         assert.equal(params[0], recoveryActor.company_id);
-        assert.equal(params[1], 2 * budget);
+        companyReadLimit=params[1];
+        assert.ok(companyReadLimit>128*1024&&companyReadLimit<129*1024);
         return { rows: [{ row: company }] };
       }
       if (sql.startsWith('DECLARE backup_rows')) {
@@ -116,7 +118,8 @@ test('backup rejects oversized metadata without fetching its payload or binary f
       }
       if (sql.includes('AND ctid=$2::tid')) {
         assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$3 THEN to_jsonb\(t\) END AS row/);
-        assert.deepEqual(params, [recoveryActor.company_id, '(0,1)', 2 * budget]);
+        assert.deepEqual(params.slice(0,2), [recoveryActor.company_id, '(0,1)']);
+        assert.ok(params[2]>=128*1024&&params[2]<companyReadLimit);
         rejectedRowSent = true;
         return { rows: [{ row: null }] };
       }
