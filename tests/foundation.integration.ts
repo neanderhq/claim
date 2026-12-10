@@ -12,12 +12,13 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { POST as importEmployees } from '../app/api/import/route';
-import { seal, unseal, queueEmail } from '../server/email';
+import { seal, unseal, queueEmail, sealRequest } from '../server/email';
 import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { nativeUser } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
+const preparedTestDelivery = () => sealRequest(JSON.stringify({ to: ['queued@example.test'], subject: 'Queue fixture', text: 'Fictional queue notice' }));
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
 function cookies(response:Response) {return response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');}
 async function auth(path:string,body?:unknown,cookie='') {return (body===undefined?authGET:authPOST)(request('/api/auth/'+path,body,cookie));}
@@ -252,7 +253,7 @@ test('employee imports and individual invitations share a company budget and rec
     'SELECT id FROM delivery_jobs WHERE company_id=$1 ORDER BY id LIMIT 2',[company],
   )).rows;
   await query('UPDATE delivery_jobs SET created_at=now() WHERE company_id=$1 AND id<>$2',[company,failed.id]);
-  await query("UPDATE delivery_jobs SET status='failed',managed_phase='prepared',attempts=1 WHERE id=$1",[failed.id]);
+  await query("UPDATE delivery_jobs SET status='failed',managed_phase='prepared',managed_request=$2,attempts=1 WHERE id=$1",[failed.id,preparedTestDelivery()]);
   await mutate(admin,company,{...invite,email:'next-budget@example.test'});
   const retry={action:'retryDelivery',id:failed.id};
   await mutate(admin,company,retry,429);
@@ -267,8 +268,8 @@ test('employee imports and individual invitations share a company budget and rec
   const [unknown, receipted]=(await query<{id:string;event_key:string}>(
     "SELECT id,event_key FROM delivery_jobs WHERE company_id=$1 AND status='pending' ORDER BY id LIMIT 2",[company],
   )).rows;
-  await query("UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown' WHERE id=$1",[unknown.id]);
-  await query("UPDATE delivery_jobs SET status='queued',managed_phase='receipted' WHERE id=$1",[receipted.id]);
+  await query("UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$2 WHERE id=$1",[unknown.id,preparedTestDelivery()]);
+  await query("UPDATE delivery_jobs SET status='queued',managed_phase='receipted',managed_request=$2 WHERE id=$1",[receipted.id,preparedTestDelivery()]);
   const replacement={...invite,email:'expired-budget@example.test'};
   await mutate(admin,company,replacement,429);
   await query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE company_id=$1 AND id IN ($2,$3)",
@@ -292,8 +293,8 @@ test('a bounded delivery batch reserves a company claim when older account recei
   const message={to:'queued@example.test',subject:'Queue fixture',text:'Fictional queue notice'};
   await queueEmail(message,'reset:poll-first');
   await queueEmail(message,'reset:poll-second');
-  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',
-    next_at=now()-interval '1 minute' WHERE company_id IS NULL`);
+  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$1,
+    next_at=now()-interval '1 minute' WHERE company_id IS NULL`,[preparedTestDelivery()]);
   await queueEmail(message,'company-mail',undefined,companyId);
   await queueEmail({...message,resetIdentifier:'queue-fixture'},'reset:new-send');
   const unavailableReceipt:typeof fetch=async()=>new Response(null,{status:404});
