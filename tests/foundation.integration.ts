@@ -14,12 +14,16 @@ import { GET as settings, POST as update } from '../app/api/settings/route';
 import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
-import { seal, unseal, queueEmail } from '../server/email';
+import { POST as importEmployees } from '../app/api/import/route';
+import { POST as tick } from '../app/api/jobs/tick/route';
+import { tickToken } from '../server/scheduling';
+import { seal, unseal, queueEmail, sealRequest } from '../server/email';
 import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { nativeUser } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
+const preparedTestDelivery = () => sealRequest(JSON.stringify({ to: ['queued@example.test'], subject: 'Queue fixture', text: 'Fictional queue notice' }));
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
 function cookies(response:Response) {return response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');}
 async function auth(path:string,body?:unknown,cookie='') {return (body===undefined?authGET:authPOST)(request('/api/auth/'+path,body,cookie));}
@@ -430,9 +434,212 @@ async function clearOutbox() {
   await query('DELETE FROM delivery_attempts');
   await query('DELETE FROM delivery_jobs');
 }
+
+test('employee imports and individual invitations share a company budget and recovery is processed first',async()=>{
+  await clearOutbox();
+  await query('DELETE FROM request_limits');
+  const admin=await signin('admin@example.test');
+  const company=await createCompany(admin,'Invitation budget');
+  const invite={action:'invite',email:'individual-budget@example.test',role:'employee'};
+  const apply=(count:number)=>importEmployees(request('/api/import',{
+    action:'apply',type:'employees',csv:['email,role,team_id',...Array.from({length:count},(_,i)=>`budget-${i}@example.test,employee,`)].join('\n'),
+  },admin,company,{'Idempotency-Key':randomUUID()}));
+  const countJobs=async()=>(await query('SELECT count(*)::int AS n FROM delivery_jobs WHERE company_id=$1',[company])).rows[0].n;
+  await mutate(admin,company,invite);
+  await query("UPDATE delivery_jobs SET status='qa_blocked' WHERE company_id=$1",[company]);
+  assert.equal((await apply(100)).status,429);
+  assert.equal(await countJobs(),1);
+  assert.equal((await query('SELECT count(*)::int AS n FROM invitations WHERE company_id=$1',[company])).rows[0].n,1);
+  await query("UPDATE delivery_jobs SET status='pending' WHERE company_id=$1",[company]);
+  assert.equal((await apply(99)).status,200);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours',next_at=now()-interval '1 minute' WHERE company_id=$1",[company]);
+  await mutate(admin,company,{...invite,email:'next-budget@example.test'},429);
+  assert.equal(await countJobs(),100);
+
+  const email='security@example.test';
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  assert.ok((await queued(email,'Reset')).resetIdentifier);
+  const noDispatch:typeof fetch=async()=>assert.fail('Synthetic recipients do not dispatch');
+  assert.equal((await runJobs(noDispatch,1)).processed,1);
+  assert.deepEqual((await query('SELECT status FROM delivery_jobs WHERE company_id IS NULL')).rows,[{status:'qa_blocked'}]);
+  assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE company_id=$1 AND status='pending'",[company])).rows[0].n,100);
+
+  const [failed, released]=(await query<{id:string}>(
+    'SELECT id FROM delivery_jobs WHERE company_id=$1 ORDER BY id LIMIT 2',[company],
+  )).rows;
+  await query('UPDATE delivery_jobs SET created_at=now() WHERE company_id=$1 AND id<>$2',[company,failed.id]);
+  await query("UPDATE delivery_jobs SET status='failed',managed_phase='prepared',managed_request=$2,attempts=1 WHERE id=$1",[failed.id,preparedTestDelivery()]);
+  await mutate(admin,company,{...invite,email:'next-budget@example.test'});
+  const retry={action:'retryDelivery',id:failed.id};
+  await mutate(admin,company,retry,429);
+  assert.equal((await query('SELECT status FROM delivery_jobs WHERE id=$1',[failed.id])).rows[0].status,'failed');
+  await query("UPDATE delivery_jobs SET status='qa_blocked' WHERE id=$1",[released.id]);
+  const dailyLimit=await mutate(admin,company,{...invite,email:'daily-budget@example.test'},429);
+  assert.match((await dailyLimit.json()).error,/recipients in 24 hours/);
+  await mutate(admin,company,retry);
+  assert.equal((await query('SELECT status FROM delivery_jobs WHERE id=$1',[failed.id])).rows[0].status,'retry');
+
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours' WHERE company_id=$1",[company]);
+  const [unknown, receipted]=(await query<{id:string;event_key:string}>(
+    "SELECT id,event_key FROM delivery_jobs WHERE company_id=$1 AND status='pending' ORDER BY id LIMIT 2",[company],
+  )).rows;
+  await query("UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$2 WHERE id=$1",[unknown.id,preparedTestDelivery()]);
+  await query("UPDATE delivery_jobs SET status='queued',managed_phase='receipted',managed_request=$2 WHERE id=$1",[receipted.id,preparedTestDelivery()]);
+  const replacement={...invite,email:'expired-budget@example.test'};
+  await mutate(admin,company,replacement,429);
+  await query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE company_id=$1 AND id IN ($2,$3)",
+    [company,unknown.event_key.slice(11),receipted.event_key.slice(11)]);
+  await mutate(admin,company,replacement);
+  await mutate(admin,company,{...replacement,email:'expired-budget-second@example.test'});
+  await mutate(admin,company,{...replacement,email:'expired-budget-third@example.test'},429);
+  assert.equal((await state(unknown.event_key)).status,'uncertain');
+  assert.equal((await state(receipted.event_key)).status,'queued');
+  await mutate(admin,company,{action:'retryDelivery',id:unknown.id},409);
+  await mutate(admin,company,{action:'retryDelivery',id:receipted.id},409);
+});
+
 const state=async (event:string)=>(await query<{id:string;status:string;attempts:number;provider_id:string|null;managed_request:string|null;managed_phase:string|null}>(
   'SELECT id,status,attempts,provider_id,managed_request,managed_phase FROM delivery_jobs WHERE event_key=$1',[event],
 )).rows[0];
+
+test('a bounded delivery batch reserves a company claim when older account receipts are due',async()=>{
+  await clearOutbox();
+  const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
+  const message={to:'queued@example.test',subject:'Queue fixture',text:'Fictional queue notice'};
+  await queueEmail(message,'reset:poll-first');
+  await queueEmail(message,'reset:poll-second');
+  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$1,
+    next_at=now()-interval '1 minute' WHERE company_id IS NULL`,[preparedTestDelivery()]);
+  await queueEmail(message,'company-mail',undefined,companyId);
+  await queueEmail({...message,resetIdentifier:'queue-fixture'},'reset:new-send');
+  const unavailableReceipt:typeof fetch=async()=>new Response(null,{status:404});
+  assert.equal((await runJobs(unavailableReceipt,1)).processed,1);
+  assert.equal((await state('reset:new-send')).status,'qa_blocked');
+  const recipient='retry@claim.example.invalid';
+  const body=JSON.stringify({to:[recipient],subject:message.subject,text:message.text,html:'<p>Fictional queue notice</p>'});
+  await queueEmail({...message,to:recipient},'reset:retry-send');
+  const retry=await state('reset:retry-send');
+  await query(`UPDATE delivery_jobs SET status='retry',managed_phase='unknown',managed_request=$2,attempts=1
+    WHERE id=$1`,[retry.id,sealRequest(body)]);
+  const aws=await startAwsFixture({autoAccept:false});
+  await mockMail(aws,async()=>{
+    assert.equal((await runJobs(fetch,2)).processed,2);
+    assert.equal((await state('reset:retry-send')).status,'queued');
+    assert.deepEqual(aws.emailRequests.map(({key,body})=>({key,body})),[{key:'claim-'+retry.id,body}]);
+    assert.equal(aws.receiptReads.length,0);
+  });
+  assert.equal((await state('company-mail')).status,'qa_blocked');
+  assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE status='uncertain' AND next_at<=now()")).rows[0].n,2);
+  assert.equal((await runJobs(unavailableReceipt,1)).processed,1);
+  assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE status='uncertain' AND next_at<=now()")).rows[0].n,1);
+});
+
+test('a managed tick advances an eligible reset replay alongside new mail and receipts',async()=>{
+  await clearOutbox();
+  const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
+  const message={to:'recovery@claim.example.invalid',subject:'Fictional claim mail',text:'Fictional account notice'};
+  const account=(await query<{id:string;email:string}>("SELECT id,email FROM auth_user WHERE email='security@example.test'")).rows[0];
+  const previousTickSecret=process.env.JOB_TICK_SECRET;
+  const aws=await startAwsFixture({autoAccept:false,emailResponses:[503]});
+  try {
+    process.env.JOB_TICK_SECRET='fixture-tick-secret-with-at-least-32-characters';
+    await query('UPDATE auth_user SET email=$2 WHERE id=$1',[account.id,message.to]);
+    await mockMail(aws,async()=>{
+      assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
+      const reset=await queued(message.to,'Reset');
+      assert.ok(reset.resetIdentifier);
+      const retry=await state('reset:'+reset.resetIdentifier);
+      assert.equal((await runJobs(fetch,1)).processed,1);
+      const [initialRequest]=aws.emailRequests;
+      assert.equal(initialRequest.key,'claim-'+retry.id);
+      assert.equal(initialRequest.status,503);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '4 minutes' WHERE id=$1 AND status='retry'",[retry.id]);
+      const { templateOrigin: _templateOrigin, ...legacyMessage } = reset;
+      const legacyKey=createHash('sha256').update(JSON.stringify(legacyMessage)).digest('hex');
+      await query('UPDATE delivery_jobs SET event_key=$2 WHERE id=$1',[retry.id,legacyKey]);
+
+      assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
+      const expiredReset=await queued(message.to,'Reset');
+      assert.ok(expiredReset.resetIdentifier && expiredReset.resetIdentifier!==reset.resetIdentifier);
+      const expiredResetJob=await state('reset:'+expiredReset.resetIdentifier);
+      await query("UPDATE auth_verification SET expires_at=now()-interval '1 second' WHERE identifier=$1",[expiredReset.resetIdentifier]);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '6 minutes' WHERE id=$1",[expiredResetJob.id]);
+      const verificationEmail='backlogged-verification@example.test';
+      const verificationSession=await signup(verificationEmail);
+      for(let index=0;index<8;index++){
+        assert.equal((await auth('send-verification-email',{email:verificationEmail},verificationSession)).status,200);
+      }
+      const verificationJobs=(await query<{id:string;payload:string}>("SELECT id,payload FROM delivery_jobs WHERE status='pending'")).rows
+        .filter(job=>unseal(job.payload).to===verificationEmail).map(job=>job.id);
+      assert.equal(verificationJobs.length,9);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '5 minutes' WHERE id=ANY($1)",[verificationJobs]);
+      await queueEmail(message,'account:receipt');
+      await queueEmail({...message,accountId:randomUUID(),expiresAt:Date.now()-1000},'account:expired-replay');
+      const receipt=await state('account:receipt'),expired=await state('account:expired-replay');
+      await query(`UPDATE delivery_jobs SET status='queued',managed_phase='receipted',managed_request=$2,attempts=1,
+        next_at=now()-interval '3 minutes' WHERE id=$1`,[receipt.id,preparedTestDelivery()]);
+      await query(`UPDATE delivery_jobs SET status='retry',managed_phase='unknown',managed_request=$2,attempts=1
+        WHERE id=$1`,[expired.id,preparedTestDelivery()]);
+      for(let index=0;index<8;index++){
+        await queueEmail({...message,to:'fixture@example.test'},'account:competing:'+index);
+        await queueEmail({...message,to:'fixture@example.test'},'company:competing:'+index,undefined,companyId);
+      }
+      const receiptKey='claim-'+receipt.id;
+      aws.receipts.set(receiptKey,{body:'',receipt:{status:'accepted',provider_message_id:'fixture-reconciled'}});
+      const response=await tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+      assert.equal(response.status,200,await response.clone().text());
+      assert.equal((await state('account:receipt')).status,'provider_accepted');
+      assert.ok(aws.receiptReads.includes(receiptKey));
+      const replay=aws.emailRequests.slice(1).find(({key})=>key===initialRequest.key);
+      assert.equal(replay?.body,initialRequest.body);
+      assert.equal((await state('reset:'+reset.resetIdentifier)).id,retry.id);
+      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expiredResetJob.id));
+      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expired.id));
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='pending'",[verificationJobs])).rowCount);
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='qa_blocked'",[verificationJobs])).rowCount);
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE company_id=$1 AND status='qa_blocked'",[companyId])).rowCount);
+    });
+  } finally {
+    if(previousTickSecret===undefined)delete process.env.JOB_TICK_SECRET;
+    else process.env.JOB_TICK_SECRET=previousTickSecret;
+    await query('UPDATE auth_user SET email=$2 WHERE id=$1',[account.id,account.email]);
+  }
+});
+
+test('an authenticated tick stops polling overdue invitation receipts and still sends fresh mail',async()=>{
+  const admin=await signup('receipt-expiry-admin@example.invalid');
+  const companyId=await createCompany(admin,'Receipt reconciliation fixture');
+  await clearOutbox();
+  const emails=['old-unknown@example.invalid','old-accepted@example.invalid','fresh-invite@example.invalid'];
+  for(const email of emails)await mutate(admin,companyId,{action:'invite',email,role:'employee'});
+  const invitations=(await query<{id:string;email:string}>('SELECT id,email FROM invitations WHERE company_id=$1',[companyId])).rows;
+  const oldKeys=emails.slice(0,2).map(email=>'invitation:'+invitations.find(invitation=>invitation.email===email)!.id);
+  await query("UPDATE invitations SET expires_at=now()-interval '25 hours' WHERE company_id=$1 AND email=ANY($2)",[companyId,emails.slice(0,2)]);
+  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$2,
+    attempts=1,next_at=now()-interval '5 minutes' WHERE event_key=ANY($1)`,[oldKeys,preparedTestDelivery()]);
+  await query("UPDATE delivery_jobs SET status='queued',managed_phase='receipted' WHERE event_key=$1",[oldKeys[1]]);
+  const oldJobs=await Promise.all(oldKeys.map(state));
+  const previousTickSecret=process.env.JOB_TICK_SECRET;
+  const aws=await startAwsFixture({autoAccept:false});
+  try {
+    process.env.JOB_TICK_SECRET='fixture-tick-secret-with-at-least-32-characters';
+    await mockMail(aws,async()=>{
+      for(let index=0;index<2;index++) {
+        const response=await tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+        assert.equal(response.status,200);
+      }
+      assert.deepEqual(aws.emailRequests.flatMap(({recipients})=>recipients),[emails[2]]);
+      assert.ok(oldJobs.every(job=>!aws.receiptReads.includes('claim-'+job.id)));
+      const stopped=(await query('SELECT status,next_at::text AS next_at FROM delivery_jobs WHERE event_key=ANY($1)',[oldKeys])).rows;
+      assert.deepEqual(stopped,[{status:'uncertain',next_at:'infinity'},{status:'uncertain',next_at:'infinity'}]);
+    });
+  } finally {
+    if(previousTickSecret===undefined)delete process.env.JOB_TICK_SECRET;
+    else process.env.JOB_TICK_SECRET=previousTickSecret;
+    await clearOutbox();
+  }
+});
+
 const due=(id:string)=>query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[id]);
 const workerRestart=()=>promisify(execFile)(process.execPath,[
   '--import','tsx','--input-type=module','-e',
