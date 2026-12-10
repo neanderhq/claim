@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient, QueryResultRow } from 'pg';
 import { BackupCheckoutUnavailable, transaction } from './transaction';
 import { actor, boundedText, HttpError, type Actor } from './http';
@@ -263,13 +264,14 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
  });
 }
 
-async function reserveBackup(id:string,a:Actor,signal:AbortSignal) {
+async function reserveBackup(id:string,a:Actor,signal:AbortSignal,onInsert:()=>void) {
  return transaction(async c=>{
   // All instances share this transaction lock. The lease survives the staging
   // commit and needs no database connection while the client reads the download.
   await c.query("SET LOCAL statement_timeout = '2s'");
   await c.query(backupAdmissionLock);
   await c.query('DELETE FROM backup_leases WHERE expires_at<=now()');
+  onInsert();
   const lease=await c.query(`
    INSERT INTO backup_leases (id,company_id,user_id,expires_at)
    SELECT $1,$2,$3,clock_timestamp()+$4::int*interval '1 millisecond'
@@ -281,13 +283,24 @@ async function reserveBackup(id:string,a:Actor,signal:AbortSignal) {
 }
 
 async function releaseBackup(id:string,uncertainReservation=false) {
+ const deadline=AbortSignal.timeout(7_000);
  try {
-  await transaction(async c=>{
-   // A cancelled COMMIT can still have written the lease. Take the same lock
-   // before deleting so cleanup cannot race the reservation that created it.
-   if(uncertainReservation)await c.query(backupAdmissionLock);
-   await c.query('DELETE FROM backup_leases WHERE id=$1',[id]);
-  },AbortSignal.timeout(uncertainReservation?5_000:2_000));
+  for(;;){
+   try {
+    await transaction(async c=>{
+     // A cancelled COMMIT can still have written the lease. Take the same lock
+     // before deleting so cleanup cannot race the reservation that created it.
+     if(uncertainReservation)await c.query(backupAdmissionLock);
+     await c.query('DELETE FROM backup_leases WHERE id=$1',[id]);
+    },deadline);
+    return;
+   } catch(error) {
+    if(!(error instanceof BackupCheckoutUnavailable))throw error;
+    // An aborted staging checkout still occupies an admission slot until
+    // the pool settles it. Retry without holding a database connection.
+    await delay(100,undefined,{signal:deadline});
+   }
+  }
  } catch {
   // An instance crash or database outage is recovered by the lease expiry.
  }
@@ -301,9 +314,10 @@ export async function backupCompany(request:Request){
  const stagingSignal=AbortSignal.any([request.signal,deadline]);
  let reserved=false;
  let reservationSettled=false;
+ let reservationStarted=false;
  let cancelledDuringCollection=false;
  try{
-  reserved=await reserveBackup(leaseId,a,stagingSignal);
+  reserved=await reserveBackup(leaseId,a,stagingSignal,()=>{reservationStarted=true;});
   reservationSettled=true;
   if(!reserved)throw new HttpError(503,'Company backups are busy. Try again shortly.');
   const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal,()=>{cancelledDuringCollection=true;}),stagingSignal);
@@ -313,7 +327,7 @@ export async function backupCompany(request:Request){
   if(cancelledDuringCollection){
    // Let this transaction's statement expire without sending a process-ID cancellation.
    setTimeout(release,backupStatementMs).unref();
-  }else if(reserved||!reservationSettled)await releaseBackup(leaseId,!reservationSettled);
+  }else if(reserved||(!reservationSettled&&reservationStarted))await releaseBackup(leaseId,!reservationSettled);
   if(request.signal.aborted)throw new HttpError(408,'The backup request was cancelled.');
   if(error instanceof BackupCheckoutUnavailable)throw new HttpError(503,'Company backups are busy. Try again shortly.');
   if(deadline.aborted||(error as {code?:string})?.code==='57014')throw new HttpError(503,'Backup preparation timed out. Try again shortly.');

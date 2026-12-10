@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -210,6 +211,46 @@ test('cancelling after a reservation commit releases its slot without the commit
   controller.abort();
   acknowledge.resolve();
   await Promise.allSettled([cancelled]);
+ }
+});
+
+test('cancelling both queued staging checkouts releases committed backup leases',async context=>{
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const waitingPool=new Pool({...pool.options,max:1,connectionTimeoutMillis:500});
+ const occupied=await waitingPool.connect();
+ const requests=new AsyncLocalStorage<{checkouts:number}>();
+ const queued=Promise.withResolvers<void>();
+ let waiting=0;
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  const state=requests.getStore();
+  if(args.length||!state||state.checkouts++!==1)return Reflect.apply(connect,undefined,args);
+  const checkout=waitingPool.connect();
+  if(++waiting===2)queued.resolve();
+  return checkout;
+ });
+ const controllers=[new AbortController(),new AbortController()];
+ const actors=['admin','foreignAdmin'];
+ const third=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Independent backup fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+  [randomUUID(),third,people.finance.userId]);
+ const pending=controllers.map((controller,i)=>requests.run({checkouts:0},()=>
+  backupGET(new Request(request('/api/recovery',actors[i]),{signal:controller.signal}))));
+ const independent=()=>backupGET(request('/api/recovery','finance',undefined,{'x-claim-company':third}));
+ try{
+  await Promise.race([queued.promise,Promise.all(pending).then(()=>assert.fail('Both staging checkouts should be pending'))]);
+  assert.equal((await query('SELECT count(*)::int AS leases FROM backup_leases')).rows[0].leases,2);
+  controllers.forEach(controller=>controller.abort());
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[408,408]);
+  const admitted=await independent();
+  assert.equal(admitted.status,200);
+  await admitted.body?.cancel();
+ }finally{
+  intercepted.mock.restore();
+  controllers.forEach(controller=>controller.abort());
+  occupied.release();
+  await waitingPool.end();
+  await Promise.allSettled(pending);
  }
 });
 
