@@ -164,7 +164,7 @@ test('aborting a staged backup discards its connection and cancels its database 
  assert.equal(backup.companyId,second);
 });
 
-test('successive backup cancellations keep detached cleanup connections bounded',{timeout:12000},async context=>{
+test('cancelled staging stays within the database budget even when cancellation is unavailable',{timeout:22000},async context=>{
  const pool=getPool(),lock=await pool.connect();
  const realConnect=Client.prototype.connect;
  const blocked:Array<(reason:Error)=>void>=[];
@@ -177,7 +177,7 @@ test('successive backup cancellations keep detached cleanup connections bounded'
  try{
   await lock.query('BEGIN');
   await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
-  for(let index=0;index<4;index++){
+  for(let index=0;index<2;index++){
    const controller=new AbortController();
    requests.push(controller);
    const backup=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
@@ -192,8 +192,13 @@ test('successive backup cancellations keep detached cleanup connections bounded'
    observed.add(pid);
    controller.abort();
    assert.equal((await backup).status,408);
-   assert.equal(blocked.length,Math.min(index+1,2));
+   assert.equal(blocked.length,index+1);
   }
+  for(let retry=0;retry<4;retry++)assert.equal((await backupGET(request('/api/recovery','foreignAdmin'))).status,503);
+  const {rows:[{waiting}]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
+    WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
+  assert.ok(waiting<=2,'The backup admission limit applies to PostgreSQL statements still waiting after cancellation');
+  assert.equal(blocked.length,2);
  }finally{
   for(const request of requests)request.abort();
   connected.mock.restore();
@@ -201,9 +206,15 @@ test('successive backup cancellations keep detached cleanup connections bounded'
   await lock.query('ROLLBACK');
   lock.release();
  }
- const fresh=await backupGET(request('/api/recovery','foreignAdmin'));
- assert.equal(fresh.status,200);
- assert.equal((await fresh.json()).companyId,second);
+ let fresh:Response|undefined;
+ for(let retry=0;retry<65;retry++){
+  fresh=await backupGET(request('/api/recovery','foreignAdmin'));
+  if(fresh.status===200)break;
+  assert.equal(fresh.status,503);
+  await delay(200);
+ }
+ assert.equal(fresh?.status,200);
+ assert.equal((await fresh?.json()).companyId,second);
 });
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{

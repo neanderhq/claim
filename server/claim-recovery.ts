@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 import { Client, type PoolClient, type QueryResultRow } from 'pg';
 import { getPool } from '../db/client';
 import { transaction } from './transaction';
@@ -20,6 +21,7 @@ const backupBudget=64*1024*1024;
 const maxConcurrentBackups=2;
 const backupIdleMs=30_000;
 const backupStagingMs=30_000;
+const backupStatementMs=10_000;
 const backupChunkCharacters=64*1024;
 let activeBackups=0;
 let activeBackupCancellations=0;
@@ -29,7 +31,7 @@ function backupTooLarge(){
 }
 
 async function cancelBackupQuery(pid:number){
- if(activeBackupCancellations>=maxConcurrentBackups)return;
+ if(activeBackupCancellations>=maxConcurrentBackups)return false;
  activeBackupCancellations++;
  let control:Client|undefined;
  try {
@@ -37,24 +39,35 @@ async function cancelBackupQuery(pid:number){
   control=new Client({connectionString,ssl,connectionTimeoutMillis:1000,statement_timeout:1000,query_timeout:1500});
   await control.connect();
   await control.query('SELECT pg_cancel_backend($1)',[pid]);
+  const deadline=Date.now()+1000;
+  do {
+   const {rowCount}=await control.query("SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state='active'",[pid]);
+   if(!rowCount)return true;
+   await pause(25);
+  } while(Date.now()<deadline);
  } catch {
-  // The discarded staging connection also has a server-side statement timeout.
+  // Hold admission through the statement timeout when PostgreSQL cannot confirm cancellation.
  } finally {
   await control?.end().catch(()=>undefined);
   activeBackupCancellations--;
  }
+ return false;
 }
 
 // Stage bounded JSON fragments in the same snapshot as the size check and binary reads.
-export async function stageCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
+export async function stageCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal,
+ onCancellation?:(finished:Promise<boolean>)=>void){
  signal?.throwIfAborted();
  await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
  signal?.throwIfAborted();
  if(!signal)return collectCompanyBackup(c,a);
- await c.query("SET LOCAL statement_timeout='10s'");
+ await c.query(`SET LOCAL statement_timeout='${backupStatementMs}ms'`);
  signal.throwIfAborted();
  const {rows:[{pid}]}=await c.query<{pid:number}>('SELECT pg_backend_pid() AS pid');
- const cancel=()=>{void cancelBackupQuery(pid);};
+ const cancel=()=>{
+  const finished=cancelBackupQuery(pid);
+  onCancellation?.(finished);
+ };
  signal.addEventListener('abort',cancel,{once:true});
  try {
   return await collectCompanyBackup(c,a,signal);
@@ -251,12 +264,19 @@ export async function backupCompany(request:Request){
  }
  const deadline=AbortSignal.timeout(backupStagingMs);
  const stagingSignal=AbortSignal.any([request.signal,deadline]);
+ let cleanup:Promise<boolean>|undefined;
  try{
-  const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal),stagingSignal);
+  const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal,finished=>{cleanup=finished;}),stagingSignal);
   const body=streamCompanyBackup(chunks,request.signal,release);
   return new Response(body,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
  }catch(error){
-  release();
+  if(cleanup){
+   const timeout=setTimeout(release,backupStatementMs);
+   timeout.unref();
+   void cleanup.then(finished=>{
+    if(finished){clearTimeout(timeout);release();}
+   });
+  }else release();
   if(request.signal.aborted)throw new HttpError(408,'The backup request was cancelled.');
   if(deadline.aborted||(error as {code?:string})?.code==='57014')throw new HttpError(503,'Backup preparation timed out. Try again shortly.');
   throw error;
