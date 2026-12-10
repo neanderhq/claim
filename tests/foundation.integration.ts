@@ -20,6 +20,7 @@ import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } fro
 import { transaction } from '../server/transaction';
 import { tenantAuth } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
+import { readEnrollmentLink } from '../scripts/synthetic-signup';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 const preparedTestDelivery = () => sealRequest(JSON.stringify({ to: ['queued@example.test'], subject: 'Queue fixture', text: 'Fictional queue notice' }));
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
@@ -442,6 +443,7 @@ test('a managed tick sends setup enrollment ahead of revoked invitations and old
       const callbackURL=new URL((await queued(formerInvitee,'invitation')).text.split(' ').at(-1)!);
       assert.equal((await auth('sign-up/email',{email:formerInvitee,callbackURL:callbackURL.pathname+callbackURL.search})).status,200);
       const formerEnrollment=await queued(formerInvitee,'Verify');
+      assert.equal((await readEnrollmentLink(formerInvitee,origin)).href,formerEnrollment.text.split(' ').at(-1));
       await mutate(admin,companyId,{action:'revokeInvitation',id:formerEnrollment.enrollmentInvitationId});
       const formerJob=await state('enrollment-invite:'+formerEnrollment.enrollmentIdentifier+':'+formerEnrollment.enrollmentInvitationId);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '10 minutes' WHERE id=$1",[formerJob.id]);
