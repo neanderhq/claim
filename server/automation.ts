@@ -9,7 +9,7 @@ import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
-import { reviewerAssignment } from './reviewer-assignment';
+import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
 type Job = {
@@ -82,6 +82,19 @@ async function eligibleEmail(job: Job, message: Message) {
     return transaction(async c => Boolean((await c.query(
       `SELECT 1 ${reminderRecipients} AND u.email=$3 LIMIT 1`,[job.company_id,reportId,message.to],
     )).rowCount));
+  }
+  if (job.event_key.startsWith('report-comment:')) {
+    const event=job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
+    if (!event || event[2].toLowerCase()!==message.to.toLowerCase()) return false;
+    return transaction(async c => Boolean((await c.query(`
+      SELECT 1 FROM report_comments comment
+      JOIN expense_reports r ON r.company_id=comment.company_id AND r.id=comment.report_id
+      JOIN memberships m ON m.company_id=comment.company_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE comment.company_id=$1 AND comment.id=$2 AND comment.removed_at IS NULL
+        AND m.active AND lower(u.email)=lower($3) AND ${reportVisibility('m.id','m.role')}
+      LIMIT 1
+    `,[job.company_id,event[1],message.to])).rowCount));
   }
   if (!job.event_key.startsWith('invitation:')) return true;
   return transaction(async c => Boolean((await c.query(

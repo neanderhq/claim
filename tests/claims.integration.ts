@@ -342,6 +342,8 @@ test('reviewer access follows the current report assignment',async()=>{
   const reply=await mutate({action:'comment',reportId:id,body:'Owner reply'},'owner',201);
   const notices=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-comment:${reply.commentId}:%`]);
   assert.deepEqual(notices.rows.map(row=>unseal(row.payload).to),['batch-b-unassigned@example.test']);
+  const commentKeys=[originalComment.commentId,reply.commentId].map(commentId=>`report-comment:${commentId}:%`);
+  await query("UPDATE delivery_jobs SET next_at='infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
   const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
   await mutate({action:'dueDate',reportId:id,dueDate:due,version:(await view(id)).report.version},'admin');
   await runTick();
@@ -351,9 +353,15 @@ test('reviewer access follows the current report assignment',async()=>{
   await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.unassigned.id]);
   await assertNoAccess('unassigned');
   await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE $2",[company,reminderKey]);
-  await runJobs(undefined,2);
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  await runJobs(undefined,4);
   const reminders=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
   assert.deepEqual(Object.fromEntries(reminders.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  const comments=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,commentKeys])).rows;
+  assert.deepEqual(Object.fromEntries(comments.map(row=>[unseal(row.payload).to,row.status])),{
    'batch-b-owner@example.test':'qa_blocked',
    'batch-b-unassigned@example.test':'cancelled',
   });
