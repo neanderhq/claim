@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile,spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
-import { createHash,randomUUID } from 'node:crypto';
+import { createHash,createHmac,randomBytes,randomUUID } from 'node:crypto';
 import { mkdtemp,readFile,writeFile,mkdir,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,14 +35,23 @@ async function main(){
  async function stopLocal(){if(local?.exitCode===null){const exited=once(local,'exit');local.kill('SIGTERM');await exited;}}
  try{
   const key=join(directory,'key.pem'),cert=join(directory,'cert.pem');await exec('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1,DNS:localhost'],{timeout:30000});
+  const edgeSecret=randomBytes(32).toString('hex');
   // A transparent local TLS terminator preserves real secure-cookie behavior.
-  proxy=https.createServer({key:await readFile(key),cert:await readFile(cert)},(incoming,outgoing)=>{const forwarded=http.request({hostname:'127.0.0.1',port,path:incoming.url,method:incoming.method,headers:incoming.headers},response=>{outgoing.writeHead(response.statusCode||502,response.headers);response.pipe(outgoing);});forwarded.on('error',()=>{if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end('Upstream unavailable');});incoming.pipe(forwarded);});
+  proxy=https.createServer({key:await readFile(key),cert:await readFile(cert)},(incoming,outgoing)=>{
+    const requester=createHash('sha256').update(incoming.socket.remoteAddress??'loopback').digest('hex');
+    const signal=`${Math.floor(Date.now()/1000)}.${requester}`;
+    const signature=createHmac('sha256',edgeSecret).update(signal).digest('hex');
+    const headers={...incoming.headers,'x-claim-edge-requester':`${signal}.${signature}`};
+    const forwarded=http.request({hostname:'127.0.0.1',port,path:incoming.url,method:incoming.method,headers},response=>{outgoing.writeHead(response.statusCode||502,response.headers);response.pipe(outgoing);});
+    forwarded.on('error',()=>{if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end('Upstream unavailable');});
+    incoming.pipe(forwarded);
+  });
   await new Promise((resolve,reject)=>{proxy.once('error',reject);proxy.listen(0,'127.0.0.1',resolve);});const origin=`https://127.0.0.1:${proxy.address().port}`;
   const runtimeDatabase=new URL(database);if(!localCapture&&process.platform==='darwin')runtimeDatabase.hostname='host.docker.internal';
   const bundle=join(directory,'environment');
   identity=await startAuthEmulator();
   aws=await startAwsFixture();
-  config={...(localCapture?identity.environment:identity.containerEnvironment),...(localCapture?aws.environment:aws.containerEnvironment),DATABASE_URL:runtimeDatabase.href,BETTER_AUTH_URL:origin,COMPANY_SETUP_KEY:process.env.COMPANY_SETUP_KEY||randomUUID()+randomUUID()};for(const key of ['BETTER_AUTH_SECRET','EMAIL_OUTBOX_KEY','BACKUP_SIGNING_KEY','JOB_TICK_SECRET']){assert.ok(process.env[key]?.length>=32,'Supply generated '+key);config[key]=process.env[key];}
+  config={...(localCapture?identity.environment:identity.containerEnvironment),...(localCapture?aws.environment:aws.containerEnvironment),DATABASE_URL:runtimeDatabase.href,BETTER_AUTH_URL:origin,CLAIM_EDGE_REQUESTER_SECRET:edgeSecret,COMPANY_SETUP_KEY:process.env.COMPANY_SETUP_KEY||randomUUID()+randomUUID()};for(const key of ['BETTER_AUTH_SECRET','EMAIL_OUTBOX_KEY','BACKUP_SIGNING_KEY','JOB_TICK_SECRET']){assert.ok(process.env[key]?.length>=32,'Supply generated '+key);config[key]=process.env[key];}
   await writeFile(bundle,Object.entries(config).map(([key,value])=>key+'='+value).join('\n')+'\n',{mode:0o644});
   const networking=process.platform==='linux'?['--network','host','--env',`PORT=${hostPort}`]:['--publish','127.0.0.1::8080'];
   if(localCapture)startLocal();
