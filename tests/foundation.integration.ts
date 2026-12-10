@@ -291,9 +291,13 @@ test('queued report reminders submit only for recipients who retain access',asyn
   await mockMail(aws,async()=>{
     await runJobs();
     const denied=await state(jobs.find(job=>unseal(job.payload).to===reviewerEmail)!.event_key);
-    const allowed=await state(jobs.find(job=>unseal(job.payload).to===ownerEmail)!.event_key);
+    const ownerEvent=jobs.find(job=>unseal(job.payload).to===ownerEmail)!.event_key;
+    const allowed=await state(ownerEvent);
     assert.deepEqual([denied.status,denied.attempts],['cancelled',0]);
-    assert.equal(allowed.status,'provider_accepted');
+    assert.equal(allowed.status,'queued');
+    await due(allowed.id);
+    await runJobs();
+    assert.equal((await state(ownerEvent)).status,'provider_accepted');
     assert.deepEqual(aws.emailRequests.map(request=>request.recipients),[[ownerEmail]]);
   });
 });
