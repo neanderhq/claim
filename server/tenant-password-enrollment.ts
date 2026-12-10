@@ -4,6 +4,7 @@ const cost = 2 ** 17;
 const blockSize = 8;
 const keyLength = 32;
 let hashing = false;
+let waitingEnrollment: (() => void) | undefined;
 
 type Enrollment = {
   uid: string;
@@ -19,29 +20,49 @@ export class TenantPasswordEnrollmentError extends Error {
   }
 }
 
+export async function withEnrollmentSlot<T>(priority: boolean, work: () => Promise<T>) {
+  if (hashing) {
+    if (!priority || waitingEnrollment) throw new TenantPasswordEnrollmentError();
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        waitingEnrollment = undefined;
+        reject(new TenantPasswordEnrollmentError());
+      }, 1500);
+      waitingEnrollment = () => {
+        clearTimeout(timeout);
+        resolve();
+      };
+    });
+  } else {
+    hashing = true;
+  }
+  try {
+    return await work();
+  } finally {
+    const next = waitingEnrollment;
+    waitingEnrollment = undefined;
+    if (next) next();
+    else hashing = false;
+  }
+}
+
 export async function importTenantPasswordUser(
   { projectId, tenantId }: { projectId: string; tenantId: string },
   { uid, email, password, displayName, emailVerified = false }: Enrollment,
   accessToken: () => Promise<string>,
+  priority = false,
 ) {
   if (!/^[a-z0-9-]+$/.test(projectId) || !/^[A-Za-z0-9_-]+$/.test(tenantId) ||
       !uid || uid.length > 128 || password.length < 6 || password.length > 4096) {
     throw new Error('Invalid managed password enrollment.');
   }
 
-  // Standard scrypt uses 128 MiB per hash. Bound concurrent work in this server.
-  if (hashing) throw new Error('Managed password enrollment is busy. Try again.');
+  // Standard scrypt uses 128 MiB per hash. Keep one active hash and give approved enrollment a bounded turn.
   const salt = randomBytes(16);
-  hashing = true;
-  let hash: Buffer;
-  try {
-    hash = await new Promise<Buffer>((resolve, reject) => {
-      scrypt(password, salt, keyLength, { N: cost, r: blockSize, p: 1, maxmem: 256 * 1024 * 1024 },
-        (error, key) => error ? reject(error) : resolve(key));
-    });
-  } finally {
-    hashing = false;
-  }
+  const hash = await withEnrollmentSlot(priority, () => new Promise<Buffer>((resolve, reject) => {
+    scrypt(password, salt, keyLength, { N: cost, r: blockSize, p: 1, maxmem: 256 * 1024 * 1024 },
+      (error, key) => error ? reject(error) : resolve(key));
+  }));
 
   const endpoint = `https://identitytoolkit.googleapis.com/v1/projects/${projectId}/tenants/${tenantId}/accounts:batchCreate`;
   try {

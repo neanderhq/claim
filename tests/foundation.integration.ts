@@ -5,7 +5,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
-import { getPasswordMutationPool, getPool, query } from '../db/client';
+import { getPasswordMutationPool, getPasswordRecoveryPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
 import { POST as setup } from '../app/api/setup/route';
@@ -262,6 +262,39 @@ test('pending public enrollment leaves workspace reads, sign-in, and approved en
     WHERE u.email=$1 AND a.provider_id='neander-identity'`,[email]);
   assert.equal(links.rowCount,1);
 });
+
+test('approved signup gets the next enrollment slot after public signup',async context=>{
+  await query('DELETE FROM request_limits');
+  const publicEmail='enrollment-slot-public@example.test',operatorEmail='enrollment-slot-operator@example.test';
+  assert.equal((await auth('sign-up/email',{email:publicEmail})).status,200);
+  assert.equal((await auth('sign-up/email',{email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY})).status,200);
+  const form=async(email:string)=>({email,token:await enrollmentToken(email),name:'Enrollment slot fixture',password});
+  const publicForm=await form(publicEmail),operatorForm=await form(operatorEmail);
+  const first=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),operatorLookup=Promise.withResolvers<void>();
+  const provider=tenantAuth(),createUser=provider.createUser.bind(provider),lookup=provider.getUserByEmail.bind(provider);
+  let operatorStarted=false;
+  context.mock.method(provider,'createUser',async (input:Parameters<typeof createUser>[0])=>{
+    if(input.email===publicEmail){first.resolve();await release.promise;}
+    if(input.email===operatorEmail)operatorStarted=true;
+    return createUser(input);
+  });
+  context.mock.method(provider,'getUserByEmail',async (email:string)=>{
+    if(email===operatorEmail)operatorLookup.resolve();
+    return lookup(email);
+  });
+  const ordinary=auth('complete-sign-up',publicForm);
+  let approved:Promise<Response>|undefined;
+  try {
+    await Promise.race([first.promise,ordinary.then(()=>assert.fail('The initial enrollment did not enter the slot'))]);
+    approved=auth('complete-sign-up',operatorForm);
+    await Promise.race([operatorLookup.promise,approved.then(()=>assert.fail('The approved enrollment did not reach the provider lookup'))]);
+    await delay(40);
+    assert.equal(operatorStarted,false);
+  } finally {release.resolve();}
+  assert.equal((await ordinary).status,200);
+  assert.equal((await approved)?.status,200);
+  assert.equal(operatorStarted,true);
+});
 test('a login wait leaves shared reads and password recovery available',async()=>{
   await query('DELETE FROM request_limits');
   const logins=['held-login-one@example.test','held-login-two@example.test'];
@@ -359,7 +392,7 @@ test('an unavailable reset connection leaves the existing session and mailbox li
   const cookie=await signup(email);
   assert.equal((await auth('request-password-reset',{email})).status,200);
   const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
-  const pool=getPasswordMutationPool();
+  const pool=getPasswordRecoveryPool();
   const occupied=await Promise.all(Array.from({length:pool.options.max??1},()=>pool.connect()));
   try{
     assert.equal((await auth('reset-password',{token,newPassword:randomUUID()})).status,503);
@@ -369,6 +402,36 @@ test('an unavailable reset connection leaves the existing session and mailbox li
   const newPassword=randomUUID();
   assert.equal((await auth('reset-password',{token,newPassword})).status,200);
   await signin(email,newPassword);
+});
+
+test('mailbox recovery has capacity while authenticated password changes are pending',async context=>{
+  await query('DELETE FROM request_limits');
+  const resetEmail='independent-reset-capacity@example.test';
+  await signup(resetEmail);
+  assert.equal((await auth('request-password-reset',{email:resetEmail})).status,200);
+  const token=new URL((await queued(resetEmail,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const changes:{cookie:string;password:string}[]=[];
+  for(let count=0;count<(getPasswordMutationPool().options.max??1);count++){
+    changes.push({cookie:await signup(`pending-change-${count}@example.test`),password:randomUUID()});
+  }
+  const held=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const provider=tenantAuth(),update=provider.updateUser.bind(provider);
+  let waiting=0;
+  context.mock.method(provider,'updateUser',async (id:string,properties:Parameters<typeof update>[1])=>{
+    if(changes.some(change=>change.password===properties.password)){
+      if(++waiting===changes.length)held.resolve();
+      await release.promise;
+    }
+    return update(id,properties);
+  });
+  const pending=changes.map(change=>auth('change-password',{currentPassword:password,newPassword:change.password},change.cookie));
+  try {
+    await Promise.race([held.promise,Promise.all(pending).then(()=>assert.fail('Password changes did not occupy the mutation pool'))]);
+    const result=await Promise.race([auth('reset-password',{token,newPassword:randomUUID()}),
+      delay(1500,undefined,{ref:false}).then(()=>assert.fail('Recovery waited for the mutation pool'))]);
+    assert.equal(result.status,200);
+  } finally {release.resolve();await Promise.allSettled(pending);}
+  assert.ok((await Promise.all(pending)).every(response=>response.status===200));
 });
 
 test('enrollment preserves the existing session when mutation capacity is unavailable',async()=>{
@@ -399,7 +462,7 @@ function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie=
   const program=`
     import {readFileSync} from 'node:fs';
     import {POST} from './app/api/auth/[...all]/route.ts';
-    import {getPool,getPasswordMutationPool,getPasswordSignInPool} from './db/client.ts';
+    import {getPool,getPasswordMutationPool,getPasswordRecoveryPool,getPasswordSignInPool} from './db/client.ts';
     import {tenantAuth} from './server/managed-auth.ts';
     const {action,body,cookie,interruptBeforeProvider}=JSON.parse(readFileSync(0,'utf8'));
     if(interruptBeforeProvider)tenantAuth().getUserByEmail=async ()=>{
@@ -411,7 +474,7 @@ function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie=
       method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body),
     }));
     process.stdout.write(String(response.status));
-    await Promise.all([getPool().end(),getPasswordMutationPool().end(),getPasswordSignInPool().end()]);
+    await Promise.all([getPool().end(),getPasswordMutationPool().end(),getPasswordRecoveryPool().end(),getPasswordSignInPool().end()]);
   `;
   return new Promise<number|'interrupted'>((resolve,reject)=>{
     const child=spawn(process.execPath,['--import','tsx','--input-type=module','-e',program],{

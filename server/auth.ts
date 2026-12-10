@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
-import { getPasswordMutationPool, getPasswordSignInPool, query } from '../db/client';
+import { getPasswordMutationPool, getPasswordRecoveryPool, getPasswordSignInPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail, unseal } from './email';
@@ -394,7 +394,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         await tenantAuth().updateUser(uid,{password,displayName:name});
         await tenantAuth().revokeRefreshTokens(uid);
       } else {
-        const claims=await enrollPassword({uid,email,password,displayName:name,emailVerified:true});
+        const claims=await enrollPassword({uid,email,password,displayName:name,emailVerified:true},lane==='priorityEnrollment');
         if(claims.uid!==uid)throw failedCredentials();
       }
       const id=p?.id??randomUUID();
@@ -473,14 +473,14 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if(remote) {
         await tenantAuth().updateUser(uid,{password,emailVerified:true});
         await tenantAuth().revokeRefreshTokens(uid);
-      } else if((await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true})).uid!==uid) {
+      } else if((await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true},true)).uid!==uid) {
         throw failedCredentials();
       }
       await linkProfile(client,p.id,uid);
       await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
       await finishRecovery(client,p.id);
       return Response.json({success:true});
-    },{waitForReservation:true});
+    },{pool:getPasswordRecoveryPool(),waitForReservation:true});
   }
   const session=await getSession(request);
   if(!session)throw new HttpError(401,'Sign in to continue.');
