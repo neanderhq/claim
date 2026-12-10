@@ -1,13 +1,19 @@
-import { authGet, authPost } from '../../../../server/auth';
-import { handle, sameOrigin, limit, jsonBody } from '../../../../server/http';
+import { authGet, authPost, resolveAuthPostAction } from '../../../../server/auth';
+import { handle, sameOrigin, limit, jsonBody, HttpError } from '../../../../server/http';
+
+const authPrefix = '/api/auth/';
+
 export const dynamic = 'force-dynamic';
 export function GET(request: Request) { return handle(() => authGet(request)); }
 export function POST(request: Request) { return handle(async () => {
   sameOrigin(request);
-  const body = await jsonBody(request);
   const path = new URL(request.url).pathname;
+  const action = path.startsWith(authPrefix) && resolveAuthPostAction(path.slice(authPrefix.length));
+  if (!action) throw new HttpError(404, 'Unknown account action.');
+  const body = await jsonBody(request);
   const email=typeof body.email==='string'?body.email.trim().toLowerCase().slice(0,254):'';
-  await limit(`auth:${path}`,400);
-  await limit(`auth:${path}:${email}`,path.endsWith('/request-password-reset')?3:path.endsWith('/sign-in/email')||path.endsWith('/sign-up/email')?5:40);
-  return authPost(request,path.replace('/api/auth/',''),body);
+  const bucket = `auth:${authPrefix}${action.id}`;
+  await limit(bucket, 400);
+  await limit(`${bucket}:${email}`, action.limit);
+  return authPost(request, action.id, body);
 }); }
