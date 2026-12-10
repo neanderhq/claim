@@ -87,7 +87,12 @@ test('OCR monetary candidates preserve thousands and decimal punctuation without
 
 test('empty expense removal is soft and removed evidence stays stored but out of the frozen report',async()=>{
  const id=await create(),empty=await add(id,{merchant:'',expenseDate:'',categoryId:'',purpose:'',amount:'',currency:'EUR'}),removedLine=empty.lines[0].id,image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
- const receipt=await result(await uploadBytes(id,removedLine,image,'image/png','removed-line.png'),201);await mutate({action:'remove_line',reportId:id,version:(await view(id)).report.version,lineId:removedLine});assert.equal((await view(id)).lines.length,0);assert.equal((await view(id)).receipts.length,0);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);await result(await uploadBytes(id,removedLine,image,'image/png','removed-after-removal.png'),404);await mutate({action:'submit',reportId:id,version:(await view(id)).report.version},'owner',409);
+ const receipt=await result(await uploadBytes(id,removedLine,image,'image/png','removed-line.png'),201);
+ const downloadReceipt=()=>download(request('/api/receipts/'+receipt.id),{params:Promise.resolve({id:receipt.id})});
+ const activeReceipt=await downloadReceipt();assert.equal(activeReceipt.status,200);assert.deepEqual(Buffer.from(await activeReceipt.arrayBuffer()),image);
+ await mutate({action:'remove_line',reportId:id,version:(await view(id)).report.version,lineId:removedLine});
+ assert.equal((await downloadReceipt()).status,404);
+ assert.equal((await view(id)).lines.length,0);assert.equal((await view(id)).receipts.length,0);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);await result(await uploadBytes(id,removedLine,image,'image/png','removed-after-removal.png'),404);await mutate({action:'submit',reportId:id,version:(await view(id)).report.version},'owner',409);
  const valid=await add(id,{amount:'2.00'});await mutate({action:'submit',reportId:id,version:valid.report.version});const revision=(await query<{snapshot:{lines:Array<{id:string}>}}>('SELECT snapshot FROM report_revisions WHERE report_id=$1',[id])).rows[0].snapshot;assert.equal(revision.lines.length,1);assert.equal(revision.lines[0].id,valid.lines[0].id);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);
 });
 
