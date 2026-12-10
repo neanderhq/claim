@@ -443,33 +443,8 @@ async function queueDueReminders(max:number) {
     await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
     if(!(await client.query("SELECT pg_try_advisory_xact_lock(hashtext('claim-due-reminders')) AS locked")).rows[0].locked)return {queued:0};
     // Legacy transaction timestamps can precede the revision they observed.
-    // Reopen ambiguous markers and retain delivery decisions for each recipient.
     const unsentLegacyJob=`(j.managed_phase IS NOT DISTINCT FROM 'prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
       AND j.provider_id IS NULL AND j.status IN ('pending','retry','cancelled','disabled','not_configured')`;
-    const {rows:reopened}=await client.query<{company_id:string;report_id:string;due_date:string;reminder_days:number}>(`
-      WITH ambiguous AS (
-        SELECT d.company_id,d.report_id,d.due_date,d.reminder_days
-        FROM report_due_reminders d
-        JOIN expense_reports r ON r.company_id=d.company_id AND r.id=d.report_id AND r.due_date=d.due_date
-        JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
-        WHERE d.report_revision=0 AND r.revision>0
-          AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
-          AND r.due_date<=current_date+7 AND d.reminder_days=${reminderDays}
-          AND EXISTS (SELECT 1 FROM report_revisions rev
-            WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision
-              AND rev.created_at>d.created_at)
-          AND EXISTS (SELECT 1 FROM delivery_jobs j
-            WHERE j.company_id=d.company_id
-              AND j.event_key LIKE 'report-due:'||d.report_id||':'||d.due_date||':'||d.reminder_days||':%'
-              AND split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$')
-        ORDER BY d.due_date,d.report_id LIMIT $1
-      )
-      DELETE FROM report_due_reminders d USING ambiguous a
-      WHERE d.company_id=a.company_id AND d.report_id=a.report_id
-        AND d.due_date=a.due_date AND d.reminder_days=a.reminder_days
-      RETURNING d.company_id,d.report_id,d.due_date::text,d.reminder_days
-    `,[max]);
-    const reopenedKeys=new Set(reopened.map(d=>`${d.company_id}:${d.report_id}:${d.due_date}:${d.reminder_days}`));
     const requeued=await client.query(`
       WITH restored AS (
         SELECT j.id FROM delivery_jobs j
@@ -488,26 +463,48 @@ async function queueDueReminders(max:number) {
       UPDATE delivery_jobs SET status='pending',next_at=now(),last_error=NULL
       FROM restored WHERE delivery_jobs.id=restored.id
     `,[reminderDateChanged,max]);
-    const reports=(await client.query(`SELECT r.id,r.company_id,r.revision,r.title,r.due_date::text,${reminderDays} AS threshold_days,r.due_date-current_date AS days_until FROM expense_reports r JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 AND NOT EXISTS (SELECT 1 FROM report_due_reminders d WHERE d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date AND d.reminder_days=${reminderDays} AND (d.report_revision=0 OR d.report_revision>=r.revision)) ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
+    const reports=(await client.query(`
+      SELECT r.id,r.company_id,r.revision,r.title,r.due_date::text,${reminderDays} AS threshold_days,
+        r.due_date-current_date AS days_until, d.report_revision=0 AS legacy
+      FROM expense_reports r
+      JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
+      LEFT JOIN report_due_reminders d ON d.company_id=r.company_id AND d.report_id=r.id
+        AND d.due_date=r.due_date AND d.reminder_days=${reminderDays}
+      WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7
+        AND (d.report_revision IS NULL OR (d.report_revision>0 AND d.report_revision<r.revision)
+          OR (d.report_revision=0 AND r.revision>0 AND EXISTS (SELECT 1 FROM report_revisions rev
+            WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision
+              AND rev.created_at>d.created_at)
+            AND EXISTS (SELECT 1 FROM delivery_jobs j WHERE j.company_id=d.company_id
+              AND j.event_key LIKE 'report-due:'||d.report_id||':'||d.due_date||':'||d.reminder_days||':%'
+              AND split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$')))
+      ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
     let queued=requeued.rowCount??0;
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
-      const inserted=await client.query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,report_revision)
-        VALUES($1,$2,$3,$4,$5) ON CONFLICT(company_id,report_id,due_date,reminder_days) DO UPDATE SET report_revision=EXCLUDED.report_revision
-        WHERE report_due_reminders.report_revision>0 AND report_due_reminders.report_revision<EXCLUDED.report_revision RETURNING report_id`,[report.company_id,report.id,report.due_date,threshold,report.revision]);
-      if(!inserted.rowCount)continue;
-      const recipients=(await client.query(`SELECT DISTINCT m.id,u.email ${reminderRecipients}`,[report.company_id,report.id])).rows;
       const prefix=`report-due:${report.id}:${report.due_date}:${threshold}:`;
       const kept=new Set<string>();
-      if(reopenedKeys.has(`${report.company_id}:${report.id}:${report.due_date}:${threshold}`)){
-        const {rows}=await client.query<{email:string}>(`SELECT lower(substring(j.event_key from length($2)+1)) AS email
-          FROM delivery_jobs j JOIN expense_reports r ON r.company_id=j.company_id AND r.id=$4
-          WHERE j.company_id=$1 AND starts_with(j.event_key,$2)
-            AND split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$'
-            AND (NOT (${unsentLegacyJob}) OR ${revisionAtReminder('j.created_at')}=$3)`,
-        [report.company_id,prefix,report.revision,report.id]);
-        for(const {email} of rows)kept.add(email);
+      if(report.legacy){
+        // Leave the old marker intact until the entire recipient set is stable.
+        const {rows}=await client.query<{email:string;status:string;keep:boolean;total:number}>(`
+          WITH matching AS (
+            SELECT id FROM delivery_jobs WHERE company_id=$1 AND starts_with(event_key,$2)
+              AND split_part(event_key,':',5)!~'^r[1-9][0-9]{0,8}$'
+          )
+          SELECT lower(substring(j.event_key from length($2)+1)) AS email,j.status,
+            (NOT (${unsentLegacyJob}) OR ${revisionAtReminder('j.created_at')}=$3) AS keep,
+            (SELECT count(*)::int FROM matching) AS total
+          FROM delivery_jobs j JOIN matching m ON m.id=j.id
+          JOIN expense_reports r ON r.company_id=j.company_id AND r.id=$4
+          FOR UPDATE OF j SKIP LOCKED`,[report.company_id,prefix,report.revision,report.id]);
+        if(!rows.length||rows.length!==rows[0].total||rows.some(row=>row.status==='processing'))continue;
+        for(const row of rows)if(row.keep)kept.add(row.email);
       }
+      const inserted=await client.query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,report_revision)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(company_id,report_id,due_date,reminder_days) DO UPDATE SET report_revision=EXCLUDED.report_revision
+        WHERE report_due_reminders.report_revision<EXCLUDED.report_revision RETURNING report_id`,[report.company_id,report.id,report.due_date,threshold,report.revision]);
+      if(!inserted.rowCount)continue;
+      const recipients=(await client.query(`SELECT DISTINCT m.id,u.email ${reminderRecipients}`,[report.company_id,report.id])).rows;
       const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
       for(const recipient of recipients){
         const email=String(recipient.email);
@@ -517,6 +514,9 @@ async function queueDueReminders(max:number) {
       }
     }
     return {queued};
+  }).catch(error=>{
+    if(error?.code==='40001')return {queued:0}; // A concurrent worker changed a legacy row; the next tick can rescan it.
+    throw error;
   });
 }
 async function pruneRequestLimits() {

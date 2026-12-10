@@ -989,10 +989,28 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   const migration=await readFile(new URL('../drizzle/0013_claim_reminder_revision.sql',import.meta.url),'utf8');
   const backfill=migration.split('--> statement-breakpoint')[1];
   assert.ok(backfill);
+  await query("UPDATE delivery_jobs SET status='processing',managed_phase='prepared',managed_request=$2,next_at=now()+interval '5 minutes' WHERE id=$1",
+    [supersededJob.id,preparedTestDelivery()]);
   await query(backfill);
   const aws=await startAwsFixture();
   try {
     await mockMail(aws,async()=>{
+      const {rows:earlierReports}=await query<{id:string}>(`INSERT INTO expense_reports
+        (id,company_id,owner_id,title,currency,state,revision,due_date)
+        SELECT gen_random_uuid(),$1,$2,'Earlier fixture report','EUR','submitted',1,$3::date-1
+        FROM generate_series(1,21) RETURNING id`,[company,owner,date]);
+      const markerRevision=async (report:string)=>(await query<{report_revision:number}>(`SELECT report_revision
+        FROM report_due_reminders WHERE company_id=$1 AND report_id=$2 AND due_date=$3 AND reminder_days=0`,[company,report,date])).rows[0]?.report_revision;
+      await runManagedTick();
+      assert.equal(await markerRevision(accepted),0,'The legacy marker survives when the report is outside the managed batch');
+      const earlierIds=earlierReports.map(row=>row.id);
+      await query("DELETE FROM delivery_jobs WHERE company_id=$1 AND split_part(event_key,':',2)=ANY($2::text[])",[company,earlierIds]);
+      await query('DELETE FROM report_due_reminders WHERE company_id=$1 AND report_id=ANY($2::uuid[])',[company,earlierIds]);
+      await query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,earlierIds]);
+
+      await runManagedTick();
+      assert.equal(await markerRevision(superseded),0,'A report with an in-flight legacy job waits for its outcome');
+      await due(supersededJob.id);
       await runTick();
       assert.equal((await state(key(accepted))).id,acceptedJob.id);
       assert.equal((await state(legacyReviewerKey)).status,'cancelled');
