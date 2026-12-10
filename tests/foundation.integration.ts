@@ -3,6 +3,7 @@ import { test, after } from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -285,15 +286,40 @@ test('queued report reminders submit only for recipients who retain access',asyn
   const jobs=(await query<{event_key:string;status:string;payload:string}>('SELECT event_key,status,payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-due:${report}:%`])).rows;
   assert.deepEqual(jobs.map(job=>unseal(job.payload).to).sort(),[ownerEmail,reviewerEmail]);
   assert.ok(jobs.every(job=>job.status==='pending'));
-  await query('UPDATE memberships SET active=false WHERE id=$1 AND company_id=$2',[reviewer,company]);
+  const reviewerEvent=jobs.find(job=>unseal(job.payload).to===reviewerEmail)!.event_key;
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE event_key=$1",[reviewerEvent]);
 
   const aws=await startAwsFixture();
   await mockMail(aws,async()=>{
+    let revocation!:ReturnType<typeof mutate>;
+    let worker!:ReturnType<typeof runJobs>;
+    await transaction(async c=>{
+      const companyLock='SELECT id FROM companies WHERE id=$1 FOR UPDATE';
+      await c.query(companyLock,[company]);
+      revocation=mutate(ownerCookie,company,{action:'member',id:reviewer,role:'manager',active:false,version:1});
+      let revocationWaiting=false;
+      for(let n=0;n<100&&!revocationWaiting;n++){
+        revocationWaiting=Boolean((await query(
+          "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query=$1",[companyLock],
+        )).rowCount);
+        if(!revocationWaiting)await delay(10);
+      }
+      assert.ok(revocationWaiting,'The settings update is queued on the company row');
+      worker=runJobs(fetch,1);
+      let attemptReserved=false;
+      for(let n=0;n<100&&!attemptReserved;n++){
+        attemptReserved=(await state(reviewerEvent)).attempts===1;
+        if(!attemptReserved)await delay(10);
+      }
+      assert.ok(attemptReserved,'The worker saved the attempt while company access was changing');
+      assert.equal(aws.emailRequests.length,0);
+    });
+    await Promise.all([revocation,worker]);
     await runJobs();
-    const denied=await state(jobs.find(job=>unseal(job.payload).to===reviewerEmail)!.event_key);
+    const denied=await state(reviewerEvent);
     const ownerEvent=jobs.find(job=>unseal(job.payload).to===ownerEmail)!.event_key;
     const allowed=await state(ownerEvent);
-    assert.deepEqual([denied.status,denied.attempts],['cancelled',0]);
+    assert.deepEqual([denied.status,denied.attempts,denied.managed_phase],['cancelled',1,'prepared']);
     assert.equal(allowed.status,'queued');
     await due(allowed.id);
     await runJobs();
@@ -305,7 +331,8 @@ test('queued report reminders submit only for recipients who retain access',asyn
 test('queued comments and legacy approval notices respect current review access',async()=>{
   await query('DELETE FROM auth_rate_limit');
   await query('DELETE FROM request_limits');
-  const ownerCookie=await signup('review-mail-owner@example.invalid');
+  const ownerEmail='review-mail-owner@example.invalid';
+  const ownerCookie=await signup(ownerEmail);
   const company=await createCompany(ownerCookie,'Review mail fixture');
   const owner=(await snapshot(ownerCookie,company)).people[0].id;
   const activeEmail='review-mail-active@example.invalid', formerEmail='review-mail-former@example.invalid';
@@ -325,30 +352,39 @@ test('queued comments and legacy approval notices respect current review access'
   const active=await addReviewer(activeEmail), former=await addReviewer(formerEmail);
   const commented=await assignment(former,'pending');
   const current=await assignment(active,'pending'), revoked=await assignment(active,'revoked');
+  const ownerDecision=await assignment(active,'changes_requested');
+  const disabledDecision=await assignment(active,'changes_requested');
+  await query('UPDATE expense_reports SET owner_id=$1 WHERE company_id=$2 AND id=$3',[former,company,disabledDecision.report]);
   await clearOutbox();
   const comment=await createClaim(request('/api/claims',{action:'comment',reportId:commented.report,body:'I added the missing reference.'},ownerCookie,company));
   assert.equal(comment.status,201);
   const commentEvent=`report-comment:${(await comment.json()).commentId}:${formerEmail}`;
   assert.equal((await state(commentEvent)).status,'pending');
-  await mutate(ownerCookie,company,{action:'member',id:former,role:'employee',active:true,version:1});
+  await mutate(ownerCookie,company,{action:'member',id:former,role:'employee',active:false,version:1});
 
   for(const approval of [current,revoked]) {
     const payload=seal({to:activeEmail,subject:'A Claim report is ready for review',text:`Sign in to review it: ${origin}/claims?id=${approval.report}`});
     await query('INSERT INTO delivery_jobs(id,company_id,event_key,payload) VALUES($1,$2,$3,$4)',[randomUUID(),company,`approval:${approval.id}`,payload]);
   }
+  const allowedOwnerEvent=`decision:${ownerDecision.report}:1:manager`;
+  const disabledOwnerEvent=`decision:${disabledDecision.report}:1:manager`;
+  for(const [event,to,report] of [[allowedOwnerEvent,ownerEmail,ownerDecision.report],[disabledOwnerEvent,formerEmail,disabledDecision.report]]) {
+    await queueEmail({to,subject:'Changes were requested on your Claim report',text:`Sign in to see feedback: ${origin}/claims?id=${report}`},event,undefined,company);
+  }
   const aws=await startAwsFixture();
   await mockMail(aws,async()=>{
     await runJobs();
-    for(const event of [commentEvent,`approval:${revoked.id}`]) {
+    for(const event of [commentEvent,`approval:${revoked.id}`,disabledOwnerEvent]) {
       const row=await state(event);
       assert.deepEqual([row.status,row.attempts],['cancelled',0]);
     }
     const allowed=await state(`approval:${current.id}`);
     assert.equal(allowed.status,'queued');
+    assert.equal((await state(allowedOwnerEvent)).status,'queued');
     await due(allowed.id);
     await runJobs();
     assert.equal((await state(`approval:${current.id}`)).status,'provider_accepted');
-    assert.deepEqual(aws.emailRequests.map(request=>request.recipients),[[activeEmail]]);
+    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,ownerEmail]);
   });
 });
 

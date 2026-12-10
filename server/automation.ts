@@ -59,21 +59,19 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
   }
 }
 
-async function eligibleEmail(job: Job, message: Message) {
+async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
   if (message.accountId) {
-    return transaction(async c => {
-      const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
-      if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
-      if (!message.resetIdentifier) return true;
-      return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
-    });
+    const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
+    if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
+    if (!message.resetIdentifier) return true;
+    return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
   }
   const reminder = job.event_key.startsWith('report-due:');
   const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
   if (message.report) {
     const {id, recipientId, approvalId, role} = message.report;
     const approvalAccess = job.event_key.startsWith('report-comment:') ? 'current' : 'historical';
-    return transaction(async c => Boolean((await c.query(`
+    return Boolean((await c.query(`
       SELECT 1 FROM expense_reports r
       JOIN memberships m ON m.company_id=r.company_id AND m.id=$3
       JOIN auth_user u ON u.id=m.user_id
@@ -84,11 +82,11 @@ async function eligibleEmail(job: Job, message: Message) {
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
-    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder])).rowCount));
+    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
   if (legacyApproval) {
-    return transaction(async c => Boolean((await c.query(`
+    return Boolean((await c.query(`
       SELECT 1 FROM report_approvals ap
       JOIN expense_reports r ON r.company_id=ap.company_id AND r.id=ap.report_id
       JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id
@@ -96,24 +94,39 @@ async function eligibleEmail(job: Job, message: Message) {
       WHERE ap.company_id=$1 AND ap.id=$2 AND m.active AND lower(u.email)=lower($3) AND ${pendingApproval}
         AND ((ap.stage='manager' AND r.state IN ('submitted','manager_review'))
           OR (ap.stage='finance' AND r.state='finance_review'))
-    `,[job.company_id,legacyApproval,message.to])).rowCount));
+    `,[job.company_id,legacyApproval,message.to])).rowCount);
+  }
+  const legacyOwnerDecision = job.event_key.match(/^decision:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([1-9][0-9]{0,8}):(manager|finance)$/i);
+  if (legacyOwnerDecision) {
+    const [,reportId,revision,stage] = legacyOwnerDecision;
+    return Boolean((await c.query(`
+      SELECT 1 FROM expense_reports r
+      JOIN memberships m ON m.company_id=r.company_id AND m.id=r.owner_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE r.company_id=$1 AND r.id=$2 AND m.active AND lower(u.email)=lower($5)
+        AND EXISTS (
+          SELECT 1 FROM report_approvals ap
+          WHERE ap.company_id=r.company_id AND ap.report_id=r.id AND ap.revision=$3 AND ap.stage=$4
+            AND (ap.decision='changes_requested' OR (ap.stage='finance' AND ap.decision='approved'))
+        )
+    `,[job.company_id,reportId,revision,stage,message.to])).rowCount);
   }
   if (!job.event_key.startsWith('invitation:')) {
     // Old report jobs lack a trustworthy recipient binding.
     return !/^(report-due|report-comment|approval|decision):/.test(job.event_key) && !message.text.includes('/claims?id=');
   }
-  return transaction(async c => Boolean((await c.query(
+  return Boolean((await c.query(
     "SELECT i.id FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by WHERE i.id=$1 AND i.company_id=$2 AND i.email=$3 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>now() AND m.active AND m.role='admin'",
     [job.event_key.slice(11),job.company_id,message.to],
-  )).rowCount));
+  )).rowCount);
 }
 
-async function deliver(job: Job, transport: typeof fetch) {
+async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | null> {
   const key = 'claim-' + job.id;
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
-  if (message && !await eligibleEmail(job,message)) {
+  if (message && !await transaction(c=>eligibleEmail(c,job,message))) {
     if (!mayHaveSubmitted) return {
       status:'cancelled',
       detail:message.accountId || job.event_key.startsWith('invitation:')
@@ -147,7 +160,32 @@ async function deliver(job: Job, transport: typeof fetch) {
     `,[job.id,job.claim_until,job.managed_request??sealRequest(body!)]));
     if (!saved.rowCount) return null;
   }
-  const res = await emailRequest(key,body,transport).catch(() => null);
+  const send = (requestBody: string | undefined) => emailRequest(key,requestBody,transport).catch(() => null);
+  let res: Response | null;
+  if (message && body!==undefined && job.company_id) {
+    // The attempt and its exact payload are durable. Hold a shared lock through the
+    // gateway handoff so a committed company access change wins the final check.
+    const submission = await transaction(async c => {
+      await c.query("SET LOCAL lock_timeout = '5s'");
+      const company = await c.query('SELECT id FROM companies WHERE id=$1 FOR SHARE',[job.company_id]);
+      if (!company.rowCount || !await eligibleEmail(c,job,message)) return null;
+      return {response:await send(body)};
+    }).catch((error: unknown)=>{
+      if (error && typeof error==='object' && 'code' in error && error.code==='55P03') return 'lock_busy' as const;
+      throw error;
+    });
+    if (submission==='lock_busy') return {
+      status:job.attempts<4?'retry':mayHaveSubmitted?'uncertain':'failed',
+      phase:mayHaveSubmitted?undefined:'prepared',
+      detail:'Company access is changing; the gateway was not contacted for this attempt',
+    };
+    if (submission) res=submission.response;
+    else {
+      if (!mayHaveSubmitted) return {status:'cancelled',detail:'Company recipient is no longer eligible',phase:'prepared'};
+      lookup=true;
+      res=await send(undefined);
+    }
+  } else res=await send(body);
   if (res?.ok) {
     const receipt = parseReceipt(await res.json().catch(() => null));
     if (receipt) return receipt;
@@ -156,8 +194,7 @@ async function deliver(job: Job, transport: typeof fetch) {
     return {status:job.prior_status==='queued'&&res?.status!==404?'queued':'uncertain',detail:'Managed receipt is currently unavailable'};
   }
   if (res?.status===409) return {status:'rejected',detail:'Managed email key was already used for a different message'};
-  const definite = res && res.status>=400 && res.status<500 && res.status!==408;
-  if (definite && !mayHaveSubmitted) {
+  if (res && res.status>=400 && res.status<500 && res.status!==408 && !mayHaveSubmitted) {
     if (res.status===400) return {status:'rejected',detail:'Managed email rejected the request',phase:'prepared' as const};
     if (res.status!==429 || job.attempts>=4) return {status:'failed',detail:'Managed email HTTP '+res.status,phase:'prepared' as const};
     return {status:'retry',detail:'Managed email throttled the request before queueing',phase:'prepared' as const};
