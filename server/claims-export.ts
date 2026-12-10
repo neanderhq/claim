@@ -52,6 +52,9 @@ export async function createFinanceExport(actor:Actor){
  return transaction(async c=>{
   if((await c.query('SELECT restored_from FROM companies WHERE id=$1',[actor.company_id])).rows[0]?.restored_from)throw new HttpError(409,'Restored copies are read-only');
   await c.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[actor.company_id]);
+  // Keep membership changes serialized with the export even when writers skip the company lock.
+  const membership=await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active AND role IN ('finance','admin') FOR SHARE",[actor.id,actor.company_id,actor.user_id]);
+  if(!membership.rowCount)throw new HttpError(403,'Finance access is required to create exports.');
   const reports=(await c.query("SELECT r.id AS report_id,r.title,r.currency,r.revision,rv.id AS revision_id,rv.snapshot,rv.sha256,rv.supersedes_id,(SELECT prior.revision FROM report_revisions prior WHERE prior.company_id=rv.company_id AND prior.id=rv.supersedes_id) AS supersedes_revision FROM expense_reports r JOIN report_revisions rv ON rv.company_id=r.company_id AND rv.report_id=r.id AND rv.revision=r.revision WHERE r.company_id=$1 AND r.state='approved' ORDER BY r.currency,r.id",[actor.company_id])).rows;
   if(!reports.length)throw new HttpError(409,'There are no approved, unexported reports to export.');
   const currency=String(reports[0].currency),selected=reports.filter(r=>r.currency===currency);
