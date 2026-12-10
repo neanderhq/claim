@@ -10,6 +10,7 @@ import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
+import { assertInvitationCapacity } from './invitation-budget';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; retryAfterSeconds?:number};
@@ -182,14 +183,26 @@ export function canRetryDelivery(status:string,attempts:number,phase:Phase|null,
 
 export async function retryDelivery(client: PoolClient, id: string, companyId: string) {
   const row=(await client.query(
-    "SELECT status,attempts,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE id=$1 AND company_id=$2 FOR UPDATE",
+    "SELECT event_key,status,attempts,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE id=$1 AND company_id=$2 FOR UPDATE",
     [id,companyId],
   )).rows[0];
   if (!row || !canRetryDelivery(row.status,row.attempts,row.managed_phase,row.has_payload)) return 0;
+  if (row.status==='failed' && row.event_key.startsWith('invitation:')) await assertInvitationCapacity(client,companyId,0,1);
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-export async function runJobs(transport: typeof fetch=fetch, max=20) {
+type DeliveryPreference = 'account-send' | 'account-reset' | 'account-receipt' | 'company';
+
+const eligibleAccountSend = `company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
+  AND (managed_phase IS NULL OR managed_phase='prepared' OR (status='retry' AND managed_phase='unknown'))`;
+
+const overdueInvitationReceipt = `COALESCE(managed_phase IN ('unknown','receipted'),false) AND EXISTS (
+  SELECT 1 FROM invitations i WHERE i.company_id=delivery_jobs.company_id
+    AND delivery_jobs.event_key='invitation:' || i.id::text AND i.expires_at<now()-interval '1 day'
+)`;
+const expiredReceiptDetail = 'The invitation expired and the automatic receipt lookup window ended without confirmation';
+
+export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
@@ -198,23 +211,45 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
       WHERE status='processing' AND next_at<now() RETURNING id,status
     `);
     for (const row of stale.rows) await attempt(client,row.id,{status:row.status,detail:'Interrupted email worker'});
+    const overdue=await client.query(`
+      WITH overdue AS (
+        SELECT id FROM delivery_jobs
+        WHERE next_at<>'infinity' AND status IN ('queued','uncertain','retry') AND ${overdueInvitationReceipt}
+        ORDER BY next_at,id LIMIT 100 FOR UPDATE SKIP LOCKED
+      )
+      UPDATE delivery_jobs SET status='uncertain',next_at='infinity',last_error=$1
+      FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id
+    `,[expiredReceiptDetail]);
+    for (const row of overdue.rows) await attempt(client,row.id,{status:'uncertain',detail:expiredReceiptDetail});
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
+    const preference:DeliveryPreference=i===1?'company':first;
     const job = await transaction(async client => (await client.query<Job>(`
       WITH due AS (
         SELECT id,status FROM delivery_jobs
         WHERE next_at<=now() AND (
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
-        )
-        ORDER BY next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        ) AND NOT (${overdueInvitationReceipt})
+        ORDER BY CASE
+          WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
+          WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
+            AND EXISTS (
+              SELECT 1 FROM auth_verification link
+              WHERE link.identifier=substring(delivery_jobs.event_key from 7) AND link.expires_at>now()
+            ) THEN 0
+          WHEN $1::text='account-receipt' AND company_id IS NULL
+            AND status IN ('queued','uncertain') THEN 0
+          WHEN ${eligibleAccountSend} THEN 1
+          ELSE 2
+        END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,
         (SELECT name FROM companies WHERE id=j.company_id) AS company_name
-    `)).rows[0]);
+    `,[preference])).rows[0]);
     if (!job) break;
     let result: Delivery | null;
     try {
@@ -287,12 +322,35 @@ export async function runTick() {
   return {...delivery,...due,...ocr};
 }
 
+async function classifyLegacyAccountMail() {
+  await transaction(async client => {
+    const {rows} = await client.query<{id:string;event_key:string;payload:string}>(`
+      SELECT id,event_key,payload FROM delivery_jobs
+      WHERE company_id IS NULL AND event_key~'^[0-9a-f]{64}$' AND payload<>''
+        AND created_at>now()-interval '1 hour'
+        AND status IN ('pending','retry','not_configured','disabled')
+      ORDER BY created_at,id LIMIT 250 FOR UPDATE SKIP LOCKED
+    `);
+    for (const job of rows) {
+      let identifier;
+      try { identifier=unseal(job.payload).resetIdentifier; }
+      catch { /* Leave unreadable data for the usual worker failure handling. */ }
+      const key=identifier&&/^[A-Za-z0-9_-]{43}$/.test(identifier) ? 'reset:'+identifier : 'legacy:'+job.event_key;
+      // The gateway uses the job ID, so a replay continues with the same idempotency key and payload.
+      await client.query('UPDATE delivery_jobs SET event_key=$2 WHERE id=$1',[job.id,key]);
+    }
+  });
+}
+
 export async function runManagedTick() {
   // Independent bounded batches fit within the function callback window.
   // Database claims and leases deduplicate work across overlapping invocations.
+  await classifyLegacyAccountMail();
   const [,due,ocr,...delivery]=await Promise.all([
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
-    ...Array.from({length:4},()=>runJobs(undefined,2)),
+    runJobs(undefined,2,'account-receipt'),
+    runJobs(undefined,2,'account-reset'),
+    ...Array.from({length:2},()=>runJobs(undefined,2)),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }
