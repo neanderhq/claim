@@ -154,7 +154,7 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  let firstDecision=true;
  if(hasExceptionDecisions)for(const report of reports){
   signal?.throwIfAborted();
-  for(const id of await findCurrentDecisionIds(c,a,report)){
+  for(const id of await findCurrentDecisionIds(c,a,report,signal)){
    append(`${firstDecision?'':','}${JSON.stringify(id)}`);
    firstDecision=false;
   }

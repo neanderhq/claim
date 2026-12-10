@@ -7,6 +7,7 @@ import { approvalAllowed, assertTransition } from '../lib/lifecycle.ts';
 import { duplicateKey } from '../lib/duplicates.ts';
 import { toCsv } from '../lib/csv.ts';
 import { restoreCompanyBackup, stageCompanyBackup, streamCompanyBackup } from '../server/claim-recovery.ts';
+import { currentDecisionIds } from '../server/claims.ts';
 import { handle } from '../server/http.ts';
 
 test('money uses exact minor units and half-even rounding', () => {
@@ -63,6 +64,25 @@ test('backup rejects an oversized projection before reading payload rows', async
 });
 
 const recoveryActor = { id: 'admin', company_id: 'company', user_id: 'user', role: 'admin' };
+
+test('backup stops exception evidence reads after cancellation even when the active query returns', async () => {
+  const controller = new AbortController();
+  const observed = [];
+  const client = {
+    async query(sql) {
+      observed.push(sql);
+      if (sql.includes('SELECT * FROM expense_lines WHERE')) return { rows: [{ id:'expense', original_minor:null, company_minor:null }] };
+      if (sql.includes('FROM receipts r')) return { rows: [] };
+      if (sql.includes('FROM company_policy')) {
+        controller.abort();
+        return { rows: [{ receipt_threshold_minor:0, version:1 }] };
+      }
+      assert.fail('Exception evidence read continued after the backup was cancelled');
+    },
+  };
+  await assert.rejects(currentDecisionIds(client,recoveryActor,{id:'report',owner_id:'owner'},controller.signal),{name:'AbortError'});
+  assert.equal(observed.length,3);
+});
 
 test('backup rejects oversized metadata without fetching its payload or binary files', async () => {
   const budget = 64 * 1024 * 1024;

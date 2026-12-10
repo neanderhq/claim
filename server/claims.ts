@@ -48,9 +48,13 @@ function money(body:Row,company:string) {
   }catch(e){if(e instanceof HttpError)throw e;throw new HttpError(400,(e as Error).message);}
 }
 export type Exception={lineId:string;type:string;severity:'block'|'warning';message:string;evidence:string;overridable:boolean;decision?:Row};
-async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:Row[]) {
-  const policy=(await c.query('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[a.company_id])).rows[0];
-  const decisions=(await c.query('SELECT * FROM expense_exception_decisions WHERE company_id=$1 AND line_id IN (SELECT id FROM expense_lines WHERE report_id=$2 AND company_id=$1) ORDER BY created_at DESC',[a.company_id,report.id])).rows;
+async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:Row[],signal?:AbortSignal) {
+  const read = (sql:string,params:unknown[])=>{
+    signal?.throwIfAborted();
+    return c.query(sql,params);
+  };
+  const policy=(await read('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[a.company_id])).rows[0];
+  const decisions=(await read('SELECT * FROM expense_exception_decisions WHERE company_id=$1 AND line_id IN (SELECT id FROM expense_lines WHERE report_id=$2 AND company_id=$1) ORDER BY created_at DESC',[a.company_id,report.id])).rows;
   const result:Exception[]=[];
   for(const line of lines){
     function add(type:string,message:string,severity:'block'|'warning',overridable:boolean,details:unknown){const evidence=digest({line,receipts:receipts.filter(r=>r.line_id===line.id).map(r=>[r.id,r.sha256]),policy,details});result.push({lineId:String(line.id),type,severity,message,overridable,evidence,decision:decisions.find(d=>d.line_id===line.id&&d.type===type&&d.evidence===evidence)});}
@@ -58,21 +62,22 @@ async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:R
     if(line.original_minor===null||BigInt(String(line.original_minor))<=0n)missing.push('positive amount');
     if(line.company_minor===null)missing.push('exchange rate and rate date');
     if(missing.length)add('missing_fields',`Complete: ${missing.join(', ')}.`,'block',false,missing);
-    const category=(await c.query('SELECT threshold_minor FROM categories WHERE company_id=$1 AND id=$2',[a.company_id,line.category_id])).rows[0];
+    const category=(await read('SELECT threshold_minor FROM categories WHERE company_id=$1 AND id=$2',[a.company_id,line.category_id])).rows[0];
     if(line.company_minor!==null){
       if(!receipts.some(r=>r.line_id===line.id)&&BigInt(String(line.company_minor))>=BigInt(policy.receipt_threshold_minor))add('missing_receipt','A receipt is required at or above the company threshold.','block',true,policy);
       if(category?.threshold_minor!==null&&category?.threshold_minor!==undefined&&BigInt(String(line.company_minor))>BigInt(category.threshold_minor))add('category_threshold','Amount exceeds the category review threshold.','block',true,category);
       if(line.normalized_merchant&&line.expense_date){
-        const matches=await c.query('SELECT l.id FROM expense_lines l JOIN expense_reports r ON r.company_id=l.company_id AND r.id=l.report_id WHERE l.company_id=$1 AND r.owner_id=$2 AND l.id<>$3 AND l.normalized_merchant=$4 AND l.expense_date=$5 AND l.company_minor=$6 AND l.removed_at IS NULL ORDER BY l.id',[a.company_id,report.owner_id,line.id,line.normalized_merchant,line.expense_date,line.company_minor]);
+        const matches=await read('SELECT l.id FROM expense_lines l JOIN expense_reports r ON r.company_id=l.company_id AND r.id=l.report_id WHERE l.company_id=$1 AND r.owner_id=$2 AND l.id<>$3 AND l.normalized_merchant=$4 AND l.expense_date=$5 AND l.company_minor=$6 AND l.removed_at IS NULL ORDER BY l.id',[a.company_id,report.owner_id,line.id,line.normalized_merchant,line.expense_date,line.company_minor]);
         if(matches.rowCount)add('possible_duplicate','Another expense by this employee has the same merchant, date and company amount. Review both; neither has been deleted.','warning',true,matches.rows);
       }
     }
     const hashes=receipts.filter(r=>r.line_id===line.id).map(r=>r.sha256);
-    if(hashes.length){const matches=await c.query('SELECT DISTINCT other.id FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.id<>own.id JOIN expense_lines ol ON ol.company_id=other.company_id AND ol.id=other.line_id AND ol.removed_at IS NULL WHERE own.company_id=$1 AND own.line_id=$2 ORDER BY other.id',[a.company_id,line.id]);if(matches.rowCount)add('identical_receipt','Identical receipt bytes already exist in this company. Manager or finance review with a reason is required.','block',true,matches.rows);}
+    if(hashes.length){const matches=await read('SELECT DISTINCT other.id FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.id<>own.id JOIN expense_lines ol ON ol.company_id=other.company_id AND ol.id=other.line_id AND ol.removed_at IS NULL WHERE own.company_id=$1 AND own.line_id=$2 ORDER BY other.id',[a.company_id,line.id]);if(matches.rowCount)add('identical_receipt','Identical receipt bytes already exist in this company. Manager or finance review with a reason is required.','block',true,matches.rows);}
   }
   return {exceptions:result,history:decisions};
 }
-async function activeExpenseLines(c:PoolClient,companyId:string,reportId:string){
+async function activeExpenseLines(c:PoolClient,companyId:string,reportId:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
   return (await c.query('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL ORDER BY id',[companyId,reportId])).rows;
 }
 async function details(c:PoolClient,a:Actor,report:Row){
@@ -93,13 +98,14 @@ async function details(c:PoolClient,a:Actor,report:Row){
   return {report,lines,receipts,approvals,comments,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner:report.owner_id===a.id,canEdit:report.owner_id===a.id&&report.state==='draft',canOverride:report.owner_id!==a.id&&['admin','manager','finance'].includes(a.role),canStartReview:report.state==='submitted'&&approvals.some(x=>x.approver_id===a.id&&x.active&&x.stage==='manager'&&x.decision==='pending')&&['manager','admin'].includes(a.role)&&report.owner_id!==a.id,canDecide:approvals.some(x=>x.approver_id===a.id&&x.active&&x.decision==='pending'&&x.stage==='manager'&&report.state==='manager_review'&&['manager','admin'].includes(a.role))||canFinanceDecide||canAdminFallback,canExport,canCorrect:['finance','admin'].includes(a.role)&&['approved','exported'].includes(String(report.state)),canArchive:['finance','admin'].includes(a.role)&&report.state==='exported',canRestore:['finance','admin'].includes(a.role)&&report.state==='archived'};
 }
 export async function refreshExceptionEvidence(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4',[item.evidence,a.company_id,item.lineId,item.type]);}
-export async function currentDecisionIds(c:PoolClient,a:Actor,report:{id:string;owner_id:string}){
-  const lines=await activeExpenseLines(c,a.company_id,report.id);
+export async function currentDecisionIds(c:PoolClient,a:Actor,report:{id:string;owner_id:string},signal?:AbortSignal){
+  const lines=await activeExpenseLines(c,a.company_id,report.id,signal);
+  signal?.throwIfAborted();
   const receipts=(await c.query(
     'SELECT r.id,r.line_id,r.sha256 FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',
     [a.company_id,report.id],
   )).rows;
-  const review=await exceptions(c,a,report,lines,receipts);
+  const review=await exceptions(c,a,report,lines,receipts,signal);
   return review.exceptions.flatMap(item=>item.decision?.id?[String(item.decision.id)]:[]);
 }
 export async function refreshExceptionEvidenceForDecisions(c:PoolClient,a:Actor,report:Row,decisionIds:Set<string>){if(!decisionIds.size)return;const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4 AND id=ANY($5::uuid[])',[item.evidence,a.company_id,item.lineId,item.type,[...decisionIds]]);}
