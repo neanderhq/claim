@@ -537,7 +537,8 @@ test('the company receipt allowance includes retained originals and concurrent u
  const frozen=await revision();
  assert.ok(frozen.snapshot.receipts.some((receipt:{id:string})=>receipt.id===evidence.id));
  const recipientReport=await create(recipient);
- const recipientLine=(await add(recipientReport,{...fields,amount:'2.00'},recipient)).lines[0].id;
+ const recipientCurrency=(await view(recipientReport,recipient)).report.currency;
+ const recipientLine=(await add(recipientReport,{...fields,categoryId:evidenceCategory,currency:recipientCurrency,amount:'2.00'},recipient)).lines[0].id;
  const line = first.lines[0].id;
  const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
    SELECT count(*)::int AS receipts, coalesce(sum(octet_length(original)),0)::int AS bytes,
@@ -637,6 +638,15 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.deepEqual((await result(await settingsPOST(request('/api/settings',who,reclaimedAction)))).reclaimed,{receipts:0,bytes:0});
  const separateBytes=await sharp({create:{width:4,height:4,channels:3,background:'beige'}}).png().toBuffer();
  const separateReceipt=await result(await uploadBytes(recipientReport,recipientLine,separateBytes,'image/png','recovered.png',recipient),201);
+ const readyRecipient=await view(recipientReport,recipient);
+ assert.deepEqual(readyRecipient.exceptions.filter((flag:{severity:string})=>flag.severity==='block').map((flag:{message:string})=>flag.message),[]);
+ await mutate({action:'submit',reportId:recipientReport,version:readyRecipient.report.version},recipient);
+ await mutate({action:'withdraw',reportId:recipientReport,version:(await view(recipientReport,recipient)).report.version},recipient);
+ const sameLineDuplicate=await result(await uploadBytes(recipientReport,recipientLine,separateBytes,'image/png','same-line-duplicate.png',recipient),201);
+ const recipientRevision=(await query<{snapshot:{receipts:{id:string}[]}}>(
+   'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=1',[second,recipientReport],
+ )).rows[0];
+ assert.deepEqual(recipientRevision.snapshot.receipts.map(receipt=>receipt.id),[separateReceipt.id]);
 
  const draft=(await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'4.00'},recipient));
  const occupiedLine=draft.lines[0].id;
@@ -650,11 +660,11 @@ test('the company receipt allowance includes retained originals and concurrent u
  const duplicate=await result(await uploadBytes(evidenceReport,occupiedLine,duplicateBytes,'image/png','inactive-duplicate.png',recipient),201);
  await result(await uploadBytes(activeReport,activeLine,duplicateBytes,'image/png','active-duplicate.png',who),201);
  const unusedBytes=await sharp({create:{width:3,height:3,channels:3,background:'indigo'}}).png().toBuffer();
- const unusedHash=createHash('sha256').update(unusedBytes).digest('hex');
  await query(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
-   SELECT gen_random_uuid(),$1,$2,'unused-draft.png','image/png',$3,$4,$5,$6
-   FROM generate_series(1,1000-(SELECT count(*)::int FROM receipts WHERE company_id=$1))`,
-   [second,occupiedLine,unusedBytes.length,unusedHash,unusedBytes,people[recipient].userId]);
+   SELECT gen_random_uuid(),$1,$2,'unused-draft.png','image/png',octet_length(bytes),encode(sha256(bytes),'hex'),bytes,$4
+   FROM generate_series(1,1000-(SELECT count(*)::int FROM receipts WHERE company_id=$1)) i
+   CROSS JOIN LATERAL (SELECT $3::bytea || int4send(i) AS bytes) fixture`,
+   [second,occupiedLine,unusedBytes,people[recipient].userId]);
  const releaseInactive={...reclaimedAction,reportId:evidenceReport};
  const beforeInactive=(await usage()).receipts;
  assert.equal(beforeInactive,1000);
@@ -662,10 +672,18 @@ test('the company receipt allowance includes retained originals and concurrent u
  await result(await settingsPOST(request('/api/settings',who,{action:'member',id:people[recipient].id,role:'finance',active:false,version:1})));
  const listed=await result(await settingsGET(request('/api/settings',who)));
  assert.ok(listed.inactiveDrafts.some((item:{id:string})=>item.id===evidenceReport));
- assert.ok(listed.inactiveDrafts.some((item:{id:string})=>item.id===recipientReport));
+ assert.ok(!listed.inactiveDrafts.some((item:{id:string})=>item.id===recipientReport));
  await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','before-inactive-reclaim.png',who),413);
  const released=(await result(await settingsPOST(request('/api/settings',who,releaseInactive)))).reclaimed;
  assert.ok(released.receipts>0);
+ const sameLineCleanup=await settingsPOST(request('/api/settings',who,{...reclaimedAction,reportId:recipientReport}));
+ assert.deepEqual((await result(sameLineCleanup)).reclaimed,{receipts:0,bytes:0});
+ assert.equal((await query('SELECT id FROM receipts WHERE id=$1',[sameLineDuplicate.id])).rowCount,1);
+ await result(await settingsPOST(request('/api/settings',who,{action:'member',id:people[recipient].id,role:'finance',active:true,version:2})));
+ const afterCleanup=await view(recipientReport,recipient);
+ assert.ok(afterCleanup.exceptions.some((flag:{type:string})=>flag.type==='identical_receipt'));
+ const sameLineDenied=await mutate({action:'submit',reportId:recipientReport,version:afterCleanup.report.version},recipient,409);
+ assert.match(sameLineDenied.error,/blocking review flags/);
  assert.equal((await usage()).receipts,beforeInactive-released.receipts);
  assert.deepEqual(await revision(),frozen);
  assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,[evidence.id,separateReceipt.id]])).rowCount,2);
