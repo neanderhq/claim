@@ -411,6 +411,40 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
   }
 });
 
+test('an authenticated tick stops polling overdue invitation receipts and still sends fresh mail',async()=>{
+  const admin=await signup('receipt-expiry-admin@example.invalid');
+  const companyId=await createCompany(admin,'Receipt reconciliation fixture');
+  await clearOutbox();
+  const emails=['old-unknown@example.invalid','old-accepted@example.invalid','fresh-invite@example.invalid'];
+  for(const email of emails)await mutate(admin,companyId,{action:'invite',email,role:'employee'});
+  const invitations=(await query<{id:string;email:string}>('SELECT id,email FROM invitations WHERE company_id=$1',[companyId])).rows;
+  const oldKeys=emails.slice(0,2).map(email=>'invitation:'+invitations.find(invitation=>invitation.email===email)!.id);
+  await query("UPDATE invitations SET expires_at=now()-interval '25 hours' WHERE company_id=$1 AND email=ANY($2)",[companyId,emails.slice(0,2)]);
+  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$2,
+    attempts=1,next_at=now()-interval '5 minutes' WHERE event_key=ANY($1)`,[oldKeys,preparedTestDelivery()]);
+  await query("UPDATE delivery_jobs SET status='queued',managed_phase='receipted' WHERE event_key=$1",[oldKeys[1]]);
+  const oldJobs=await Promise.all(oldKeys.map(state));
+  const previousTickSecret=process.env.JOB_TICK_SECRET;
+  const aws=await startAwsFixture({autoAccept:false});
+  try {
+    process.env.JOB_TICK_SECRET='fixture-tick-secret-with-at-least-32-characters';
+    await mockMail(aws,async()=>{
+      for(let index=0;index<2;index++) {
+        const response=await tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+        assert.equal(response.status,200);
+      }
+      assert.deepEqual(aws.emailRequests.flatMap(({recipients})=>recipients),[emails[2]]);
+      assert.ok(oldJobs.every(job=>!aws.receiptReads.includes('claim-'+job.id)));
+      const stopped=(await query('SELECT status,next_at::text AS next_at FROM delivery_jobs WHERE event_key=ANY($1)',[oldKeys])).rows;
+      assert.deepEqual(stopped,[{status:'uncertain',next_at:'infinity'},{status:'uncertain',next_at:'infinity'}]);
+    });
+  } finally {
+    if(previousTickSecret===undefined)delete process.env.JOB_TICK_SECRET;
+    else process.env.JOB_TICK_SECRET=previousTickSecret;
+    await clearOutbox();
+  }
+});
+
 const due=(id:string)=>query('UPDATE delivery_jobs SET next_at=now() WHERE id=$1',[id]);
 const workerRestart=()=>promisify(execFile)(process.execPath,[
   '--import','tsx','--input-type=module','-e',

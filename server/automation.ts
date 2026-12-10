@@ -184,6 +184,12 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
 
 type DeliveryPreference = 'account-send' | 'account-receipt' | 'company';
 
+const overdueInvitationReceipt = `COALESCE(managed_phase IN ('unknown','receipted'),false) AND EXISTS (
+  SELECT 1 FROM invitations i WHERE i.company_id=delivery_jobs.company_id
+    AND delivery_jobs.event_key='invitation:' || i.id::text AND i.expires_at<now()-interval '1 day'
+)`;
+const expiredReceiptDetail = 'The invitation expired and the automatic receipt lookup window ended without confirmation';
+
 export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
   await transaction(async client => {
     const stale=await client.query(`
@@ -193,6 +199,16 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
       WHERE status='processing' AND next_at<now() RETURNING id,status
     `);
     for (const row of stale.rows) await attempt(client,row.id,{status:row.status,detail:'Interrupted email worker'});
+    const overdue=await client.query(`
+      WITH overdue AS (
+        SELECT id FROM delivery_jobs
+        WHERE next_at<>'infinity' AND status IN ('queued','uncertain','retry') AND ${overdueInvitationReceipt}
+        ORDER BY next_at,id LIMIT 100 FOR UPDATE SKIP LOCKED
+      )
+      UPDATE delivery_jobs SET status='uncertain',next_at='infinity',last_error=$1
+      FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id
+    `,[expiredReceiptDetail]);
+    for (const row of overdue.rows) await attempt(client,row.id,{status:'uncertain',detail:expiredReceiptDetail});
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
@@ -203,7 +219,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         WHERE next_at<=now() AND (
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
-        )
+        ) AND NOT (${overdueInvitationReceipt})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
           WHEN $1::text='account-receipt' AND company_id IS NULL
