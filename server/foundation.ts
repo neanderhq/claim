@@ -14,6 +14,31 @@ function currency(value: unknown) { const code = text(value,'Currency'); if (!In
 function threshold(value: unknown) { if (typeof value !== 'string' || !/^\d{1,15}$/.test(value)) throw new HttpError(400,'Receipt threshold must be a nonnegative integer in minor units.'); return value; }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
+
+async function reclaimDraftReceipts(client: PoolClient, member: Actor) {
+  const {rows}=await client.query<{id:string;size:number}>(`
+    SELECT r.id,r.size FROM receipts r
+    JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id
+    JOIN expense_reports report ON report.company_id=l.company_id AND report.id=l.report_id
+    WHERE r.company_id=$1 AND l.removed_at IS NOT NULL AND report.state='draft'
+      AND NOT EXISTS (
+        SELECT 1 FROM report_revisions frozen
+        WHERE frozen.company_id=r.company_id AND frozen.report_id=report.id
+          AND frozen.snapshot @> jsonb_build_object('receipts',jsonb_build_array(jsonb_build_object('id',r.id::text)))
+      )
+    FOR UPDATE OF r
+  `,[member.company_id]);
+  if(rows.length===0)return { receipts:0, bytes:0 };
+  const ids=rows.map(receipt=>receipt.id);
+  await client.query('DELETE FROM receipt_jobs WHERE company_id=$1 AND receipt_id=ANY($2::uuid[])',[member.company_id,ids]);
+  await client.query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[member.company_id,ids]);
+  await client.query(`
+    INSERT INTO foundation_audit(id,company_id,actor_id,action,target)
+    SELECT gen_random_uuid(),$1,$2,'receipt.reclaimed',id::text FROM unnest($3::uuid[]) AS removed(id)
+  `,[member.company_id,member.user_id,ids]);
+  return { receipts:rows.length, bytes:rows.reduce((total,receipt)=>total+receipt.size,0) };
+}
+
 export async function bootstrap(request: Request) {
   sameOrigin(request);
   // Global durable limit does not trust spoofable proxy/IP headers.
@@ -119,6 +144,9 @@ export async function updateSettings(request: Request) {
       await client.query("INSERT INTO invitations (id,company_id,email,role,team_id,token_hash,invited_by,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '7 days')",[target,member.company_id,email,nextRole,teamId,hash(token),member.id]);
       const message = { to:email, subject:'Your invitation · Claim', text:`You have been invited to Claim. Sign in or create an account with this email, verify it, then accept within 7 days: ${appOrigin()}/invitation?token=${token}` };
       await queueEmail(message, `invitation:${target}`, client, member.company_id);
+    } else if (action === 'reclaimDraftReceipts') {
+      if (body.confirm !== true) throw new HttpError(400,'Confirm removal of unused draft receipts.');
+      return Response.json({ saved:true, reclaimed:await reclaimDraftReceipts(client,member) });
     } else if (action === 'retryDelivery') {
       target = uuid(body.id);
       if (!await retryDelivery(client,target,member.company_id)) throw new HttpError(409,'Only eligible failures with fewer than five submission attempts can retry.');

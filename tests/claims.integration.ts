@@ -16,7 +16,7 @@ import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { POST as importPOST } from '../app/api/import/route';
 import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
 import { POST as settingsPOST } from '../app/api/settings/route';
-import { runTick } from '../server/automation';
+import { runJobs, runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
@@ -311,6 +311,76 @@ test('withdrawal, changes requested and inactive approver reassignment create au
  const selfOwned=await create('manager');v=await view(selfOwned,'manager');await mutate({action:'line',reportId:selfOwned,version:v.report.version,merchant:'Synthetic cafe',expenseDate:'2026-11-23',categoryId:category,purpose:'Self approval check',amount:'2.00',currency:'EUR'},'manager');v=await view(selfOwned,'manager');await mutate({action:'submit',reportId:selfOwned,version:v.report.version},'manager');v=await view(selfOwned,'manager');await mutate({action:'start_review',reportId:selfOwned,version:v.report.version,revision:1},'manager',403);
 });
 
+test('reviewer access follows the current report assignment',async()=>{
+ const id=await create(),draft=await add(id,{amount:'3.00'});
+ const image=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(237).png().toBuffer();
+ const receipt=await result(await uploadBytes(id,draft.lines[0].id,image,'image/png','review-receipt.png'),201);
+ const downloadReceipt=(who:string)=>download(request('/api/receipts/'+receipt.id,who),{params:Promise.resolve({id:receipt.id})});
+ const listed=async(who:string)=>{
+  const listing=await result(await GET(request('/api/claims?size=100',who)));
+  return listing.reports.some((report:{id:string})=>report.id===id);
+ };
+ const assertNoAccess=async(who:string)=>{
+  assert.equal(await listed(who),false);
+  assert.equal((await GET(request('/api/claims?id='+id,who))).status,404);
+  await mutate({action:'comment',reportId:id,body:'Review note'},who,404);
+  assert.equal((await downloadReceipt(who)).status,404);
+ };
+ await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
+ await query('UPDATE team_members SET manager=false WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ try{
+  const originalComment=await mutate({action:'comment',reportId:id,body:'Review note'},'manager',201);
+  const submitted=await view(id),approval=submitted.approvals.find((item:{stage:string})=>item.stage==='manager');
+  await query('UPDATE memberships SET active=false WHERE id=$1',[people.manager.id]);
+  await mutate({action:'reassign',reportId:id,version:submitted.report.version,approvalId:approval.id,approverId:people.unassigned.id},'admin');
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await assertNoAccess('manager');
+  assert.equal(await listed('unassigned'),true);
+  const current=await view(id,'unassigned');
+  assert.ok(current.comments.some((comment:{id:string})=>comment.id===originalComment.commentId));
+  assert.equal((await downloadReceipt('unassigned')).status,200);
+  const reply=await mutate({action:'comment',reportId:id,body:'Owner reply'},'owner',201);
+  const notices=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-comment:${reply.commentId}:%`]);
+  assert.deepEqual(notices.rows.map(row=>unseal(row.payload).to),['batch-b-unassigned@example.test']);
+  const commentKeys=[originalComment.commentId,reply.commentId].map(commentId=>`report-comment:${commentId}:%`);
+  await query("UPDATE delivery_jobs SET next_at='infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+  await mutate({action:'dueDate',reportId:id,dueDate:due,version:(await view(id)).report.version},'admin');
+  await runTick();
+  const reminderKey=`report-due:${id}:%`;
+  const queuedReminders=(await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(queuedReminders.map(row=>unseal(row.payload).to).sort(),['batch-b-owner@example.test','batch-b-unassigned@example.test']);
+  await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.unassigned.id]);
+  await assertNoAccess('unassigned');
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE $2",[company,reminderKey]);
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  await runJobs(undefined,4);
+  const reminders=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(Object.fromEntries(reminders.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  const comments=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,commentKeys])).rows;
+  assert.deepEqual(Object.fromEntries(comments.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  let review=await view(id,'unassigned');
+  await mutate({action:'start_review',reportId:id,version:review.report.version,revision:review.report.revision},'unassigned');
+  review=await view(id,'unassigned');
+  await mutate({action:'decide',reportId:id,version:review.report.version,revision:review.report.revision,stage:'manager',decision:'changes_requested',reason:'Clarify the expense purpose.'},'unassigned');
+  assert.equal((await view(id,'unassigned')).report.state,'changes_requested');
+  await mutate({action:'revise',reportId:id,version:(await view(id)).report.version});
+  assert.equal((await view(id)).report.state,'draft');
+  await assertNoAccess('unassigned');
+ }finally{
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  await query('UPDATE team_members SET manager=true WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ }
+});
+
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
  const id=await create();const added=await add(id,{amount:'5.00'});lineId=added.lines[0].id;let v=await view(id);
  const today=String((await query('SELECT current_date::text AS day')).rows[0].day);
@@ -415,6 +485,30 @@ test('the company receipt allowance includes retained originals and concurrent u
  const first = await add(report, fields, who);
  const otherReport = await create(who);
  const other = await add(otherReport, fields, who);
+ const recipient='foreign';
+ const evidenceCategory=randomUUID();
+ await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Frozen evidence fixture')",[evidenceCategory,second]);
+ const evidenceReport=await create(recipient);
+ const evidenceDraft=await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'2.00'},recipient);
+ const evidenceLine=evidenceDraft.lines[0].id;
+ const evidenceBytes=await sharp({create:{width:5,height:7,channels:3,background:'steelblue'}}).png().toBuffer();
+ const evidence=await result(await uploadBytes(evidenceReport,evidenceLine,evidenceBytes,'image/png','frozen-receipt.png',recipient),201);
+ const readyToFreeze=await view(evidenceReport,recipient);
+ assert.deepEqual(readyToFreeze.exceptions.filter((flag:{severity:string})=>flag.severity==='block'),[]);
+ await mutate({action:'submit',reportId:evidenceReport,version:readyToFreeze.report.version},recipient);
+ let evidenceView=await view(evidenceReport,who);
+ await mutate({action:'start_review',reportId:evidenceReport,version:evidenceView.report.version,revision:1},who);
+ evidenceView=await view(evidenceReport,who);
+ await mutate({action:'decide',reportId:evidenceReport,version:evidenceView.report.version,revision:1,stage:'manager',decision:'changes_requested',reason:'Check fixture values.'},who);
+ await mutate({action:'revise',reportId:evidenceReport,version:(await view(evidenceReport,recipient)).report.version},recipient);
+ await mutate({action:'remove_line',reportId:evidenceReport,version:(await view(evidenceReport,recipient)).report.version,lineId:evidenceLine},recipient);
+ const revision=async ()=>(await query<{snapshot:{receipts:{id:string}[]};sha256:string}>(
+   'SELECT snapshot,sha256 FROM report_revisions WHERE company_id=$1 AND report_id=$2',[second,evidenceReport],
+ )).rows[0];
+ const frozen=await revision();
+ assert.ok(frozen.snapshot.receipts.some((receipt:{id:string})=>receipt.id===evidence.id));
+ const recipientReport=await create(recipient);
+ const recipientLine=(await add(recipientReport,{...fields,amount:'2.00'},recipient)).lines[0].id;
  const line = first.lines[0].id;
  const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
    SELECT count(*)::int AS receipts, coalesce(sum(octet_length(original)),0)::int AS bytes,
@@ -474,6 +568,22 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.deepEqual(await usage(), full);
  await result(await uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'next.png', who), 413);
  assert.deepEqual(await usage(), full);
+ await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','blocked.png',recipient),413);
+ const reclaimedAction={action:'reclaimDraftReceipts',confirm:true};
+ assert.equal((await settingsPOST(request('/api/settings',recipient,reclaimedAction))).status,403);
+ assert.equal((await settingsPOST(request('/api/settings',who,{action:'reclaimDraftReceipts'}))).status,400);
+ const otherCompanyReceipts=async ()=>(await query('SELECT count(*)::int AS count FROM receipts WHERE company_id=$1',[company])).rows[0].count;
+ const otherBefore=await otherCompanyReceipts();
+ const removed=(await result(await settingsPOST(request('/api/settings',who,reclaimedAction)))).reclaimed;
+ assert.ok(removed.receipts>0&&removed.bytes>0);
+ assert.equal((await usage()).receipts,full.receipts-removed.receipts);
+ assert.equal(await otherCompanyReceipts(),otherBefore);
+ assert.deepEqual(await revision(),frozen);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[second,evidence.id])).rows[0].original,evidenceBytes);
+ assert.equal((await query('SELECT id FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[second,evidence.id])).rowCount,1);
+ assert.equal((await query("SELECT count(*)::int AS count FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.reclaimed'",[second,people[who].userId])).rows[0].count,removed.receipts);
+ assert.deepEqual((await result(await settingsPOST(request('/api/settings',who,reclaimedAction)))).reclaimed,{receipts:0,bytes:0});
+ await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','recovered.png',recipient),201);
 });
 
 test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async()=>{
