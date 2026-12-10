@@ -86,11 +86,11 @@ export function SettingsScreen() {
     {settings.role==='admin' && <>
       <section className="claim-card"><h2>Receipt storage</h2><details>
         <summary>Free space used by removed expenses</summary>
-        <p>Permanently remove unused receipts from removed expenses, including in submitted and archived reports. Receipts recorded in a submitted revision are kept.</p>
+        <p>Permanently remove unused receipts from removed expenses, including in submitted and archived reports. Receipts used as evidence for a saved value or submitted revision are kept.</p>
         <button type="button" disabled={busy} onClick={()=>void perform({action:'reclaimDraftReceipts',confirm:true})}>Permanently remove unused receipts</button>
       </details>{Boolean(settings.inactiveDrafts?.length)&&<details>
         <summary>Free space from an inactive member’s draft</summary>
-        <p>This permanently removes unused receipts from the selected draft. Receipts recorded in a submitted revision are kept.</p>
+        <p>This permanently removes unused receipts from the selected draft. Receipts used as evidence for a saved value or submitted revision are kept.</p>
         <form className="claim-form-grid" onSubmit={e=>{const {reportId}=fields(e);void perform({action:'reclaimDraftReceipts',confirm:true,reportId});}}>
           <label className="claim-field">Draft report<select name="reportId" required>
             <option value="">Choose a draft</option>

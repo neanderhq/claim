@@ -637,6 +637,10 @@ test('the company receipt allowance includes retained originals and concurrent u
 
  const draft=(await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'4.00'},recipient));
  const occupiedLine=draft.lines[0].id;
+ const provenance=await result(await uploadBytes(evidenceReport,occupiedLine,bytes,'image/png','amount-evidence.png',recipient),201);
+ await query(`INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values,source,receipt_id,field,confidence,state)
+   VALUES($1,$2,$3,$4,$5::jsonb,'ocr',$6,'amount',95,'ok')`,
+   [randomUUID(),second,occupiedLine,people[recipient].userId,JSON.stringify({value:'4.00'}),provenance.id]);
  await query(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
    SELECT gen_random_uuid(),$1,$2,'unused-draft.png','image/png',$3,$4,$5,$6
    FROM generate_series(1,1000-(SELECT count(*)::int FROM receipts WHERE company_id=$1))`,
@@ -655,6 +659,8 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.equal((await usage()).receipts,beforeInactive-released.receipts);
  assert.deepEqual(await revision(),frozen);
  assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,[evidence.id,separateReceipt.id]])).rowCount,2);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[second,provenance.id])).rows[0].original,bytes);
+ assert.equal((await query('SELECT id FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[second,provenance.id])).rowCount,1);
  assert.equal((await query("SELECT count(*)::int AS count FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.reclaimed'",[second,people[who].userId])).rows[0].count,removed.receipts+released.receipts);
  await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','after-inactive-reclaim.png',who),201);
 });

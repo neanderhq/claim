@@ -16,10 +16,13 @@ function threshold(value: unknown) { if (typeof value !== 'string' || !/^\d{1,15
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
 
-const unfrozenReceipt = `NOT EXISTS (
+const unusedReceipt = `NOT EXISTS (
   SELECT 1 FROM report_revisions frozen
   WHERE frozen.company_id=r.company_id AND frozen.report_id=report.id
     AND frozen.snapshot @> jsonb_build_object('receipts',jsonb_build_array(jsonb_build_object('id',r.id::text)))
+) AND NOT EXISTS (
+  SELECT 1 FROM expense_line_edits edit
+  WHERE edit.company_id=r.company_id AND edit.line_id=r.line_id AND edit.receipt_id=r.id
 )`;
 
 async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId: string | null) {
@@ -37,7 +40,7 @@ async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId:
     JOIN expense_reports report ON report.company_id=l.company_id AND report.id=l.report_id
     WHERE r.company_id=$1
       AND (($2::uuid IS NULL AND l.removed_at IS NOT NULL) OR (report.id=$2 AND report.state='draft'))
-      AND ${unfrozenReceipt}
+      AND ${unusedReceipt}
     FOR UPDATE OF r
   `,[member.company_id,reportId]);
   if(rows.length===0)return { receipts:0, bytes:0 };
@@ -96,7 +99,7 @@ export async function settings(request: Request) {
       JOIN auth_user u ON u.id=m.user_id
       JOIN expense_lines l ON l.company_id=report.company_id AND l.report_id=report.id
       JOIN receipts r ON r.company_id=l.company_id AND r.line_id=l.id
-      WHERE report.company_id=$1 AND report.state='draft' AND ${unfrozenReceipt}
+      WHERE report.company_id=$1 AND report.state='draft' AND ${unusedReceipt}
       GROUP BY report.id,u.name ORDER BY report.updated_at DESC,report.id LIMIT 100`,[member.company_id])
   ]);
   return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, inactiveDrafts:inactiveDrafts.rows, deliveries:deliveries.rows.map(({managed_phase,has_payload,...row})=>({...row,retryable:canRetryDelivery(row.status,row.attempts,managed_phase,has_payload)})), emailDelivery: { configured:emailConfigured(), ...mail.rows[0] } });
