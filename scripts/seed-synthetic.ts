@@ -28,8 +28,11 @@ export async function seedSyntheticCompany(){
  for(let i=0;i<roles.length;i++){
   const role=roles[i],memberId=randomUUID(),email=`synthetic-${suffix}-${String(i).padStart(3,'0')}@example.test`,name=`Synthetic Person ${String(i+1).padStart(3,'0')}`;
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const signup=await authPOST(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email,name,password:'Synthetic-claims-password-123'})}));
-  const signupBody=await responseJson(signup),userId=String((signupBody.user as JsonObject).id),cookie=signup.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');if(!cookie)throw new Error('Synthetic signup did not return an authenticated session.');
+  const credentials={email,password:'Synthetic-claims-password-123'};
+  const auth=(action:string,body:unknown)=>authPOST(new Request(`${origin}/api/auth/${action}`,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify(body)}));
+  await responseJson(await auth('sign-up/email',{...credentials,name}));
+  const signIn=await auth('sign-in/email',credentials);
+  const signInBody=await responseJson(signIn),userId=String((signInBody.user as JsonObject).id),cookie=signIn.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');if(!cookie)throw new Error('Synthetic sign-in did not return an authenticated session.');
   await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[memberId,company,userId,role]);
   actors.push({id:memberId,userId,cookie,company,role});
   if(role==='employee')await query('INSERT INTO team_members(company_id,team_id,member_id,manager) VALUES($1,$2,$3,false)',[company,teams[(i-11)%teams.length],memberId]);
