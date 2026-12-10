@@ -408,8 +408,20 @@ test('queued comments and legacy approval notices respect current review access'
   await clearOutbox();
   const comment=await createClaim(request('/api/claims',{action:'comment',reportId:commented.report,body:'I added the missing reference.'},ownerCookie,company));
   assert.equal(comment.status,201);
-  const commentEvent=`report-comment:${(await comment.json()).commentId}:${formerEmail}`;
+  const {commentId}=await comment.json();
+  const commentEvent=`report-comment:${commentId}:${formerEmail}`;
   assert.equal((await state(commentEvent)).status,'pending');
+  const legacyComment=async (report:string,to:string)=>{
+    const id=randomUUID();
+    await query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',
+      [id,company,report,to===ownerEmail?former:owner,'Earlier recorded comment']);
+    const event=`report-comment:${id}:${to}`;
+    await queueEmail({to,subject:'Comment on your Claim report',text:`Sign in: ${origin}/claims?id=${report}`},event,undefined,company);
+    return event;
+  };
+  const legacyOwnerComment=await legacyComment(commented.report,ownerEmail);
+  const legacyRevokedComment=await legacyComment(commented.report,formerEmail);
+
   await mutate(ownerCookie,company,{action:'member',id:former,role:'employee',active:true,version:1});
   await mutate(ownerCookie,company,{action:'member',id:retired,role:'employee',active:false,version:1});
   assert.equal((await snapshot(ownerCookie,company)).people.find((member:{id:string})=>member.id===former).active,true);
@@ -436,7 +448,7 @@ test('queued comments and legacy approval notices respect current review access'
   const aws=await startAwsFixture();
   await mockMail(aws,async()=>{
     await runJobs();
-    for(const event of [commentEvent,`approval:${revoked.id}`,disabledOwnerEvent,legacyStoppedFinance,legacyRevokedReminder]) {
+    for(const event of [commentEvent,legacyRevokedComment,`approval:${revoked.id}`,disabledOwnerEvent,legacyStoppedFinance,legacyRevokedReminder]) {
       const row=await state(event);
       assert.deepEqual([row.status,row.attempts],['cancelled',0]);
     }
@@ -445,10 +457,11 @@ test('queued comments and legacy approval notices respect current review access'
     assert.equal((await state(allowedOwnerEvent)).status,'queued');
     assert.equal((await state(legacyFinance)).status,'queued');
     assert.equal((await state(legacyOwnerReminder)).status,'queued');
+    assert.equal((await state(legacyOwnerComment)).status,'queued');
     await due(allowed.id);
     await runJobs();
     assert.equal((await state(`approval:${current.id}`)).status,'provider_accepted');
-    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,financeEmail,ownerEmail,ownerEmail].sort());
+    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,financeEmail,ownerEmail,ownerEmail,ownerEmail].sort());
   });
 });
 

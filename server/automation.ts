@@ -125,6 +125,20 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
         ))
     `,[job.company_id,reportId,dueDate,threshold,message.to])).rowCount);
   }
+  const legacyComment = job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
+  if (legacyComment) {
+    const [,commentId,email]=legacyComment;
+    if(email.toLowerCase()!==message.to.toLowerCase())return false;
+    return Boolean((await c.query(`
+      SELECT 1 FROM report_comments comment
+      JOIN expense_reports r ON r.company_id=comment.company_id AND r.id=comment.report_id
+      JOIN memberships m ON m.company_id=comment.company_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE comment.company_id=$1 AND comment.id=$2 AND comment.removed_at IS NULL
+        AND m.active AND lower(u.email)=lower($3)
+        AND ${reportVisibility('m.id','m.role','current')}
+    `,[job.company_id,commentId,message.to])).rowCount);
+  }
   const legacyOwnerDecision = job.event_key.match(/^decision:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([1-9][0-9]{0,8}):(manager|finance)$/i);
   if (legacyOwnerDecision) {
     const [,reportId,revision,stage] = legacyOwnerDecision;
