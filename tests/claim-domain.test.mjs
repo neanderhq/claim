@@ -108,18 +108,23 @@ test('backup rejects oversized metadata without fetching its payload or binary f
       }
       if (sql.startsWith('DECLARE backup_rows')) {
         cursorTable = sql.match(/FROM "([a-z_]+)" WHERE/)[1];
-        assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$2 THEN to_jsonb\(t\) END AS row/);
+        assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$2 THEN /);
         assert.doesNotMatch(sql, /ROWS UNBOUNDED PRECEDING/);
         assert.equal(params[0], recoveryActor.company_id);
-        assert.equal(params[1], 2 * budget);
+        assert.equal(params[1], 128 * 1024);
         return {};
       }
-      assert.equal(sql, 'FETCH FORWARD 1 FROM backup_rows');
-      if (cursorTable !== 'report_revisions') {
-        return { rows: (stagedRows[cursorTable] ?? []).splice(0, 1).map(row => ({ row })) };
+      if (sql.includes('AND ctid=$2::tid')) {
+        assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$3 THEN to_jsonb\(t\) END AS row/);
+        assert.deepEqual(params, [recoveryActor.company_id, '(0,1)', 2 * budget]);
+        rejectedRowSent = true;
+        return { rows: [{ row: null }] };
       }
-      rejectedRowSent = true;
-      return { rows: [{ row: null }] };
+      assert.equal(sql, 'FETCH FORWARD 32 FROM backup_rows');
+      if (cursorTable !== 'report_revisions') {
+        return { rows: (stagedRows[cursorTable] ?? []).splice(0, 32).map(row => ({ row })) };
+      }
+      return { rows: [{ row: null, tuple: '(0,1)' }] };
     },
   };
 
@@ -200,7 +205,7 @@ test('a streamed backup restores receipt, CSV and PDF bytes through checksum ver
         cursorRows = [...(rowsByTable[table] ?? [])];
         return {};
       }
-      if (sql === 'FETCH FORWARD 1 FROM backup_rows') return { rows: cursorRows.splice(0, 1).map(row => ({ row })) };
+      if (sql === 'FETCH FORWARD 32 FROM backup_rows') return { rows: cursorRows.splice(0, 32).map(row => ({ row })) };
       if (sql.startsWith('SELECT csv_bytes,pdf_bytes FROM export_batches')) {
         stagedReads.push('export');
         return { rows: [{ csv_bytes: csv, pdf_bytes: pdf }] };

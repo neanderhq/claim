@@ -20,12 +20,38 @@ function checkout(signal?:AbortSignal) {
 }
 export async function transaction<T>(work: (client: PoolClient) => Promise<T>, signal?:AbortSignal) {
   const client = await checkout(signal);
-  let started=false;
+  let discarded=false;
+  const {promise:deadline,reject}=Promise.withResolvers<never>();
+  const abort=()=>{
+    discarded=true;
+    client.release(true);
+    reject(signal?.reason);
+  };
+  async function run() {
+    let started=false;
+    try {
+      signal?.throwIfAborted();
+      started=true;
+      await client.query('BEGIN');
+      signal?.throwIfAborted();
+      const result=await connection.run(client,()=>work(client));
+      signal?.throwIfAborted();
+      await client.query('COMMIT');
+      return result;
+    } catch(error) {
+      if(started&&!discarded)await client.query('ROLLBACK');
+      throw error;
+    }
+  }
+  signal?.addEventListener('abort',abort,{once:true});
   try {
-    signal?.throwIfAborted();
-    started=true;
-    await client.query('BEGIN');
-    const result = await connection.run(client, () => work(client));
-    await client.query('COMMIT'); return result;
-  } catch (error) { if(started)await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    if(signal?.aborted) {
+      abort();
+      return await deadline;
+    }
+    return await (signal ? Promise.race([run(),deadline]) : run());
+  } finally {
+    signal?.removeEventListener('abort',abort);
+    if(!discarded)client.release();
+  }
 }

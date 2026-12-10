@@ -30,12 +30,12 @@ function backupTooLarge(){
 async function cancelBackupQuery(pid:number){
  const {connectionString,ssl}=getPool().options;
  const control=new Client({connectionString,ssl,connectionTimeoutMillis:1000,statement_timeout:1000,query_timeout:1500});
- try{
+ try {
   await control.connect();
   await control.query('SELECT pg_cancel_backend($1)',[pid]);
- }catch{
-  // The staging connection also has a statement deadline.
- }finally{
+ } catch {
+  // The discarded staging connection also has a server-side statement timeout.
+ } finally {
   await control.end().catch(()=>undefined);
  }
 }
@@ -44,24 +44,17 @@ async function cancelBackupQuery(pid:number){
 export async function stageCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  signal?.throwIfAborted();
  await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+ signal?.throwIfAborted();
  if(!signal)return collectCompanyBackup(c,a);
- // A statement deadline also bounds the wait if cancellation cannot reach PostgreSQL.
  await c.query("SET LOCAL statement_timeout='10s'");
+ signal.throwIfAborted();
  const {rows:[{pid}]}=await c.query<{pid:number}>('SELECT pg_backend_pid() AS pid');
- let cancellation:Promise<unknown>|undefined;
- const cancel=()=>{
-  cancellation=cancelBackupQuery(pid);
- };
+ const cancel=()=>{void cancelBackupQuery(pid);};
  signal.addEventListener('abort',cancel,{once:true});
- try{
-  signal.throwIfAborted();
-  const chunks=await collectCompanyBackup(c,a,signal);
-  signal.throwIfAborted();
-  return chunks;
- }finally{
+ try {
+  return await collectCompanyBackup(c,a,signal);
+ } finally {
   signal.removeEventListener('abort',cancel);
-  // Keep this connection checked out until the cancellation signal has been delivered.
-  await cancellation;
  }
 }
 
@@ -113,30 +106,42 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
   const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';
   append(`${tableIndex?',':''}"${table}":[`);
   const order=table==='receipts'?'ORDER BY t.id ':'';
-  await read(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT
-    CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $2 THEN to_jsonb(t) END AS row
-    FROM (SELECT ${columns} FROM "${table}" WHERE ${where}) t ${order}`,[a.company_id,rowReadLimit]);
+  // A metadata fetch returns at most 32 rows of 128 KiB each. Fetch larger
+  // rows individually by their immutable tuple locations in this snapshot.
+  const smallRowBytes=128*1024;
+  const projectedRow="(to_jsonb(t) - 'backup_tuple')";
+  await read(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT t.backup_tuple::text AS tuple,
+    CASE WHEN octet_length(convert_to(${projectedRow}::text,'UTF8')) <= $2 THEN ${projectedRow} END AS row
+    FROM (SELECT ${columns},ctid AS backup_tuple FROM "${table}" WHERE ${where}) t ${order}`,[a.company_id,smallRowBytes]);
   let first=true;
   while(true){
-   const {rows:[result]}=await read<{row:RecoveryRow|null}>('FETCH FORWARD 1 FROM backup_rows');
-   if(!result)break;
-   const {row}=result;
-   if(row===null)throw backupTooLarge();
-   if(!first)append(',');
-   first=false;
-   if(table==='export_batches'){
-    // Reserve space in the output sequence for files already counted in the projection.
-    append(JSON.stringify(row).slice(0,-1)+csvField);
-    const csv=chunks.push('')-1;
-    append(pdfField);
-    const pdf=chunks.push('')-1;
-    append('"}');
-    exportSlots.push({id:String(row.id),csv,pdf});
-   }else{
-    append(JSON.stringify(row));
-    if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
-    if(table==='expense_reports')reports.push({id:String(row.id),owner_id:String(row.owner_id)});
-    if(table==='expense_exception_decisions')hasExceptionDecisions=true;
+   const {rows}=await read<{row:RecoveryRow|null;tuple:string}>('FETCH FORWARD 32 FROM backup_rows');
+   if(!rows.length)break;
+   for(const result of rows){
+    let {row}=result;
+    if(row===null){
+     const {rows:[large]}=await read<{row:RecoveryRow|null}>(`SELECT
+       CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $3 THEN to_jsonb(t) END AS row
+       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,rowReadLimit]);
+     row=large?.row??null;
+     if(row===null)throw backupTooLarge();
+    }
+    if(!first)append(',');
+    first=false;
+    if(table==='export_batches'){
+     // Reserve space in the output sequence for files already counted in the projection.
+     append(JSON.stringify(row).slice(0,-1)+csvField);
+     const csv=chunks.push('')-1;
+     append(pdfField);
+     const pdf=chunks.push('')-1;
+     append('"}');
+     exportSlots.push({id:String(row.id),csv,pdf});
+    }else{
+     append(JSON.stringify(row));
+     if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
+     if(table==='expense_reports')reports.push({id:String(row.id),owner_id:String(row.owner_id)});
+     if(table==='expense_exception_decisions')hasExceptionDecisions=true;
+    }
    }
   }
   await read('CLOSE backup_rows');
