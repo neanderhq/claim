@@ -149,6 +149,22 @@ test('an idle backup stream discards staged chunks and releases its slot once', 
   assert.equal(releases, 1);
 });
 
+test('a backup streams bounded pieces while preserving base64 and Unicode bytes', async () => {
+  const content='x'.repeat(64*1024-1)+'☕😀'+Buffer.alloc(10_000_000,14).toString('base64');
+  let released=0;
+  const stream=streamCompanyBackup([content],new AbortController().signal,()=>released++);
+  const hash=createHash('sha256');
+  let pieces=0;
+  for await(const chunk of stream){
+    assert.ok(chunk.length<=3*64*1024);
+    hash.update(chunk);
+    pieces++;
+  }
+  assert.ok(pieces>100);
+  assert.equal(hash.digest('hex'),createHash('sha256').update(content).digest('hex'));
+  assert.equal(released,1);
+});
+
 test('a streamed backup restores receipt, CSV and PDF bytes through checksum verification', async t => {
   const previousKey = process.env.BACKUP_SIGNING_KEY;
   process.env.BACKUP_SIGNING_KEY = 'test-only'.repeat(4);

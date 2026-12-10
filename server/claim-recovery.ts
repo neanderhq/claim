@@ -20,6 +20,7 @@ const backupBudget=64*1024*1024;
 const maxConcurrentBackups=2;
 const backupIdleMs=30_000;
 const backupStagingMs=30_000;
+const backupChunkCharacters=64*1024;
 let activeBackups=0;
 
 function backupTooLarge(){
@@ -182,6 +183,8 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
 export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSlot:()=>void,idleMs=backupIdleMs){
  chunks.reverse();
  let finished=false;
+ let current='';
+ let offset=0;
  let abort:()=>void;
  let idleTimer:ReturnType<typeof setTimeout>|undefined;
  function release(){
@@ -189,6 +192,7 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
   finished=true;
   clearTimeout(idleTimer);
   chunks.length=0;
+  current='';
   signal.removeEventListener('abort',abort);
   releaseSlot();
  }
@@ -207,17 +211,19 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
     else resetIdleDeadline(controller);
    },
    pull(controller){
-    while(chunks.length){
-     const chunk=chunks.pop();
-     if(chunk){
-      controller.enqueue(Buffer.from(chunk));
-      if(chunks.length)resetIdleDeadline(controller);
-      else {controller.close();release();}
-      return;
-     }
+    while(!current&&chunks.length){current=chunks.pop()??'';offset=0;}
+    if(!current){controller.close();release();return;}
+    let end=Math.min(current.length,offset+backupChunkCharacters);
+    if(end<current.length){
+     const last=current.charCodeAt(end-1);
+     const next=current.charCodeAt(end);
+     if(last>=0xd800&&last<=0xdbff&&next>=0xdc00&&next<=0xdfff)end--;
     }
-    controller.close();
-    release();
+    controller.enqueue(Buffer.from(current.slice(offset,end)));
+    offset=end;
+    if(offset===current.length)current='';
+    if(current||chunks.length)resetIdleDeadline(controller);
+    else {controller.close();release();}
    },
    cancel:release
  });
@@ -236,7 +242,7 @@ export async function backupCompany(request:Request){
  const deadline=AbortSignal.timeout(backupStagingMs);
  const stagingSignal=AbortSignal.any([request.signal,deadline]);
  try{
-  const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal));
+  const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal),stagingSignal);
   const body=streamCompanyBackup(chunks,request.signal,release);
   return new Response(body,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
  }catch(error){

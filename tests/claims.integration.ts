@@ -7,6 +7,7 @@ import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { query, getPool } from '../db/client';
+import type { PoolClient } from 'pg';
 import { POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
@@ -41,6 +42,32 @@ async function create(who='owner'){return (await mutate({action:'create',title:'
 async function add(id=reportId,overrides:Record<string,unknown>={},who='owner'){
  const v=await view(id,who);await mutate({action:'line',reportId:id,version:v.report.version,merchant:'North Star, Coffee!',expenseDate:'2026-11-23',categoryId:category,purpose:'Client meeting',billable:true,costCenterId:center,notes:'No real expense',amount:'18.40',currency:'EUR',...overrides},who);return view(id,who);
 }
+
+test('aborting queued backup requests frees both slots before a database checkout completes',async context=>{
+ const pool=getPool(), realConnect=pool.connect.bind(pool);
+ const pending:Array<(client:PoolClient)=>void>=[];
+ context.mock.method(pool,'connect',(...args:unknown[])=>{
+   if(args.length||pending.length>=2)return Reflect.apply(realConnect,undefined,args);
+   return new Promise<PoolClient>(resolve=>pending.push(resolve));
+ });
+ const requests=[new AbortController(),new AbortController()];
+ const responses=requests.map(controller=>backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal})));
+ try {
+   for(let attempt=0;pending.length<2&&attempt<100;attempt++)await delay(20);
+   assert.equal(pending.length,2);
+   for(const controller of requests)controller.abort();
+   assert.deepEqual((await Promise.all(responses)).map(response=>response.status),[408,408]);
+   const nextBackup=await backupGET(request('/api/recovery','admin'));
+   assert.equal(nextBackup.status,200);
+   await nextBackup.body?.cancel();
+ } finally {
+   for(const controller of requests)controller.abort();
+   for(const resolve of pending)resolve(await realConnect());
+   await Promise.allSettled(responses);
+ }
+ for(let attempt=0;pool.idleCount<pool.totalCount&&attempt<100;attempt++)await delay(20);
+ assert.equal(pool.idleCount,pool.totalCount);
+});
 async function uploadBytes(id:string,line:string,bytes:Buffer,mime:string,filename:string,who='owner',extra:Record<string,string>={}){
  const version=(await view(id,who==='peer'?'owner':who)).report.version;
  const req=new Request(`${origin}/api/claims/${id}/receipts?lineId=${line}`,{method:'POST',headers:{Origin:origin,cookie:people[who].cookie,'x-claim-company':people[who].company,'x-claim-version':String(version),'x-claim-filename':encodeURIComponent(filename),'content-type':mime,...extra},body:new Uint8Array(bytes)});
