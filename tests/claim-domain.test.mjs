@@ -195,7 +195,7 @@ test('a streamed backup restores receipt, CSV and PDF bytes through checksum ver
   const stagedReads = [];
   let cursorRows;
   const backupClient = {
-    async query(sql) {
+    async query(sql, values) {
       if (sql === 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' || sql === 'CLOSE backup_rows') return {};
       if (sql.startsWith('SELECT id FROM memberships')) return { rowCount: 1 };
       if (sql.includes('AS bytes')) {
@@ -213,9 +213,10 @@ test('a streamed backup restores receipt, CSV and PDF bytes through checksum ver
         stagedReads.push('export');
         return { rows: [{ csv_bytes: csv, pdf_bytes: pdf }] };
       }
-      if (sql.startsWith('SELECT original FROM receipts')) {
+      if (sql.startsWith('SELECT id,original FROM receipts')) {
+        assert.deepEqual(values, [a.company_id, ['receipt']]);
         stagedReads.push('receipt');
-        return { rows: [{ original: receipt }] };
+        return { rows: [{ id: 'receipt', original: receipt }] };
       }
       assert.match(sql, /^INSERT INTO foundation_audit/);
       return {};

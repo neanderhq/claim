@@ -722,6 +722,21 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  const [managerQueue,financeQueue]=await Promise.all([GET(request('/api/claims?page=0&size=100&queue=mine','syntheticManager',undefined,{'x-claim-company':scaleCompany})),GET(request('/api/claims?page=0&size=100&queue=mine','syntheticFinance',undefined,{'x-claim-company':scaleCompany}))]);const managerBody=await result(managerQueue),financeBody=await result(financeQueue);assert.ok(managerBody.reports.length>0);assert.ok(financeBody.reports.length>0);assert.ok(managerBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));assert.ok(financeBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));
  const totalsBody=await result(await GET(request('/api/claims?page=0&size=100','syntheticAdmin',undefined,{'x-claim-company':scaleCompany}))),actualTotals=(await query<{state:string;total_minor:string}>('SELECT r.state,COALESCE(sum(l.company_minor),0)::text AS total_minor FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 GROUP BY r.state ORDER BY r.state',[scaleCompany])).rows;for(const expected of actualTotals)assert.equal(totalsBody.statusTotals.find((entry:{state:string})=>entry.state===expected.state)?.total_minor,expected.total_minor,`status total for ${expected.state}`);
  const adminPrivate=await result(await GET(request('/api/claims?page=0&size=100&q=SECOND-COMPANY-PRIVATE-MARKER','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})));assert.equal(adminPrivate.count,0);const foreignStatus=(await GET(request('/api/claims?page=0','foreignAdmin',undefined,{'x-claim-company':scaleCompany}))).status;assert.equal(foreignStatus,403);
+ const smallPng=await sharp({create:{width:4,height:4,channels:3,background:'white'}}).png().toBuffer();
+ const originals=Array.from({length:2400},(_,index)=>Buffer.concat([smallPng,Buffer.from(String(index))]));
+ const hashes=originals.map(original=>createHash('sha256').update(original).digest('hex'));
+ await query(`WITH sample_lines AS (
+   SELECT receipt.line_id,receipt.uploaded_by,row_number() OVER (ORDER BY receipt.id) AS ordinal,
+     count(*) OVER () AS size
+   FROM receipts receipt JOIN expense_lines line ON line.company_id=receipt.company_id AND line.id=receipt.line_id
+   WHERE receipt.company_id=$1 AND line.report_id<>$4
+ )
+ INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+ SELECT gen_random_uuid(),$1,line.line_id,'small-fixture-'||fixture.ordinal||'.png','image/png',
+   octet_length(fixture.original),fixture.sha256,fixture.original,line.uploaded_by
+ FROM unnest($2::bytea[],$3::text[]) WITH ORDINALITY AS fixture(original,sha256,ordinal)
+ JOIN sample_lines line ON line.ordinal=1+(fixture.ordinal-1)%line.size`,
+ [scaleCompany,originals,hashes,reportIds[0]]);
  const {rows:[staleLine]}=await query<{id:string}>('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 LIMIT 1',
    [scaleCompany,reportIds[0]]);
  const staleDecision=randomUUID();
@@ -751,6 +766,7 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
    VALUES($1,$2,$3,'possible_duplicate',$4,$5,$6)`,[decisionId,scaleCompany,sourceLine.id,evidence,reason,scaleAdmin.id]);
  const pool=getPool(),realConnect=pool.connect.bind(pool);
  let metadataFetches=0,statements=0;
+ const byteFetches:number[]=[];
  const evidencePageSizes:number[]=[];
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
   if(args.length)return Reflect.apply(realConnect,undefined,args);
@@ -763,6 +779,9 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
     await delay(12);
     const result=await Reflect.apply(query,undefined,[text,...args]);
     if(typeof text==='string'&&text.endsWith('FROM claim_related_evidence'))evidencePageSizes.push(result.rows.length);
+    if(typeof text==='string'&&text.startsWith('SELECT id,original FROM receipts')){
+     byteFetches.push(result.rows.reduce((sum:number,row:{original:Buffer})=>sum+row.original.length,0));
+    }
     return result;
    });
    context.mock.method(client,'release',(error?:Error|boolean)=>{
@@ -774,12 +793,14 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  });
  const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
  connect.mock.restore();
- assert.ok(metadataFetches>0&&metadataFetches<200,`expected bounded metadata fetches, saw ${metadataFetches}`);
+ assert.ok(metadataFetches>0&&metadataFetches<300,`expected bounded metadata fetches, saw ${metadataFetches}`);
  assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
+ assert.ok(byteFetches.length>1&&byteFetches.length<60);
+ assert.ok(byteFetches.every(bytes=>bytes<=10_000_000));
  assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
  assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
  assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
- assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
  const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
    JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
    WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);

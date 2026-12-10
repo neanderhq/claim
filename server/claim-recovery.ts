@@ -23,6 +23,8 @@ const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
+const maxReceiptBatchBytes=10_000_000;
+const maxReceiptBatchRows=128;
 // Line edits retain a request body capped at 16 KB. PostgreSQL can expand each
 // exponent-form number into hundreds of decimal characters before transmission.
 const expandedEditRowBytes=1024*1024;
@@ -167,10 +169,25 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
   chunks[csv]=batch.csv_bytes.toString('base64');
   chunks[pdf]=batch.pdf_bytes.toString('base64');
  }
- for(const [index,receipt] of manifest.entries()){
-  const {rows:[row]}=await read<{original:Buffer}>('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[a.company_id,receipt.id]);
-  if(digestBytes(row.original)!==receipt.sha256||row.original.length!==receipt.bytes)throw new HttpError(409,'A stored receipt failed its checksum.');
-  chunks[receiptSlots[index]]=row.original.toString('base64');
+ // The manifest and originals come from the same snapshot. Pack small receipts
+ // together without holding more than one maximum-sized receipt of raw bytes per read.
+ for(let start=0;start<manifest.length;){
+  let end=start+1,bytes=manifest[start].bytes;
+  while(end<manifest.length&&end-start<maxReceiptBatchRows&&bytes+manifest[end].bytes<=maxReceiptBatchBytes){
+   bytes+=manifest[end].bytes;
+   end++;
+  }
+  const batch=manifest.slice(start,end);
+  const {rows}=await read<{id:string;original:Buffer}>(
+   'SELECT id,original FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[a.company_id,batch.map(receipt=>receipt.id)]);
+  const originals=new Map(rows.map(row=>[row.id,row.original]));
+  for(const [index,receipt] of batch.entries()){
+   const original=originals.get(receipt.id);
+   if(!original||original.length!==receipt.bytes||digestBytes(original)!==receipt.sha256)
+    throw new HttpError(409,'A stored receipt failed its checksum.');
+   chunks[receiptSlots[start+index]]=original.toString('base64');
+  }
+  start=end;
  }
  for(const chunk of chunks)hmac.update(chunk);
  const signature=hmac.update('}').digest('hex');
