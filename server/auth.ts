@@ -257,7 +257,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         SELECT j.payload,j.event_key FROM auth_verification v JOIN delivery_jobs j
           ON j.event_key=$2||v.identifier OR ($2='enrollment-invite:' AND j.event_key LIKE $2||v.identifier||':%')
         WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
-          AND j.status NOT IN ('failed','rejected','expired')
+          AND ($2='enrollment:' OR j.status NOT IN ('failed','cancelled','rejected','expired'))
         ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix]);
       if(invitationId ? recent.rows.some(row=>row.event_key.endsWith(':'+invitationId)
         ||enrollmentInvitation(row.payload)===invitationId) : recent.rowCount){
@@ -268,12 +268,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       );
       if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // Public reservations last a minute regardless of worker or account state.
-        try { await limit('public-enrollment-mail-admission',lane.pending,client); }
-        catch(error) {
-          if(error instanceof HttpError&&error.status===429)return false;
-          throw error;
-        }
+        // The reservation ends with the mailbox proof, independently of delivery.
+        const {rowCount}=await client.query(`SELECT 1 FROM auth_verification v
+          JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+          WHERE v.expires_at>clock_timestamp() LIMIT $1`,[lane.pending]);
+        if((rowCount??0)>=lane.pending)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
           SELECT j.payload,v.value AS email

@@ -209,10 +209,7 @@ test('empty-install migrations, real authentication, company administration and 
 test('signup admits fresh and existing addresses uniformly without dispatching password resets',async context=>{
   await clearOutbox();
   await query('DELETE FROM request_limits');
-  context.after(async()=>{
-    await clearOutbox();
-    await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update('public-enrollment-mail-admission').digest('hex')]);
-  });
+  context.after(clearOutbox);
   const email='signup-response@example.test',freshEmail='signup-fresh-response@example.test';
   const cookie=await signup(email);
   const destination='/claims/'+randomUUID()+'?tab=receipts&view=detail';
@@ -230,7 +227,8 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   const link=new URL(mail.text.split(' ').at(-1)!);
   assert.equal(link.pathname,'/sign-up');
   assert.equal(link.searchParams.get('next'),destination);
-  const {rows:[{count:reserved}]}=await query<{count:number}>("SELECT count(*)::int AS count FROM delivery_jobs WHERE event_key LIKE 'enrollment:%'");
+  const {rows:[{count:reserved}]}=await query<{count:number}>(`SELECT count(*)::int AS count
+    FROM auth_verification v JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier WHERE v.expires_at>now()`);
   for(let index=reserved;index<16;index++){
     assert.equal((await auth('sign-up/email',{email:`recent-enrollment-${index}@example.test`})).status,200);
   }
@@ -244,6 +242,8 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
     WHERE v.value=ANY($1::text[])`,[[email,freshEmail]]);
   assert.ok(admissions.rows.some(row=>row.email===email&&row.status==='cancelled'));
   assert.ok(admissions.rows.some(row=>row.email===freshEmail&&row.status==='qa_blocked'));
+  await query(`UPDATE delivery_jobs j SET status='rejected'
+    FROM auth_verification v WHERE j.event_key='enrollment:'||v.identifier AND v.value=$1`,[freshEmail]);
   const afterDispatch=await auth('sign-up/email',{email:extra});
   assert.equal(afterDispatch.status,503);
   assert.deepEqual(await afterDispatch.json(),await beforeDispatch.json());
@@ -255,6 +255,9 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
       assert.deepEqual(await repeated.json(),{success:true});
     }
   });
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '2 minutes' WHERE event_key LIKE 'enrollment:%'");
+  await query("UPDATE request_limits SET expires_at=now()-interval '1 second'");
+  assert.equal((await auth('sign-up/email',{email:extra})).status,503);
   const pending=(await query<{payload:string}>("SELECT payload FROM delivery_jobs WHERE payload<>'' AND event_key LIKE 'reset:%'")).rows;
   assert.ok(pending.every(({payload})=>unseal(payload).to!==email));
   for(let attempt=0;attempt<3;attempt++){
@@ -936,7 +939,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
     const ownerEmail='backlog-owner@example.invalid', inviteEmail='backlog-invite@example.invalid';
     const owner=await signup(ownerEmail);
     const company=await createCompany(owner,'Delivery backlog fixture');
-    for(let index=0;index<15;index++){
+    for(let index=0;index<16;index++){
       const email=`enrollment-fixture-${index}@example.invalid`;
       assert.equal((await auth('sign-up/email',{email})).status,200);
     }
