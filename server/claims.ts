@@ -1,4 +1,4 @@
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID, createHash, type Hash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { actor, HttpError, jsonBody, text, uuid, sameOrigin, limit, type Actor } from './http';
 import { transaction } from './transaction';
@@ -54,32 +54,92 @@ function money(body:Row,company:string) {
   }catch(e){if(e instanceof HttpError)throw e;throw new HttpError(400,(e as Error).message);}
 }
 export type Exception={lineId:string;type:string;severity:'block'|'warning';message:string;evidence:string;overridable:boolean;decision?:Row};
-async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:Row[]) {
-  const policy=(await c.query('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[a.company_id])).rows[0];
-  const decisions=(await c.query('SELECT * FROM expense_exception_decisions WHERE company_id=$1 AND line_id IN (SELECT id FROM expense_lines WHERE report_id=$2 AND company_id=$1) ORDER BY created_at DESC',[a.company_id,report.id])).rows;
+async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:Row[],signal?:AbortSignal,decidedOnly=false) {
+  const read = <T extends Row>(sql:string,params:unknown[]=[])=>{
+    signal?.throwIfAborted();
+    return c.query<T>(sql,params);
+  };
+  const policy=(await read<{receipt_threshold_minor:string;version:number}>('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[a.company_id])).rows[0];
+  const decisions=(await read('SELECT * FROM expense_exception_decisions WHERE company_id=$1 AND line_id IN (SELECT id FROM expense_lines WHERE report_id=$2 AND company_id=$1) ORDER BY created_at DESC',[a.company_id,report.id])).rows;
+  const decidedLineIds=new Set(decisions.map(decision=>decision.line_id));
+  const reviewedLines=decidedOnly?lines.filter(line=>decidedLineIds.has(line.id)):lines;
+  if(reviewedLines.length===0)return {exceptions:[],history:decisions};
+  const lineLookup=new Map(reviewedLines.map(line=>[String(line.id),line]));
+  const lineIds=[...lineLookup.keys()];
+  const categories=(await read<{id:string;threshold_minor:string|null}>('SELECT id,threshold_minor FROM categories WHERE company_id=$1 AND id=ANY($2::uuid[])',
+    [a.company_id,reviewedLines.map(line=>line.category_id).filter(Boolean)])).rows;
+  const categoryThresholds=new Map(categories.map(({id,threshold_minor})=>[id,{threshold_minor}]));
+  function evidenceFields(line:Row){
+    return {line,receipts:receipts.filter(r=>r.line_id===line.id).map(r=>[r.id,r.sha256]),policy};
+  }
+  async function relatedEvidence(statement:string,params:unknown[]){
+    const evidence=new Map<string,string>();
+    let current:{lineId:string;hash:Hash}|undefined;
+    const finish=()=>{
+      if(current)evidence.set(current.lineId,current.hash.update(']}').digest('hex'));
+    };
+    await read(`DECLARE claim_related_evidence NO SCROLL CURSOR FOR ${statement}`,params);
+    while(true){
+      const {rows}=await read<{line_id:string;id:string}>('FETCH FORWARD 128 FROM claim_related_evidence');
+      for(const {line_id:lineId,id} of rows){
+        // Keep the exact existing JSON digest so saved decisions remain valid.
+        if(current?.lineId!==lineId){
+          finish();
+          const fields=JSON.stringify(evidenceFields(lineLookup.get(lineId)!));
+          current={lineId,hash:createHash('sha256').update(fields.slice(0,-1)).update(',"details":[')};
+        }else current.hash.update(',');
+        current.hash.update(JSON.stringify({id}));
+      }
+      if(rows.length<128)break;
+    }
+    finish();
+    await read('CLOSE claim_related_evidence');
+    return evidence;
+  }
+  const duplicateLineIds=reviewedLines.filter(line=>line.normalized_merchant&&line.expense_date&&line.company_minor!==null)
+    .map(line=>line.id);
+  const duplicates=duplicateLineIds.length?await relatedEvidence(`SELECT source.id AS line_id, other.id
+    FROM expense_lines source JOIN expense_lines other ON other.company_id=source.company_id AND other.id<>source.id
+      AND other.normalized_merchant=source.normalized_merchant AND other.expense_date=source.expense_date
+      AND other.company_minor=source.company_minor AND other.removed_at IS NULL
+    JOIN expense_reports r ON r.company_id=other.company_id AND r.id=other.report_id
+    WHERE source.company_id=$1 AND r.owner_id=$2 AND source.id=ANY($3::uuid[])
+    ORDER BY source.id,other.id`,[a.company_id,report.owner_id,duplicateLineIds]):new Map<string,string>();
+  const identicalReceipts=await relatedEvidence(`SELECT DISTINCT own.line_id,other.id
+    FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.id<>own.id
+    JOIN expense_lines line ON line.company_id=other.company_id AND line.id=other.line_id AND line.removed_at IS NULL
+    WHERE own.company_id=$1 AND own.line_id=ANY($2::uuid[]) ORDER BY own.line_id,other.id`,[a.company_id,lineIds]);
   const result:Exception[]=[];
-  for(const line of lines){
-    function add(type:string,message:string,severity:'block'|'warning',overridable:boolean,details:unknown){const evidence=digest({line,receipts:receipts.filter(r=>r.line_id===line.id).map(r=>[r.id,r.sha256]),policy,details});result.push({lineId:String(line.id),type,severity,message,overridable,evidence,decision:decisions.find(d=>d.line_id===line.id&&d.type===type&&d.evidence===evidence)});}
+  for(const line of reviewedLines){
+    const lineId=String(line.id);
+    const evidenceFor=(details:unknown)=>digest({...evidenceFields(line),details});
+    function add(type:string,message:string,severity:'block'|'warning',overridable:boolean,evidence:string){
+      result.push({lineId,type,severity,message,overridable,evidence,decision:decisions.find(d=>d.line_id===line.id&&d.type===type&&d.evidence===evidence)});
+    }
     const missing=['merchant','expense_date','category_id','purpose'].filter(k=>!line[k]);
     if(line.original_minor===null||BigInt(String(line.original_minor))<=0n)missing.push('positive amount');
     if(line.company_minor===null)missing.push('exchange rate and rate date');
-    if(missing.length)add('missing_fields',`Complete: ${missing.join(', ')}.`,'block',false,missing);
-    const category=(await c.query('SELECT threshold_minor FROM categories WHERE company_id=$1 AND id=$2',[a.company_id,line.category_id])).rows[0];
+    if(missing.length)add('missing_fields',`Complete: ${missing.join(', ')}.`,'block',false,evidenceFor(missing));
+    const category=typeof line.category_id==='string'?categoryThresholds.get(line.category_id):undefined;
     if(line.company_minor!==null){
-      if(!receipts.some(r=>r.line_id===line.id)&&BigInt(String(line.company_minor))>=BigInt(policy.receipt_threshold_minor))add('missing_receipt','A receipt is required at or above the company threshold.','block',true,policy);
-      if(category?.threshold_minor!==null&&category?.threshold_minor!==undefined&&BigInt(String(line.company_minor))>BigInt(category.threshold_minor))add('category_threshold','Amount exceeds the category review threshold.','block',true,category);
+      if(!receipts.some(r=>r.line_id===line.id)&&BigInt(String(line.company_minor))>=BigInt(policy.receipt_threshold_minor))add('missing_receipt','A receipt is required at or above the company threshold.','block',true,evidenceFor(policy));
+      if(category?.threshold_minor!==null&&category?.threshold_minor!==undefined&&BigInt(String(line.company_minor))>BigInt(category.threshold_minor))add('category_threshold','Amount exceeds the category review threshold.','block',true,evidenceFor(category));
       if(line.normalized_merchant&&line.expense_date){
-        const matches=await c.query('SELECT l.id FROM expense_lines l JOIN expense_reports r ON r.company_id=l.company_id AND r.id=l.report_id WHERE l.company_id=$1 AND r.owner_id=$2 AND l.id<>$3 AND l.normalized_merchant=$4 AND l.expense_date=$5 AND l.company_minor=$6 AND l.removed_at IS NULL ORDER BY l.id',[a.company_id,report.owner_id,line.id,line.normalized_merchant,line.expense_date,line.company_minor]);
-        if(matches.rowCount)add('possible_duplicate','Another expense by this employee has the same merchant, date and company amount. Review both; neither has been deleted.','warning',true,matches.rows);
+        const matches=duplicates.get(lineId);
+        if(matches)add('possible_duplicate','Another expense by this employee has the same merchant, date and company amount. Review both; neither has been deleted.','warning',true,matches);
       }
     }
-    const hashes=receipts.filter(r=>r.line_id===line.id).map(r=>r.sha256);
-    if(hashes.length){const matches=await c.query('SELECT DISTINCT other.id FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.id<>own.id JOIN expense_lines ol ON ol.company_id=other.company_id AND ol.id=other.line_id AND ol.removed_at IS NULL WHERE own.company_id=$1 AND own.line_id=$2 ORDER BY other.id',[a.company_id,line.id]);if(matches.rowCount)add('identical_receipt','Identical receipt bytes already exist in this company. Manager or finance review with a reason is required.','block',true,matches.rows);}
+    const matches=identicalReceipts.get(lineId);
+    if(matches)add('identical_receipt','Identical receipt bytes already exist in this company. Manager or finance review with a reason is required.','block',true,matches);
   }
   return {exceptions:result,history:decisions};
 }
+async function activeExpenseLines(c:PoolClient,companyId:string,reportId:string,signal?:AbortSignal){
+  signal?.throwIfAborted();
+  return (await c.query('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL ORDER BY id',[companyId,reportId])).rows;
+}
 async function details(c:PoolClient,a:Actor,report:Row){
-  const lines=(await c.query('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL ORDER BY id',[a.company_id,report.id])).rows;
+  const lines=await activeExpenseLines(c,a.company_id,String(report.id));
   const receipts=(await c.query('SELECT r.id,r.line_id,r.filename,r.mime,r.size,r.sha256,j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id LEFT JOIN receipt_jobs j ON j.company_id=r.company_id AND j.receipt_id=r.id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',[a.company_id,report.id])).rows;
   const review=await exceptions(c,a,report,lines,receipts);
   const approvals=(await c.query('SELECT ap.*,m.user_id,m.active FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage',[a.company_id,report.id,report.revision])).rows;
@@ -96,7 +156,16 @@ async function details(c:PoolClient,a:Actor,report:Row){
   return {report,lines,receipts,approvals,comments,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner:report.owner_id===a.id,canEdit:report.owner_id===a.id&&report.state==='draft',canOverride:report.owner_id!==a.id&&['admin','manager','finance'].includes(a.role),canStartReview:report.state==='submitted'&&approvals.some(x=>x.approver_id===a.id&&x.active&&x.stage==='manager'&&x.decision==='pending')&&['manager','admin'].includes(a.role)&&report.owner_id!==a.id,canDecide:approvals.some(x=>x.approver_id===a.id&&x.active&&x.decision==='pending'&&x.stage==='manager'&&report.state==='manager_review'&&['manager','admin'].includes(a.role))||canFinanceDecide||canAdminFallback,canExport,canCorrect:['finance','admin'].includes(a.role)&&['approved','exported'].includes(String(report.state)),canArchive:['finance','admin'].includes(a.role)&&report.state==='exported',canRestore:['finance','admin'].includes(a.role)&&report.state==='archived'};
 }
 export async function refreshExceptionEvidence(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4',[item.evidence,a.company_id,item.lineId,item.type]);}
-export async function currentDecisionIds(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);return view.exceptions.flatMap(item=>item.decision?.id?[String(item.decision.id)]:[]);}
+export async function currentDecisionIds(c:PoolClient,a:Actor,report:{id:string;owner_id:string},signal?:AbortSignal){
+  const lines=await activeExpenseLines(c,a.company_id,report.id,signal);
+  signal?.throwIfAborted();
+  const receipts=(await c.query(
+    'SELECT r.id,r.line_id,r.sha256 FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',
+    [a.company_id,report.id],
+  )).rows;
+  const review=await exceptions(c,a,report,lines,receipts,signal,true);
+  return review.exceptions.flatMap(item=>item.decision?.id?[String(item.decision.id)]:[]);
+}
 export async function refreshExceptionEvidenceForDecisions(c:PoolClient,a:Actor,report:Row,decisionIds:Set<string>){if(!decisionIds.size)return;const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4 AND id=ANY($5::uuid[])',[item.evidence,a.company_id,item.lineId,item.type,[...decisionIds]]);}
 export async function listReports(request:Request){
   const a=await claimActor(request);const id=new URL(request.url).searchParams.get('id');
