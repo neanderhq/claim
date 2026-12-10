@@ -147,6 +147,39 @@ test('an open download leaves a backup slot for another company',async()=>{
  }
 });
 
+test('continued reads cannot extend the deadline for a backup download',async context=>{
+ const third=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Download deadline fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+   [randomUUID(),third,people.finance.userId]);
+ const timer=setTimeout;
+ const deadline=context.mock.method(globalThis,'setTimeout',
+   (callback:(...args:unknown[])=>void,milliseconds:number,...args:unknown[])=>
+     timer(callback,milliseconds===120000?550:milliseconds===30000?425:milliseconds,...args));
+ const readers:ReadableStreamDefaultReader<Uint8Array>[]=[];
+ const thirdRequest=()=>backupGET(request('/api/recovery','finance',undefined,{'x-claim-company':third}));
+ try{
+  for(const actor of ['admin','foreignAdmin']){
+   const response=await backupGET(request('/api/recovery',actor));
+   assert.equal(response.status,200);
+   assert.ok(response.body);
+   readers.push(response.body.getReader());
+  }
+  for(const reader of readers)assert.equal((await reader.read()).done,false);
+  await delay(260);
+  for(const reader of readers)assert.equal((await reader.read()).done,false);
+  assert.equal((await thirdRequest()).status,503);
+  await delay(330);
+  for(const reader of readers)await assert.rejects(reader.read(),/backup download timed out/);
+  const admitted=await thirdRequest();
+  assert.equal(admitted.status,200);
+  await admitted.body?.cancel();
+ }finally{
+  deadline.mock.restore();
+  await Promise.allSettled(readers.map(reader=>reader.cancel()));
+ }
+});
+
 test('an aborted backup preserves database isolation while its statement expires',{timeout:18000},async()=>{
  const lock=await getPool().connect();
  const independent=await getPool().connect();
@@ -610,15 +643,23 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  const [managerQueue,financeQueue]=await Promise.all([GET(request('/api/claims?page=0&size=100&queue=mine','syntheticManager',undefined,{'x-claim-company':scaleCompany})),GET(request('/api/claims?page=0&size=100&queue=mine','syntheticFinance',undefined,{'x-claim-company':scaleCompany}))]);const managerBody=await result(managerQueue),financeBody=await result(financeQueue);assert.ok(managerBody.reports.length>0);assert.ok(financeBody.reports.length>0);assert.ok(managerBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));assert.ok(financeBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));
  const totalsBody=await result(await GET(request('/api/claims?page=0&size=100','syntheticAdmin',undefined,{'x-claim-company':scaleCompany}))),actualTotals=(await query<{state:string;total_minor:string}>('SELECT r.state,COALESCE(sum(l.company_minor),0)::text AS total_minor FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 GROUP BY r.state ORDER BY r.state',[scaleCompany])).rows;for(const expected of actualTotals)assert.equal(totalsBody.statusTotals.find((entry:{state:string})=>entry.state===expected.state)?.total_minor,expected.total_minor,`status total for ${expected.state}`);
  const adminPrivate=await result(await GET(request('/api/claims?page=0&size=100&q=SECOND-COMPANY-PRIVATE-MARKER','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})));assert.equal(adminPrivate.count,0);const foreignStatus=(await GET(request('/api/claims?page=0','foreignAdmin',undefined,{'x-claim-company':scaleCompany}))).status;assert.equal(foreignStatus,403);
+ const {rows:[staleLine]}=await query<{id:string}>('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 LIMIT 1',
+   [scaleCompany,reportIds[0]]);
+ const staleDecision=randomUUID();
+ await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
+   VALUES($1,$2,$3,'missing_receipt',$4,'Fictional superseded evidence',$5)`,
+ [staleDecision,scaleCompany,staleLine.id,'0'.repeat(64),scaleAdmin.id]);
  const pool=getPool(),realConnect=pool.connect.bind(pool);
- let metadataFetches=0;
+ let metadataFetches=0,statements=0;
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
   if(args.length)return Reflect.apply(realConnect,undefined,args);
   return realConnect().then(client=>{
    const query=client.query.bind(client);
    const release=client.release.bind(client);
    const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
-    if(typeof text==='string'&&text.startsWith('FETCH FORWARD')){metadataFetches++;await delay(11);}
+    if(typeof text==='string'&&text.startsWith('FETCH FORWARD'))metadataFetches++;
+    statements++;
+    await delay(12);
     return Reflect.apply(query,undefined,[text,...args]);
    });
    context.mock.method(client,'release',(error?:Error|boolean)=>{
@@ -631,5 +672,7 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
  connect.mock.restore();
  assert.ok(metadataFetches>0&&metadataFetches<200,`expected bounded metadata fetches, saw ${metadataFetches}`);
+ assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
+ assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
  assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
 });

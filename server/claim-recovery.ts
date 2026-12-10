@@ -18,6 +18,7 @@ function digestBytes(value:Buffer){return createHash('sha256').update(value).dig
 const backupBudget=64*1024*1024;
 const maxConcurrentBackups=2;
 const backupIdleMs=30_000;
+const backupDownloadMs=120_000;
 const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupChunkCharacters=64*1024;
@@ -81,7 +82,6 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  append(`,"company":${JSON.stringify(company)},"companyId":${JSON.stringify(a.company_id)},"createdAt":${JSON.stringify(new Date().toISOString())},"tables":{`);
 
  const manifest:ReceiptSummary[]=[];
- const reports:{id:string;owner_id:string}[]=[];
  let hasExceptionDecisions=false;
  const exportSlots:{id:string;csv:number;pdf:number}[]=[];
  const csvField=',"csv_bytes_base64":"';
@@ -126,7 +126,6 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
     }else{
      append(JSON.stringify(row));
      if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
-     if(table==='expense_reports')reports.push({id:String(row.id),owner_id:String(row.owner_id)});
      if(table==='expense_exception_decisions')hasExceptionDecisions=true;
     }
    }
@@ -145,7 +144,12 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  }
  append('],"currentDecisionIds":[');
  let firstDecision=true;
- if(hasExceptionDecisions)for(const report of reports){
+ const decidedReports=hasExceptionDecisions?(await read<{id:string;owner_id:string}>(`
+  SELECT DISTINCT report.id,report.owner_id FROM expense_exception_decisions decision
+  JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id AND line.removed_at IS NULL
+  JOIN expense_reports report ON report.company_id=line.company_id AND report.id=line.report_id
+  WHERE decision.company_id=$1 ORDER BY report.id`,tenant)).rows:[];
+ for(const report of decidedReports){
   signal?.throwIfAborted();
   for(const id of await findCurrentDecisionIds(c,a,report,signal)){
    append(`${firstDecision?'':','}${JSON.stringify(id)}`);
@@ -179,10 +183,12 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
  let offset=0;
  let abort:()=>void;
  let idleTimer:ReturnType<typeof setTimeout>|undefined;
+ let downloadTimer:ReturnType<typeof setTimeout>|undefined;
  function release(){
   if(finished)return;
   finished=true;
   clearTimeout(idleTimer);
+  clearTimeout(downloadTimer);
   chunks.length=0;
   current='';
   signal.removeEventListener('abort',abort);
@@ -200,7 +206,13 @@ export function streamCompanyBackup(chunks:string[],signal:AbortSignal,releaseSl
     abort=()=>{controller.error(signal.reason);release();};
     signal.addEventListener('abort',abort,{once:true});
     if(signal.aborted)abort();
-    else resetIdleDeadline(controller);
+    else {
+     resetIdleDeadline(controller);
+     downloadTimer=setTimeout(()=>{
+      controller.error(new Error('Company backup download timed out.'));
+      release();
+     },backupDownloadMs);
+    }
    },
    pull(controller){
     while(!current&&chunks.length){current=chunks.pop()??'';offset=0;}
