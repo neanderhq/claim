@@ -14,7 +14,9 @@ test('claims waits for session resolution before showing the signed-out message'
 });
 
 test('authentication keeps a safe return path through sign-in, sign-up and verification', () => {
-  assert.match(foundation, /safeNextPath\(new URLSearchParams\(window\.location\.search\)\.get\('next'\)\)\|\|nextPath/);
+  assert.match(foundation, /const nextPath\s*=\s*safeNextPath\(searchParams\.get\('next'\)\);/);
+  assert.match(foundation, /const destination\s*=\s*safeNextPath\(new URLSearchParams\(window\.location\.search\)\.get\('next'\)\)\s*\|\|\s*nextPath;/);
+  assert.match(foundation, /if\s*\(mode\s*===\s*'sign-in'\)\s*\{\s*await api\('\/api\/auth\/sign-in\/email',\s*body\);\s*router\.push\(destination\s*\|\|\s*'\/'\);\s*\}/);
   assert.match(foundation, /callbackURL:window\.location\.origin\+\(destination\|\|'\/account'\) \}\); router\.push\(destination \|\| '\/'\);/);
   assert.match(foundation, /authHref\('\/sign-in'\)/);
   assert.match(foundation, /authHref\('\/sign-up'\)/);
