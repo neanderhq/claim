@@ -6,6 +6,7 @@ import { query } from '../db/client';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
+import { assertInvitationCapacity } from './invitation-budget';
 import { transaction } from './transaction';
 import { actor, assertLimitAvailable, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
 const roles = ['admin','finance','manager','employee'];
@@ -122,6 +123,7 @@ export async function updateSettings(request: Request) {
       if (teamId && !(await client.query('SELECT id FROM teams WHERE company_id=$1 AND id=$2'+(body.remove === true ? '' : ' AND active'),[member.company_id,teamId])).rowCount) throw new HttpError(404,'Team not found.');
       const existing = await client.query('SELECT m.id FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND lower(u.email)=$2',[member.company_id,email]);
       if (existing.rowCount) throw new HttpError(409,'This person is already a member. Update their membership instead.');
+      await assertInvitationCapacity(client,member.company_id,1);
       const token = randomBytes(32).toString('hex'); target = randomUUID();
       await client.query('UPDATE invitations SET revoked_at=now() WHERE company_id=$1 AND email=$2 AND accepted_at IS NULL AND revoked_at IS NULL',[member.company_id,email]);
       await client.query("INSERT INTO invitations (id,company_id,email,role,team_id,token_hash,invited_by,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '7 days')",[target,member.company_id,email,nextRole,teamId,hash(token),member.id]);
