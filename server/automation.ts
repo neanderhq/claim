@@ -153,7 +153,9 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-export async function runJobs(transport: typeof fetch=fetch, max=20) {
+type DeliveryPreference = 'fresh-account' | 'account-receipt' | 'company';
+
+export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='fresh-account') {
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
@@ -165,8 +167,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
-    // Reserve the second claim for due company work. Other claims prioritize account sends over receipt lookups.
-    const preferCompany = i===1;
+    const preference:DeliveryPreference=i===1?'company':first;
     const job = await transaction(async client => (await client.query<Job>(`
       WITH due AS (
         SELECT id,status FROM delivery_jobs
@@ -175,17 +176,20 @@ export async function runJobs(transport: typeof fetch=fetch, max=20) {
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
         )
         ORDER BY CASE
-          WHEN $1::boolean AND company_id IS NOT NULL THEN 0
+          WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
+          WHEN $1::text='account-receipt' AND company_id IS NULL
+            AND status IN ('queued','uncertain') THEN 0
           WHEN company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
-            AND managed_phase IS DISTINCT FROM 'receipted' THEN 1
-          ELSE 2
+            AND (managed_phase IS NULL OR managed_phase='prepared') THEN 1
+          WHEN company_id IS NULL AND status='retry' AND managed_phase='unknown' THEN 2
+          ELSE 3
         END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,
         (SELECT name FROM companies WHERE id=j.company_id) AS company_name
-    `,[preferCompany])).rows[0]);
+    `,[preference])).rows[0]);
     if (!job) break;
     let result: Delivery | null;
     try {
@@ -263,7 +267,8 @@ export async function runManagedTick() {
   // Database claims and leases deduplicate work across overlapping invocations.
   const [,due,ocr,...delivery]=await Promise.all([
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
-    ...Array.from({length:4},()=>runJobs(undefined,2)),
+    runJobs(undefined,2,'account-receipt'),
+    ...Array.from({length:3},()=>runJobs(undefined,2)),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }
