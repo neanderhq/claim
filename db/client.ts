@@ -15,7 +15,7 @@ export function getPool(): Pool {
   return pool;
 }
 export function getPasswordMutationPool(): Pool {
-  passwordMutationPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
+  passwordMutationPool ??= new Pool({...connectionSettings(),max:3,connectionTimeoutMillis:2000,allowExitOnIdle:true});
   return passwordMutationPool;
 }
 export function getPasswordSignInPool(): Pool {

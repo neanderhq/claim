@@ -214,17 +214,21 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
 });
-test('a pending mailbox enrollment leaves workspace reads and independent sign-in available',async t=>{
+test('pending public enrollment leaves workspace reads, sign-in, and approved enrollment available',async t=>{
   const email='pending-enrollment@example.test';
   const independent='independent-enrollment@example.test';
   const adminCookie=await signin('admin@example.test');
-  const [held,other]=await (async()=>{
-    const prepare=async(address:string)=>{
-      assert.equal((await auth('sign-up/email',{email:address})).status,200);
-      return {email:address,token:await enrollmentToken(address),name:'Enrollment fixture',password};
-    };
-    return [await prepare(email),await prepare(independent)];
-  })();
+  const prepare=async(address:string,options:Record<string,string|undefined>={})=>{
+    assert.equal((await auth('sign-up/email',{email:address,...options})).status,200);
+    return {email:address,token:await enrollmentToken(address),name:'Enrollment fixture',password};
+  };
+  const held=await prepare(email),other=await prepare(independent);
+  const operator=await prepare('reserved-setup-enrollment@example.test',{setupKey:process.env.COMPANY_SETUP_KEY});
+  const company=await createCompany(adminCookie,'Reserved invitation enrollment');
+  const invitedEmail='reserved-invitation-enrollment@example.test';
+  await mutate(adminCookie,company,{action:'invite',email:invitedEmail,role:'employee'});
+  const callbackURL=(await queued(invitedEmail,'invitation')).text.split(' ').at(-1);
+  const invited=await prepare(invitedEmail,{callbackURL});
   const provider=tenantAuth();
   const lookup=provider.getUserByEmail.bind(provider);
   const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
@@ -245,6 +249,10 @@ test('a pending mailbox enrollment leaves workspace reads and independent sign-i
     const signIn=await Promise.race([auth('sign-in/email',{email:'admin@example.test',password}),deadline]);
     assert.equal(signIn.status,200,await signIn.text());
     assert.equal((await Promise.race([auth('complete-sign-up',other),deadline])).status,429);
+    for(const proof of [operator,invited]){
+      const completed=await Promise.race([auth('complete-sign-up',proof),deadline]);
+      assert.equal(completed.status,200,await completed.text());
+    }
   } finally {
     release.resolve();
   }
@@ -322,6 +330,7 @@ test('a verified mailbox reset can wait for an unsuccessful sign-in for the same
     const recovery=auth('reset-password',{token:independentToken,newPassword:randomUUID()});
     const deadline=delay(1200,undefined,{ref:false}).then(()=>assert.fail('The unrelated recovery waited for the other mailbox'));
     assert.equal((await Promise.race([recovery,deadline])).status,200);
+    await delay(2200);
   }finally{release.resolve();}
   assert.equal((await signIn).status,401);
   assert.deepEqual((await Promise.all(waiting)).map(response=>response.status).sort(),[200,400]);
@@ -351,7 +360,7 @@ test('an unavailable reset connection leaves the existing session and mailbox li
   assert.equal((await auth('request-password-reset',{email})).status,200);
   const token=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
   const pool=getPasswordMutationPool();
-  const occupied=await Promise.all([pool.connect(),pool.connect()]);
+  const occupied=await Promise.all(Array.from({length:pool.options.max??1},()=>pool.connect()));
   try{
     assert.equal((await auth('reset-password',{token,newPassword:randomUUID()})).status,503);
     assert.equal((await me(request('/api/me',undefined,cookie))).status,200);
@@ -373,7 +382,8 @@ test('enrollment preserves the existing session when mutation capacity is unavai
   assert.equal((await auth('send-verification-email',{email},cookie)).status,200);
   const token=new URL((await queued(email,'Verify')).text.split(' ').at(-1)!).searchParams.get('token');
   assert.ok(token);
-  const occupied=await Promise.all([getPasswordMutationPool().connect(),getPasswordMutationPool().connect()]);
+  const pool=getPasswordMutationPool();
+  const occupied=await Promise.all(Array.from({length:pool.options.max??1},()=>pool.connect()));
   const form={email,token,name:'Verified fixture',password:randomUUID()};
   try {
     assert.equal((await auth('complete-sign-up',form)).status,503);

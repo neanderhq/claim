@@ -20,7 +20,7 @@ const digest=(value:string)=>createHash('sha256').update(value).digest('base64ur
 const wireUser=(p:Pick<Profile,'id'|'name'|'email'|'email_verified'>)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
 
 // Keep public identity requests from queuing for shared database connections.
-const activeIdentityCalls={signIn:0,enrollment:0};
+const activeIdentityCalls={signIn:0,enrollment:0,priorityEnrollment:0};
 async function withPublicIdentity(lane:keyof typeof activeIdentityCalls,work:()=>Promise<Response>) {
   const limit=lane==='signIn'?4:1;
   if(activeIdentityCalls[lane]>=limit)throw new HttpError(429,'Too many account requests. Try again shortly.');
@@ -37,7 +37,7 @@ async function tryPasswordMutation(client:PoolClient,email:string) {
 
 async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,
   {pool=getPasswordMutationPool(),waitForReservation=false}={}) {
-  const deadline=performance.now()+2000;
+  const deadline=performance.now()+10_000;
   let pause=25;
   for(;;){
     const client=await pool.connect();
@@ -183,12 +183,12 @@ function enrollmentInvitation(payload:string) {
   try { return unseal(payload).enrollmentInvitationId; }
   catch { return undefined; }
 }
-async function enrollmentLink(client:PoolClient,email:string,next:string,expiresBy=Infinity) {
+async function enrollmentLink(client:PoolClient,email:string,next:string,{priority='',expiresBy=Infinity}={}) {
   const token=randomBytes(32).toString('base64url');
   const identifier=digest('complete-sign-up:'+token);
   const expiresAt=Math.min(Date.now()+tokenAge,expiresBy);
   const target=enrollmentTarget(token,next);
-  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,email,new Date(expiresAt)]);
+  await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID()+priority,identifier,email,new Date(expiresAt)]);
   return {target,identifier,expiresAt};
 }
 function enrollmentTarget(token:string,next:string) {
@@ -212,13 +212,25 @@ async function consumeLink(client:PoolClient,identifier:string) {
   if(!result.rowCount)throw invalidLink();
 }
 async function findEnrollment(token:unknown) {
-  const result=await query<{identifier:string;email:string;user_id:string|null}>(`SELECT v.identifier, COALESCE(lower(u.email),v.value) AS email, u.id AS user_id
+  const result=await query<{identifier:string;email:string;user_id:string|null;proof_id:string}>(`SELECT v.identifier, COALESCE(lower(u.email),v.value) AS email, u.id AS user_id, v.id AS proof_id
     FROM auth_verification v LEFT JOIN auth_user u ON v.identifier=$2 AND u.id=v.value
     WHERE v.identifier IN ($1,$2) AND v.expires_at>clock_timestamp() AND (v.identifier=$1 OR u.id IS NOT NULL)`,
     [linkIdentifier('complete-sign-up',token),linkIdentifier('verify-email',token)]);
   const enrollment=result.rows[0];
   if(!enrollment)throw invalidLink();
   return enrollment;
+}
+
+async function priorityEnrollment({ proof_id,email,user_id }:Awaited<ReturnType<typeof findEnrollment>>) {
+  if(user_id)return false;
+  const [,scope,invitationId]=proof_id.split(':');
+  if(scope==='setup')return true;
+  if(scope!=='invited'||!invitationId)return false;
+  const invitation=await query(`SELECT 1 FROM invitations i
+    JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
+    WHERE i.id=$1 AND i.email=$2 AND i.expires_at>now()
+      AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND m.active AND m.role='admin'`,[invitationId,email]);
+  return Boolean(invitation.rowCount);
 }
 async function profileById(client:PoolClient,id:string):Promise<Profile> {
   const local=(await client.query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[id])).rows[0];
@@ -253,7 +265,7 @@ export async function authGet(request:Request) {
       if(!legacy||typeof legacy.email!=='string'||typeof legacy.exp!=='number'||legacy.updateTo)throw invalidLink();
       const p=await profile(legacy.email.toLowerCase(),client);
       if(!p||legacy.userId!==p.id)throw invalidLink();
-      return p.email_verified ? appOrigin()+next : (await enrollmentLink(client,p.email.toLowerCase(),next,legacy.exp*1000)).target.href;
+      return p.email_verified ? appOrigin()+next : (await enrollmentLink(client,p.email.toLowerCase(),next,{expiresBy:legacy.exp*1000})).target.href;
     });
     return new Response(null,{status:302,headers:{Location:location,'Referrer-Policy':'no-referrer'}});
   }
@@ -337,7 +349,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         const activePending=pending.filter((row,index)=>{const id=ids[index];return id!==undefined&&invited.get(id)===row.email;});
         if(activePending.length>=lane.pending)return false;
       } else if(pending.length>=lane.pending)return false;
-      const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
+      const priority=invitationId ? ':invited:'+invitationId : companySetup ? ':setup' : '';
+      const {target,identifier,expiresAt}=await enrollmentLink(client,email,next,{priority});
       const eventKey=enrollmentPrefix+identifier+(invitationId ? ':'+invitationId : '');
       const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},eventKey,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
@@ -350,7 +363,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     const password=validPassword(body.password);
     const name=typeof body.name==='string'?body.name.trim().slice(0,120):'';
     if(!name)throw new HttpError(400,'Enter your name.');
-    const {email,identifier,user_id}=await findEnrollment(body.token);
+    const enrollment=await findEnrollment(body.token);
+    const {email,identifier,user_id}=enrollment;
     await limit(`auth:/api/auth/${action}:${email}`,40);
     if(validEmail(body.email)!==email)throw new HttpError(400,'This link does not match the email address you entered.');
     const signupKey=process.env.BETTER_AUTH_SECRET;
@@ -361,7 +375,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if(p?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       return p;
     };
-    return withPublicIdentity('enrollment',()=>withPasswordMutation(email,async client=>{
+    const lane=await priorityEnrollment(enrollment)?'priorityEnrollment':'enrollment';
+    return withPublicIdentity(lane,()=>withPasswordMutation(email,async client=>{
       await transaction(async guard=>{
         await lockIdentity(guard,email,false);
         await readLink(guard,identifier);
