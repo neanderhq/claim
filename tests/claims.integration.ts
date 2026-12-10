@@ -180,46 +180,52 @@ test('continued reads cannot extend the deadline for a backup download',async co
  }
 });
 
-test('an aborted backup preserves database isolation while its statement expires',{timeout:18000},async()=>{
+test('an aborted backup stops waiting in PostgreSQL before the backup slot reopens',{timeout:18000},async()=>{
  const lock=await getPool().connect();
  const independent=await getPool().connect();
  const controller=new AbortController();
  let pending:Promise<Response>|undefined;
- let other:Promise<unknown>|undefined;
+ const waitingForReceipts=async ()=>(await independent.query<{pid:number}>(`
+  SELECT pid FROM pg_locks WHERE relation='receipts'::regclass
+    AND mode='AccessShareLock' AND NOT granted
+ `)).rows.map(row=>row.pid);
  try{
   await lock.query('BEGIN');
   await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
   pending=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
-  let waiting=0;
-  for(let attempt=0;attempt<100&&!waiting;attempt++){
-   const {rows:[state]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
-     WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
-   waiting=state.waiting;
-   if(!waiting)await delay(20);
+  let waiting:number[]=[];
+  for(let attempt=0;attempt<100&&!waiting.length;attempt++){
+   waiting=await waitingForReceipts();
+   if(!waiting.length)await delay(20);
   }
-  assert.equal(waiting,1);
-  other=independent.query('SELECT pg_sleep(0.3)');
+  assert.equal(waiting.length,1);
+  const abandoned=waiting[0];
   controller.abort();
   await result(await pending,408);
   await result(await backupGET(request('/api/recovery','adminPeer')),503);
-  await other;
+  // Hold the table lock until the abandoned database-side statement stops waiting.
+  // Closing the client alone does not prove PostgreSQL released its work.
+  for(let attempt=0;attempt<110&&waiting.includes(abandoned);attempt++){
+   await delay(100);
+   waiting=await waitingForReceipts();
+  }
+  assert.ok(!waiting.includes(abandoned),'PostgreSQL must stop the abandoned receipt query while the table is still locked');
  }finally{
   controller.abort();
   await lock.query('ROLLBACK');
   lock.release();
-  if(other)await Promise.allSettled([other]);
   independent.release();
   if(pending)await Promise.allSettled([pending]);
  }
  const surviving=await result(await backupGET(request('/api/recovery','foreignAdmin')));
  assert.equal(surviving.companyId,second);
- for(let retry=0;retry<60;retry++){
+ for(let retry=0;retry<10;retry++){
   const backup=await backupGET(request('/api/recovery','admin'));
   if(backup.status===200){assert.equal((await result(backup)).companyId,company);return;}
   assert.equal(backup.status,503);
-  await delay(200);
+  await delay(100);
  }
- assert.fail('The original company did not recover its backup slot');
+ assert.fail('The original company did not recover its backup slot after PostgreSQL stopped the query');
 });
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
