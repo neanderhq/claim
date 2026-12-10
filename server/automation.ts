@@ -14,7 +14,7 @@ import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; releaseReservation?:boolean};
 type Job = {
-  id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null;
+  id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; created_at:Date;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
 };
 
@@ -30,6 +30,11 @@ const reminderDateChanged = 'Report due date changed before this reminder was se
 const reminderSubject = 'Claim report due date reminder · ';
 const reminderDays = `CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1
   WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END`;
+const revisionAtReminder = (queuedAt: string) => `(
+  SELECT revision.revision FROM report_revisions revision
+  WHERE revision.company_id=r.company_id AND revision.report_id=r.id AND revision.created_at<=${queuedAt}
+  ORDER BY revision.revision DESC LIMIT 1
+)`;
 
 export { emailConfigured };
 export function emailKindForEvent(message: Message, eventKey: string) {
@@ -134,7 +139,8 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
         AND ($5::text IS NULL OR m.role=$5)
         AND (NOT $7::boolean OR (
           r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date::text=$9
-          AND (CASE WHEN $10::integer IS NULL THEN $11=$12||r.title ELSE r.revision=$10 END)
+          AND r.revision=COALESCE($10::integer,${revisionAtReminder('$13')})
+          AND ($10::integer IS NOT NULL OR $11=$12||r.title)
         ))
         AND ($8::uuid IS NULL OR EXISTS (
           SELECT 1 FROM report_comments comment WHERE comment.company_id=r.company_id
@@ -145,7 +151,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
     `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,reportComment?.[1]??null,
-      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject])).rowCount);
+      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
   if (legacyApproval) {
@@ -169,13 +175,14 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
       JOIN auth_user u ON u.id=m.user_id
       WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.due_date::text=$3 AND d.reminder_days::text=$4
         AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
-        AND (CASE WHEN $6::integer IS NULL THEN $7=$8||r.title ELSE r.revision=$6 END)
+        AND r.revision=COALESCE($6::integer,${revisionAtReminder('$9')})
+        AND ($6::integer IS NOT NULL OR $7=$8||r.title)
         AND m.active AND lower(u.email)=lower($5)
         AND (r.owner_id=m.id OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval}
         ))
-    `,[job.company_id,reportId,dueDate,threshold,message.to,revision??null,message.subject,reminderSubject])).rowCount);
+    `,[job.company_id,reportId,dueDate,threshold,message.to,revision??null,message.subject,reminderSubject,job.created_at])).rowCount);
   }
   if (reportComment) {
     const [,commentId,email]=reportComment;
@@ -444,13 +451,13 @@ async function queueDueReminders(max:number) {
       UPDATE delivery_jobs SET status='pending',next_at=now(),last_error=NULL
       FROM restored WHERE delivery_jobs.id=restored.id
     `,[reminderDateChanged,max]);
-    const reports=(await client.query(`SELECT r.id,r.company_id,r.revision,r.title,r.due_date::text,${reminderDays} AS threshold_days,r.due_date-current_date AS days_until FROM expense_reports r JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 AND NOT EXISTS (SELECT 1 FROM report_due_reminders d WHERE d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date AND d.reminder_days=${reminderDays} AND d.report_revision>=r.revision) ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
+    const reports=(await client.query(`SELECT r.id,r.company_id,r.revision,r.title,r.due_date::text,${reminderDays} AS threshold_days,r.due_date-current_date AS days_until FROM expense_reports r JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL WHERE r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7 AND NOT EXISTS (SELECT 1 FROM report_due_reminders d WHERE d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date AND d.reminder_days=${reminderDays} AND (d.report_revision=0 OR d.report_revision>=r.revision)) ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
     let queued=requeued.rowCount??0;
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,report_revision)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(company_id,report_id,due_date,reminder_days) DO UPDATE SET report_revision=EXCLUDED.report_revision
-        WHERE report_due_reminders.report_revision<EXCLUDED.report_revision RETURNING report_id`,[report.company_id,report.id,report.due_date,threshold,report.revision]);
+        WHERE report_due_reminders.report_revision>0 AND report_due_reminders.report_revision<EXCLUDED.report_revision RETURNING report_id`,[report.company_id,report.id,report.due_date,threshold,report.revision]);
       if(!inserted.rowCount)continue;
       const recipients=(await client.query(`SELECT DISTINCT m.id,u.email ${reminderRecipients}`,[report.company_id,report.id])).rows;
       const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;

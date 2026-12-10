@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
@@ -678,6 +679,10 @@ test('queued comments and legacy approval notices respect current review access'
     VALUES($1,$2,$3,1,'finance',$4,'approved')
   `,[randomUUID(),company,archivedApproval.report,finance]);
   const reminderReport=await assignment(former,'pending');
+  const {rows:[reminderOwner]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
+  await query(`INSERT INTO report_revisions (id,company_id,report_id,revision,snapshot,sha256,created_by)
+    VALUES($1,$2,$3,1,'{}',$4,$5)`,[randomUUID(),company,reminderReport.report,
+    createHash('sha256').update('{}').digest('hex'),reminderOwner.user_id]);
   await query("UPDATE expense_reports SET due_date='2030-01-03' WHERE company_id=$1 AND id=$2",[company,reminderReport.report]);
   await query("INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,'2030-01-03',7)",
     [company,reminderReport.report]);
@@ -881,6 +886,58 @@ test('the worker skips stale report revisions and the scheduler queues the curre
       const sent=aws.emailRequests.find(({key})=>key==='claim-'+current);
       assert.ok(sent?.body.includes('New title'));
       assert.ok(!sent.body.includes('First title'));
+    });
+  } finally { await aws.close(); }
+});
+
+test('legacy reminder jobs retain their receipt key across the revision migration',async()=>{
+  await query('DELETE FROM request_limits');
+  const email='legacy-reminder-owner@example.invalid';
+  const cookie=await signup(email);
+  const company=await createCompany(cookie,'Legacy reminder fixture');
+  const owner=(await snapshot(cookie,company)).people[0].id;
+  const {rows:[{user_id:userId}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
+  const {rows:[{day:date}]}=await query<{day:string}>('SELECT current_date::text AS day');
+  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID();
+  const revision=async (report:string,number:number,age:string)=>query(`INSERT INTO report_revisions
+    (id,company_id,report_id,revision,snapshot,sha256,created_by,created_at)
+    VALUES($1,$2,$3,$4,'{}',$5,$6,now()-$7::interval)`,
+    [randomUUID(),company,report,number,createHash('sha256').update('{}').digest('hex'),userId,age]);
+  await clearOutbox();
+  for(const report of [accepted,superseded,unknown]){
+    await query(`INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
+      VALUES($1,$2,$3,'Same title','EUR','submitted',1,$4)`,[report,company,owner,date]);
+    if(report!==unknown)await revision(report,1,'5 minutes');
+    await query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,created_at)
+      VALUES($1,$2,$3,0,now()-interval '3 minutes')`,[company,report,date]);
+  }
+  const key=(report:string)=>`report-due:${report}:${date}:0:${email}`;
+  const message={to:email,subject:'Claim report due date reminder · Same title',text:'Fixture legacy reminder'};
+  await queueEmail(message,key(accepted),undefined,company);
+  await queueEmail(message,key(superseded),undefined,company);
+  const acceptedJob=await state(key(accepted)),supersededJob=await state(key(superseded));
+  await query(`UPDATE delivery_jobs SET created_at=now()-interval '3 minutes' WHERE id=ANY($1)`,[[acceptedJob.id,supersededJob.id]]);
+  await query("UPDATE delivery_jobs SET status='provider_accepted',attempts=1 WHERE id=$1",[acceptedJob.id]);
+  await revision(superseded,2,'1 minute');
+  await query('UPDATE expense_reports SET revision=2 WHERE company_id=$1 AND id=$2',[company,superseded]);
+  const migration=await readFile(new URL('../drizzle/0013_claim_reminder_revision.sql',import.meta.url),'utf8');
+  const backfill=migration.split('--> statement-breakpoint')[1];
+  assert.ok(backfill);
+  await query(backfill);
+  const aws=await startAwsFixture();
+  try {
+    await mockMail(aws,async()=>{
+      await runTick();
+      assert.equal((await state(key(accepted))).id,acceptedJob.id);
+      assert.equal((await state(key(superseded))).status,'cancelled');
+      for(const report of [accepted,unknown]){
+        assert.equal((await query("SELECT id FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2",
+          [company,`report-due:${report}:${date}:0:r%:`+email])).rowCount,0);
+      }
+      const current=(await state(`report-due:${superseded}:${date}:0:r2:${email}`)).id;
+      await runJobs();
+      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+current).length,1);
+      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+acceptedJob.id||key==='claim-'+supersededJob.id));
     });
   } finally { await aws.close(); }
 });
