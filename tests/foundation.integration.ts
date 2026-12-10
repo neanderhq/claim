@@ -480,6 +480,29 @@ test('mailbox recovery can finish while two other password changes wait on the p
   assert.deepEqual((await Promise.all(changes)).map(response=>response.status),[200,200]);
 });
 
+test('a second mailbox can recover while an unrelated provider reset waits',async context=>{
+  await clearOutbox();
+  const first='pending-reset-write@example.test',second='independent-reset-write@example.test';
+  await signup(first);await signup(second);
+  const firstLink=await requestReset(first),secondLink=await requestReset(second);
+  const {rows:[{uid}]}=await query<{uid:string}>(`SELECT a.account_id AS uid FROM auth_account a
+    JOIN auth_user u ON u.id=a.user_id WHERE u.email=$1 AND a.provider_id='neander-identity'`,[first]);
+  const provider=tenantAuth(),update=provider.updateUser.bind(provider);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  context.mock.method(provider,'updateUser',async (target:string,fields:Parameters<typeof update>[1])=>{
+    if(target===uid){entered.resolve();await release.promise;}
+    return update(target,fields);
+  });
+  const waiting=auth('reset-password',{token:firstLink.token,newPassword:randomUUID()});
+  try {
+    await Promise.race([entered.promise,waiting.then(()=>assert.fail('Expected the first provider update to wait'))]);
+    assert.equal((await auth('reset-password',{token:secondLink.token,newPassword:randomUUID()})).status,200);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await waiting).status,200);
+});
+
 test('settings denies a session revoked while provider authentication is pending',async context=>{
   await clearOutbox();
   const email='settings-recovery-overlap@example.test';
@@ -534,9 +557,11 @@ test('a reset link and its pending email survive a deferred enrollment',async t=
   await clearOutbox();
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const email='deferred-enrollment@example.invalid',id=randomUUID();
-  await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,'Deferred enrollment',email]);
+  await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,false)',[id,'Deferred enrollment',email]);
   const {token,identifier}=await requestReset(email),newPassword=randomUUID();
-  const {rows:[delivery]}=await query<{id:string;event_key:string}>("SELECT id,event_key FROM delivery_jobs WHERE company_id IS NULL");
+  assert.equal((await auth('sign-up/email',{email})).status,200);
+  const {rows:deliveries}=await query<{id:string;event_key:string}>("SELECT id,event_key FROM delivery_jobs WHERE company_id IS NULL ORDER BY event_key");
+  assert.equal(deliveries.length,2);
   const started=Promise.withResolvers(),unblock=Promise.withResolvers();
   const enrollment=t.mock.method(tenantAuth(),'createUser',async()=>{
     started.resolve(undefined);
@@ -550,18 +575,22 @@ test('a reset link and its pending email survive a deferred enrollment',async t=
     assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),false);
     const aws=await startAwsFixture();
     await mockMail(aws,async()=>{
-      await runJobs(fetch,1);
-      let row=await state(delivery.event_key);
-      assert.deepEqual([row.status,row.attempts],['retry',0]);
+      await runJobs(fetch,2);
+      for(const delivery of deliveries){
+        const row=await state(delivery.event_key);
+        assert.deepEqual([row.status,row.attempts],['retry',0]);
+      }
       assert.equal(aws.emailRequests.length,0);
       unblock.resolve(undefined);
       assert.equal((await resetting).status,503);
       assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),true);
-      await due(delivery.id);
-      await runJobs(fetch,1);
-      row=await state(delivery.event_key);
-      assert.deepEqual([row.status,row.attempts],['queued',1]);
-      assert.deepEqual(aws.emailRequests[0].recipients,[email]);
+      for(const delivery of deliveries)await due(delivery.id);
+      await runJobs(fetch,2);
+      for(const delivery of deliveries){
+        const row=await state(delivery.event_key);
+        assert.deepEqual([row.status,row.attempts],['queued',1]);
+      }
+      assert.deepEqual(aws.emailRequests.map(({recipients})=>recipients),[[email],[email]]);
     });
   } finally {
     unblock.resolve(undefined);

@@ -23,9 +23,9 @@ export function getPasswordEnrollmentPool(): Pool {
   passwordEnrollmentPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
   return passwordEnrollmentPool;
 }
-// Preserve one recovery connection while other accounts change or enroll passwords.
+// Reserve recovery connections independently of settings changes and enrollment.
 export function getPasswordResetPool(): Pool {
-  passwordResetPool ??= new Pool({...connectionSettings(),max:1,connectionTimeoutMillis:2000,allowExitOnIdle:true});
+  passwordResetPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
   return passwordResetPool;
 }
 export async function query<T extends Record<string, unknown> = Record<string, unknown>>(text: string, values: unknown[] = []): Promise<QueryResult<T>> { return getPool().query<T>(text, values); }

@@ -72,7 +72,9 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
 
 async function eligibleEmail(job: Job, message: Message): Promise<boolean | 'deferred'> {
   if (message.enrollmentIdentifier) {
-    return transaction(async c => Boolean((await c.query(
+    return transaction(async c => {
+      if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
+      return Boolean((await c.query(
       `SELECT v.id FROM auth_verification v WHERE v.identifier=$1 AND v.value=$2 AND v.expires_at>now()
         AND ${enrollmentVersionMatches}
         AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)
@@ -82,7 +84,8 @@ async function eligibleEmail(job: Job, message: Message): Promise<boolean | 'def
             AND i.expires_at>now() AND m.active AND m.role='admin'
         ))`,
       [message.enrollmentIdentifier,message.to,message.enrollmentInvitationId??null],
-    )).rowCount));
+      )).rowCount);
+    });
   }
   const { accountId } = message;
   if (accountId) {
