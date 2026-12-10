@@ -33,11 +33,20 @@ async function reservePasswordMutation(client:PoolClient,email:string) {
   return reservation.locked;
 }
 
-async function withPasswordMutation<T>(email:string,work:()=>Promise<T>) {
-  const client=await getPasswordMutationPool().connect();
+async function withPasswordMutation<T>(email:string,work:()=>Promise<T>,waitForTurn=false) {
+  const retry=()=>new HttpError(503,'Claim account services are busy. Try again shortly.');
+  const client=await getPasswordMutationPool().connect().catch(()=>{throw retry();});
   try {
     await client.query('BEGIN');
-    if(!await reservePasswordMutation(client,email)) {
+    if(waitForTurn) {
+      await client.query("SET LOCAL lock_timeout='8s'");
+      try {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1))",[email]);
+      } catch(error) {
+        if((error as {code?:string}).code==='55P03')throw retry();
+        throw error;
+      }
+    } else if(!await reservePasswordMutation(client,email)) {
       throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
     }
     return await work();
@@ -293,12 +302,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
   if(action==='request-password-reset') {
     redirectPath(body.redirectTo,'/reset-password');
     const email=validEmail(body.email);
-    await transaction(async client=>{
-      if(!await reservePasswordMutation(client,email))return;
+    await withPasswordMutation(email,()=>transaction(async client=>{
       await lockIdentity(client,email);
       const p=await profile(email,client);
       if(p)await issueLink(client,p,'reset-password','/reset-password');
-    });
+    }),true);
     return Response.json({success:true});
   }
   if(action==='reset-password') {

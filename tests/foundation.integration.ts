@@ -319,6 +319,40 @@ test('a reset can reuse its valid link after enrollment was deferred locally',as
   await signin(email,newPassword);
 });
 
+test('requesting a reset waits for a concurrent legacy sign-in before queuing mail',async()=>{
+  await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
+  const email='queued-legacy-recovery@example.test',id=randomUUID();
+  await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,'Queued recovery',email]);
+  const started:Promise<Response>[]=[];
+  await transaction(async gate=>{
+    await gate.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    const waitForLock=async (namespace:string)=>{
+      for(let turn=0;turn<100;turn++){
+        const {rows:[{waiting}]}=await gate.query<{waiting:boolean}>(`SELECT EXISTS(
+          SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+          AND classid=hashtext($1)::oid AND objid=hashtext($2)::oid
+        ) AS waiting`,[namespace,email]);
+        if(waiting)return;
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      assert.fail('The account operation must wait for its turn');
+    };
+    started.push(auth('sign-in/email',{email,password}));
+    await waitForLock('claim-identity');
+    started.push(auth('request-password-reset',{email}));
+    await waitForLock('claim-password-mutation');
+  });
+  const [signIn,recovery]=await Promise.all(started);
+  assert.equal(signIn.status,401);
+  assert.equal(recovery.status,200);
+  const unknown=await auth('request-password-reset',{email:'absent-queued-recovery@example.test'});
+  assert.deepEqual(await recovery.json(),await unknown.json());
+  const message=await queued(email,'Reset');
+  const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  assert.equal((await auth('reset-password',{token,newPassword:randomUUID()})).status,200);
+});
+
 async function clearOutbox() {
   await query('DELETE FROM delivery_attempts');
   await query('DELETE FROM delivery_jobs');
