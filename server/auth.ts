@@ -594,7 +594,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         return openSession(client,p,request,nativeClaims&&new Date(nativeClaims.auth_time*1000));
       };
       return existing.uid
-        ? retryIdentityLock(()=>transaction(signIn,getPasswordSignInPool()))
+        ? retryIdentityLock(()=>transaction(signIn,undefined,getPasswordSignInPool()))
         : withPasswordMutation(email,signIn);
     },email);
   }
