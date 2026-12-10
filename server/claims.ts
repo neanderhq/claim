@@ -2,12 +2,19 @@ import { randomUUID, createHash, type Hash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { actor, HttpError, jsonBody, text, uuid, sameOrigin, limit, type Actor } from './http';
 import { transaction } from './transaction';
-import { appOrigin } from './config';
+import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
 import { inspectReceipt, receiptBody } from './receipts';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
+
+const RECEIPT_LINE_COUNT_LIMIT = 10;
+const RECEIPT_LINE_BYTE_LIMIT = 30_000_000;
+const RECEIPT_COMPANY_COUNT_LIMIT = 1_000;
+const RECEIPT_COMPANY_BYTE_LIMIT = 100_000_000;
+const RECEIPT_MEMBER_COUNT_LIMIT = 500;
+const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -398,9 +405,29 @@ export async function uploadReceipt(request:Request,reportId:string){
   const mime=request.headers.get('content-type')??'',bytes=await receiptBody(request),file=await inspectReceipt(bytes,mime,filename);
   const locale=request.headers.get('x-claim-locale')??'en-GB';if(!['en-GB','en-US','it-IT','de-DE'].includes(locale))throw new HttpError(400,'Choose a supported receipt date locale.');
   return transaction(async c=>{
+    // Read usage after acquiring the company lock, including uploads that committed while we waited.
+    await c.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     const a=await companyLock(c,initial);await assertWritable(c,a.company_id);const report=await scopedReport(c,a,id,true);
     const expected=Number(request.headers.get('x-claim-version'));version(report,expected);
     if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL FOR UPDATE',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');
+    const { rows: [usage] } = await c.query(`
+      SELECT count(*) AS company_count, coalesce(sum(size), 0) AS company_bytes,
+             count(*) FILTER (WHERE line_id = $2) AS line_count,
+             coalesce(sum(size) FILTER (WHERE line_id = $2), 0) AS line_bytes,
+             count(*) FILTER (WHERE uploaded_by = $3) AS member_count,
+             coalesce(sum(size) FILTER (WHERE uploaded_by = $3), 0) AS member_bytes
+      FROM receipts WHERE company_id = $1
+    `, [a.company_id, lineId, a.user_id]);
+    if (Number(usage.line_count) >= RECEIPT_LINE_COUNT_LIMIT || Number(usage.line_bytes) + file.size > RECEIPT_LINE_BYTE_LIMIT) {
+      throw new HttpError(413, 'This expense has reached its receipt storage limit.');
+    }
+    const capacity=receiptCapacityMultiplier();
+    if (Number(usage.company_count) >= RECEIPT_COMPANY_COUNT_LIMIT*capacity || Number(usage.company_bytes) + file.size > RECEIPT_COMPANY_BYTE_LIMIT*capacity) {
+      throw new HttpError(413, 'This company has reached its receipt storage limit.');
+    }
+    if (Number(usage.member_count) >= RECEIPT_MEMBER_COUNT_LIMIT*capacity || Number(usage.member_bytes) + file.size > RECEIPT_MEMBER_BYTE_LIMIT*capacity) {
+      throw new HttpError(413, 'You have reached your receipt storage limit.');
+    }
     const receiptId=randomUUID();
     await c.query('INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[receiptId,a.company_id,lineId,filename,mime,file.size,file.sha256,bytes,a.user_id]);
     await c.query('INSERT INTO receipt_jobs(id,company_id,receipt_id,locale) VALUES($1,$2,$3,$4)',[randomUUID(),a.company_id,receiptId,locale]);
