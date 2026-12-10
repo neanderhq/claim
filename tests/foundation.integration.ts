@@ -860,16 +860,34 @@ for(const legacy of [false,true]) {
       if(legacy)await query('UPDATE delivery_jobs SET event_key=$2 WHERE event_key=$1',[taggedEvent,event]);
       const reminder=await state(event);
       assert.equal(reminder.status,'pending');
-      await changeDate('2099-01-15');
-      await runJobs();
+      if(legacy){
+        await changeDate('2099-01-15');
+        await runJobs();
+      } else {
+        const prepared=sealRequest(JSON.stringify({to:[email],subject:'Restored reminder fixture',
+          text:'Fictional reminder',html:'<p>Fictional reminder</p>'}));
+        await query("UPDATE delivery_jobs SET attempts=4,managed_phase='prepared',managed_request=$2 WHERE id=$1",
+          [reminder.id,prepared]);
+        let processing:ReturnType<typeof runJobs>|undefined;
+        await transaction(async client=>{
+          await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[company]);
+          processing=runJobs();
+          for(let attempt=0;attempt<100&&(await state(event)).attempts!==5;attempt++){
+            await new Promise(resolve=>setTimeout(resolve,10));
+          }
+          assert.equal((await state(event)).attempts,5);
+          await client.query("UPDATE expense_reports SET due_date='2099-01-15' WHERE id=$1",[report]);
+        });
+        await processing;
+      }
       assert.equal((await state(event)).status,'cancelled');
-      assert.equal((await state(event)).attempts,0);
+      assert.equal((await state(event)).attempts,legacy?0:4);
       await changeDate(date);
       await runTick();
       assert.equal((await state(event)).status,'pending');
       await runTick();
       await runTick();
-      assert.equal((await state(event)).attempts,1);
+      assert.equal((await state(event)).attempts,legacy?1:5);
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id).length,1);
       if(legacy)assert.equal(await state(taggedEvent),undefined);
     });
@@ -916,16 +934,17 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   const owner=(await snapshot(cookie,company)).people[0].id;
   const {rows:[{user_id:userId}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
   const {rows:[{day:date}]}=await query<{day:string}>('SELECT current_date::text AS day');
-  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID();
+  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID(),ambiguous=randomUUID();
   const revision=async (report:string,number:number,age:string)=>query(`INSERT INTO report_revisions
     (id,company_id,report_id,revision,snapshot,sha256,created_by,created_at)
     VALUES($1,$2,$3,$4,'{}',$5,$6,now()-$7::interval)`,
     [randomUUID(),company,report,number,createHash('sha256').update('{}').digest('hex'),userId,age]);
   await clearOutbox();
-  for(const report of [accepted,superseded,unknown]){
+  for(const report of [accepted,superseded,unknown,ambiguous]){
     await query(`INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
       VALUES($1,$2,$3,'Same title','EUR','submitted',1,$4)`,[report,company,owner,date]);
-    if(report!==unknown)await revision(report,1,'5 minutes');
+    if(report===ambiguous)await revision(report,1,'2 minutes');
+    else if(report!==unknown)await revision(report,1,'5 minutes');
     await query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,created_at)
       VALUES($1,$2,$3,0,now()-interval '3 minutes')`,[company,report,date]);
   }
@@ -933,8 +952,9 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   const message={to:email,subject:'Claim report due date reminder · Same title',text:'Fixture legacy reminder'};
   await queueEmail(message,key(accepted),undefined,company);
   await queueEmail(message,key(superseded),undefined,company);
-  const acceptedJob=await state(key(accepted)),supersededJob=await state(key(superseded));
-  await query(`UPDATE delivery_jobs SET created_at=now()-interval '3 minutes' WHERE id=ANY($1)`,[[acceptedJob.id,supersededJob.id]]);
+  await queueEmail(message,key(ambiguous),undefined,company);
+  const acceptedJob=await state(key(accepted)),supersededJob=await state(key(superseded)),ambiguousJob=await state(key(ambiguous));
+  await query(`UPDATE delivery_jobs SET created_at=now()-interval '3 minutes' WHERE id=ANY($1)`,[[acceptedJob.id,supersededJob.id,ambiguousJob.id]]);
   await query("UPDATE delivery_jobs SET status='provider_accepted',attempts=1 WHERE id=$1",[acceptedJob.id]);
   await revision(superseded,2,'1 minute');
   await query('UPDATE expense_reports SET revision=2 WHERE company_id=$1 AND id=$2',[company,superseded]);
@@ -948,14 +968,18 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       await runTick();
       assert.equal((await state(key(accepted))).id,acceptedJob.id);
       assert.equal((await state(key(superseded))).status,'cancelled');
+      assert.equal((await state(key(ambiguous))).status,'cancelled');
       for(const report of [accepted,unknown]){
         assert.equal((await query("SELECT id FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2",
           [company,`report-due:${report}:${date}:0:r%:`+email])).rowCount,0);
       }
       const current=(await state(`report-due:${superseded}:${date}:0:r2:${email}`)).id;
+      const replacement=(await state(`report-due:${ambiguous}:${date}:0:r1:${email}`)).id;
       await runJobs();
       assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+current).length,1);
-      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+acceptedJob.id||key==='claim-'+supersededJob.id));
+      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+replacement).length,1);
+      const oldKeys=[acceptedJob.id,supersededJob.id,ambiguousJob.id].map(id=>'claim-'+id);
+      assert.ok(aws.emailRequests.every(({key})=>!oldKeys.includes(key)));
     });
   } finally { await aws.close(); }
 });

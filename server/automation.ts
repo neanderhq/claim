@@ -282,7 +282,11 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
     };
     if (submission.eligible) res=submission.response;
     else {
-      if (!mayHaveSubmitted) return {status:'cancelled',detail:submission.reason,phase:'prepared'};
+      if (!mayHaveSubmitted) {
+        return submission.reason===reminderDateChanged
+          ? {status:'cancelled',detail:submission.reason,releaseReservation:true}
+          : {status:'cancelled',detail:submission.reason,phase:'prepared'};
+      }
       lookup=true;
       res=await send(undefined);
     }
@@ -438,6 +442,32 @@ async function queueDueReminders(max:number) {
     // Use one report and membership snapshot for the title and recipients.
     await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
     if(!(await client.query("SELECT pg_try_advisory_xact_lock(hashtext('claim-due-reminders')) AS locked")).rows[0].locked)return {queued:0};
+    // Legacy transaction timestamps can precede the revision they observed. Let an
+    // unbound reminder be replaced only when its old jobs never reached the gateway.
+    await client.query(`
+      WITH ambiguous AS (
+        SELECT d.company_id,d.report_id,d.due_date,d.reminder_days
+        FROM report_due_reminders d
+        JOIN expense_reports r ON r.company_id=d.company_id AND r.id=d.report_id AND r.due_date=d.due_date
+        JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
+        WHERE d.report_revision=0 AND r.revision>0
+          AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
+          AND r.due_date<=current_date+7 AND d.reminder_days=${reminderDays}
+          AND EXISTS (SELECT 1 FROM report_revisions rev
+            WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision
+              AND rev.created_at>d.created_at)
+          AND (SELECT bool_and(j.attempts=0 AND j.managed_phase IS NULL
+              AND j.status IN ('pending','retry','cancelled','disabled','not_configured'))
+            FROM delivery_jobs j
+            WHERE j.company_id=d.company_id
+              AND j.event_key LIKE 'report-due:'||d.report_id||':'||d.due_date||':'||d.reminder_days||':%'
+              AND split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$')
+        ORDER BY d.due_date,d.report_id LIMIT $1
+      )
+      DELETE FROM report_due_reminders d USING ambiguous a
+      WHERE d.company_id=a.company_id AND d.report_id=a.report_id
+        AND d.due_date=a.due_date AND d.reminder_days=a.reminder_days
+    `,[max]);
     const requeued=await client.query(`
       WITH restored AS (
         SELECT j.id FROM delivery_jobs j
