@@ -12,8 +12,9 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { seal, unseal, queueEmail } from '../server/email';
-import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
+import { nativeUser } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
@@ -40,6 +41,45 @@ test('workspace distinguishes missing account configuration from anonymous acces
   const response=await me(request('/api/me'));
   assert.equal(response.status,401);
   assert.equal((await response.json()).error,'Sign in to Claim to continue.');
+});
+test('auth rate limits use canonical action buckets and prune expired rows', async () => {
+  assert.equal((await auth('unknown', {})).status, 404);
+  assert.equal((await query('SELECT key FROM request_limits')).rowCount, 0);
+
+  const hash = (key: string) => createHash('sha256').update(key).digest('hex');
+  const signIn = 'auth:/api/auth/sign-in/email';
+  const reset = 'auth:/api/auth/request-password-reset';
+  assert.equal((await auth('sign-in/email', { email: ' Invalid ' })).status, 400);
+  assert.equal((await auth('sign-in/email?source=test', { email: 'invalid' })).status, 400);
+  assert.equal((await auth('request-password-reset', { email: 'invalid' })).status, 400);
+
+  const expiredKeys = [hash(signIn), hash(`${signIn}:invalid`)];
+  const activeKeys = [hash(reset), hash(`${reset}:invalid`)];
+  const counts = async () => new Map((await query<{key: string; count: number}>(
+    'SELECT key, count FROM request_limits',
+  )).rows.map(({ key, count }) => [key, count]));
+  assert.deepEqual(await counts(), new Map([
+    ...expiredKeys.map(key => [key, 2] as const),
+    ...activeKeys.map(key => [key, 1] as const),
+  ]));
+
+  await query("UPDATE request_limits SET expires_at = now() - interval '1 minute' WHERE key = ANY($1)", [expiredKeys]);
+  await runTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
+
+  await query(`
+    INSERT INTO request_limits (key, count, expires_at)
+    SELECT lpad(to_hex(n), 64, '0'), 1, now() - interval '1 minute'
+    FROM generate_series(1, 4097) AS fixture(n)
+  `);
+  await runManagedTick();
+  const remaining = await counts();
+  for (const key of activeKeys) assert.equal(remaining.get(key), 1);
+  assert.equal(remaining.size, activeKeys.length + 1);
+  assert.equal((await query('SELECT key FROM request_limits WHERE expires_at < now()')).rowCount, 1);
+
+  await runManagedTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
 });
 test('empty-install migrations, real authentication, company administration and isolation',async()=>{
   assert.equal((await query('SELECT count(*)::int AS n FROM claim_migrations')).rows[0].n,2);
@@ -84,6 +124,12 @@ test('empty-install migrations, real authentication, company administration and 
   const outsiderVerification=new URL((await queued(outsiderEmail,'Verify')).text.split(' ').at(-1)!);
   assert.ok([200,302].includes((await authGET(new Request(outsiderVerification))).status));
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,400);
+  const joined=await snapshot(adminCookie,companyA);
+  const employeeMemberships=joined.people.filter((p:{email:string})=>p.email===employeeEmail);
+  assert.equal(employeeMemberships.length,1);
+  assert.equal(employeeMemberships[0].role,'employee');
+  assert.deepEqual(joined.assignments.filter((a:{member_id:string})=>a.member_id===employeeMemberships[0].id),
+    [{team_id:first.teams[0].id,member_id:employeeMemberships[0].id,manager:false}]);
   await mutate(adminCookie,companyA,{action:'invite',email:outsiderEmail,role:'finance'});
   let outsiderToken=new URL((await queued(outsiderEmail,'invitation')).text.split(' ').at(-1)!).searchParams.get('token');
   await query("UPDATE invitations SET expires_at=now()-interval '1 minute' WHERE email=$1",[outsiderEmail]);
@@ -105,8 +151,7 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await exportClaims(request('/api/export',report,employeeCookie,companyA,{'x-claim-role':'finance'}))).status,403);
   const noAdminExports=await exportClaims(request('/api/export',report,adminCookie,companyA));assert.equal(noAdminExports.status,409);assert.equal((await noAdminExports.json()).error,'There are no approved, unexported reports to export.');
   assert.equal((await update(request('/api/settings',{action:'category',name:'Bad'},adminCookie,companyA,{Origin:'https://evil.test'}))).status,403);
-  // A second administrator allows changes, but simultaneous demotions retain one.
-  const employeeId=(await snapshot(adminCookie,companyA)).people.find((p:{email:string})=>p.email===employeeEmail).id;
+  const employeeId=employeeMemberships[0].id;
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'manager',active:true,version:1});
   await mutate(employeeCookie,companyA,{action:'category',name:'Not allowed'},403);
   assert.equal((await exportClaims(request('/api/export',{},employeeCookie,companyA))).status,403);
@@ -119,10 +164,52 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await settings(request('/api/settings',undefined,employeeCookie,companyA))).status,403);
   await mutate(adminCookie,companyA,{action:'assignment',teamId:first.teams[0].id,memberId:employeeId,manager:false,remove:true});
   await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:4});
-  const outcomes=await Promise.all([update(request('/api/settings',{action:'member',id:first.people[0].id,role:'employee',active:true,version:1},adminCookie,companyA)),update(request('/api/settings',{action:'member',id:employeeId,role:'employee',active:true,version:5},employeeCookie,companyA))]);
+  for (const change of [{role:'employee',active:true,version:5},{role:'admin',active:false,version:7}]) {
+    await mutate(employeeCookie,companyA,{action:'invite',email:outsiderEmail,role:'manager',teamId:first.teams[0].id});
+    const issued=await snapshot(adminCookie,companyA);
+    const pending=issued.invitations.filter((invite:{email:string;accepted_at:string|null;revoked_at:string|null})=>
+      invite.email===outsiderEmail && invite.accepted_at===null && invite.revoked_at===null);
+    assert.equal(pending.length,1);
+    const invitationId=pending[0].id;
+    const delivery=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE event_key=$1',['invitation:'+invitationId]);
+    assert.equal(delivery.rows.length,1);
+    const message=unseal(delivery.rows[0].payload);
+    const pendingToken=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+    assert.ok(pendingToken);
+
+    await mutate(adminCookie,companyA,{action:'member',id:employeeId,...change});
+    const beforeAcceptance=await snapshot(adminCookie,companyA);
+    const rejected=await accept(request('/api/invitations/accept',{token:pendingToken},otherCookie));
+    assert.equal(rejected.status,400,`Invitation acceptance with issuer role ${change.role} and active=${change.active}`);
+    const afterAcceptance=await snapshot(adminCookie,companyA);
+    assert.equal(afterAcceptance.invitations.find((invite:{id:string})=>invite.id===invitationId)?.accepted_at,null);
+    assert.equal(afterAcceptance.people.some((p:{email:string})=>p.email===outsiderEmail),false);
+    assert.deepEqual(afterAcceptance.assignments,beforeAcceptance.assignments);
+    await mutate(adminCookie,companyA,{action:'member',id:employeeId,role:'admin',active:true,version:change.version+1});
+  }
+  // Simultaneous demotions must retain one active administrator.
+  const outcomes=await Promise.all([update(request('/api/settings',{action:'member',id:first.people[0].id,role:'employee',active:true,version:1},adminCookie,companyA)),update(request('/api/settings',{action:'member',id:employeeId,role:'employee',active:true,version:9},employeeCookie,companyA))]);
   assert.deepEqual(outcomes.map(r=>r.status).sort(),[200,409]);
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
+});
+test('a single-use Claim email link verifies the bound profile without changing the identity tenant',async()=>{
+  const email='verification@example.test';
+  const cookie=await signup(email);
+  const first=await auth('get-session',undefined,cookie);
+  assert.equal((await first.json()).user.emailVerified,false);
+  const message=await queued(email,'Verify your email');
+  const link=message.text.match(/https?:\/\/[^\s]+/)?.[0];
+  assert.ok(link);
+  const url=new URL(link);
+  assert.equal(url.origin,origin);
+  assert.equal(url.pathname,'/api/auth/verify-email');
+  const verification=await auth('verify-email'+url.search);
+  assert.equal(verification.status,302);
+  const verified=await auth('get-session',undefined,cookie);
+  assert.equal((await verified.json()).user.emailVerified,true);
+  assert.equal((await nativeUser(email))?.emailVerified,false);
+  assert.equal((await auth('verify-email'+url.search)).status,400);
 });
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.

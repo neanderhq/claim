@@ -2,6 +2,7 @@ import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { appOrigin } from './config';
 import { HttpError } from './http';
+import { importTenantPasswordUser } from './tenant-password-enrollment';
 
 const invalidCredentials = 'Sign in with the email and password for your Claim account.';
 
@@ -24,6 +25,18 @@ export function tenantAuth() {
   const app = getApps().find(instance => instance.name === name) ??
     initializeApp({projectId, credential:applicationDefault()},name);
   return getAuth(app).tenantManager().authForTenant(tenantId);
+}
+
+export async function enrollPassword(user: {uid: string; email: string; password: string; displayName: string; emailVerified?: boolean}) {
+  const {projectId,tenantId,emulator} = configuration();
+  if (emulator) {
+    await tenantAuth().createUser(user);
+  } else {
+    await importTenantPasswordUser({projectId,tenantId}, user, async () => {
+      return (await applicationDefault().getAccessToken()).access_token;
+    });
+  }
+  return passwordSignIn(user.email, user.password);
 }
 
 export async function nativeUser(email: string) {
