@@ -1,10 +1,15 @@
-import { authGet, authPost } from '../../../../server/auth';
-import { handle, sameOrigin, jsonBody } from '../../../../server/http';
+import { authGet, authPost, resolveAuthPostAction } from '../../../../server/auth';
+import { handle, sameOrigin, jsonBody, HttpError } from '../../../../server/http';
+
+const authPrefix = '/api/auth/';
+
 export const dynamic = 'force-dynamic';
 export function GET(request: Request) { return handle(() => authGet(request)); }
 export function POST(request: Request) { return handle(async () => {
   sameOrigin(request);
-  const body = await jsonBody(request);
   const path = new URL(request.url).pathname;
-  return authPost(request,path.replace('/api/auth/',''),body);
+  const action = path.startsWith(authPrefix) && resolveAuthPostAction(path.slice(authPrefix.length));
+  if (!action) throw new HttpError(404, 'Unknown account action.');
+  const body = await jsonBody(request);
+  return authPost(request, action, body);
 }); }
