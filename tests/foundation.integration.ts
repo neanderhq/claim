@@ -386,6 +386,37 @@ for(const action of ['reset-password','change-password'] as const) {
  });
 }
 
+test('pending current-password checks leave room for unrelated account recovery',async context=>{
+  await clearOutbox();
+  const emails=['pending-current-password-one@example.test','pending-current-password-two@example.test'];
+  const cookies=[];
+  for(const email of emails)cookies.push(await signup(email));
+  const recoveryEmail='reset-during-pending-change@example.test';
+  await signup(recoveryEmail);
+  const reset=await requestReset(recoveryEmail);
+  const paused=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const incorrect='Incorrect fictional current password';
+  const realFetch=globalThis.fetch;
+  let held=0;
+  context.mock.method(globalThis,'fetch',async (url:RequestInfo|URL,init?:RequestInit)=>{
+    if(String(url).includes('/accounts:signInWithPassword')&&typeof init?.body==='string'&&JSON.parse(init.body).password===incorrect){
+      if(++held===2)paused.resolve();
+      await release.promise;
+      return Response.json({error:{message:'INVALID_PASSWORD'}},{status:400});
+    }
+    return realFetch(url,init);
+  });
+  const changes=cookies.map(cookie=>auth('change-password',{currentPassword:incorrect,newPassword:randomUUID()},cookie));
+  try {
+    await Promise.race([paused.promise,Promise.all(changes).then(()=>assert.fail('Expected two pending password checks'))]);
+    assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+  } finally {
+    release.resolve();
+    await Promise.allSettled(changes);
+  }
+  assert.deepEqual((await Promise.all(changes)).map(response=>response.status),[401,401]);
+});
+
 test('settings denies a session revoked while provider authentication is pending',async context=>{
   await clearOutbox();
   const email='settings-recovery-overlap@example.test';

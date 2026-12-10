@@ -209,7 +209,7 @@ export async function getSession(request:Request) {
       AND NOT EXISTS (SELECT 1 FROM auth_verification WHERE identifier=$4)`,
   [record.session_id,record.id,record.started_exact,recoveryIdentifier(record.id)]);
   if(!active)return null;
-  return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid};
+  return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid,startedExact:record.started_exact};
 }
 
 async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-password',callback:string) {
@@ -580,14 +580,16 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
     const email=session.user.email.toLowerCase();
+    const claims=await passwordSignIn(email,old);
+    if(claims.uid!==session.uid)throw failedCredentials();
     await withPasswordMutation(email,async()=>{
-      const claims=await passwordSignIn(email,old);
-      if(claims.uid!==session.uid)throw failedCredentials();
       const epoch=await transaction(async client=>{
         await lockIdentity(client,email);
         const p=await profile(email,client);
-        const active=await client.query('SELECT 1 FROM auth_session WHERE id=$1 AND user_id=$2 AND expires_at>clock_timestamp()',
-          [session.session.id,session.user.id]);
+        const active=await client.query(`SELECT 1 FROM auth_session WHERE id=$1 AND user_id=$2
+          AND created_at=$3::timestamptz AND expires_at>clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM auth_verification WHERE identifier=$4)`,
+          [session.session.id,session.user.id,session.startedExact,recoveryIdentifier(session.user.id)]);
         if(p?.id!==session.user.id||p.uid!==session.uid||!active.rowCount)throw failedCredentials();
         const version=await advancePasswordVersion(client,p.id);
         await markRecovery(client,p.id,version.version);
