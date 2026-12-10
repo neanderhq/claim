@@ -13,6 +13,8 @@ const RECEIPT_LINE_COUNT_LIMIT = 10;
 const RECEIPT_LINE_BYTE_LIMIT = 30_000_000;
 const RECEIPT_COMPANY_COUNT_LIMIT = 1_000;
 const RECEIPT_COMPANY_BYTE_LIMIT = 100_000_000;
+const RECEIPT_MEMBER_COUNT_LIMIT = 500;
+const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -343,14 +345,19 @@ export async function uploadReceipt(request:Request,reportId:string){
     const { rows: [usage] } = await c.query(`
       SELECT count(*) AS company_count, coalesce(sum(size), 0) AS company_bytes,
              count(*) FILTER (WHERE line_id = $2) AS line_count,
-             coalesce(sum(size) FILTER (WHERE line_id = $2), 0) AS line_bytes
+             coalesce(sum(size) FILTER (WHERE line_id = $2), 0) AS line_bytes,
+             count(*) FILTER (WHERE uploaded_by = $3) AS member_count,
+             coalesce(sum(size) FILTER (WHERE uploaded_by = $3), 0) AS member_bytes
       FROM receipts WHERE company_id = $1
-    `, [a.company_id, lineId]);
+    `, [a.company_id, lineId, a.user_id]);
     if (Number(usage.line_count) >= RECEIPT_LINE_COUNT_LIMIT || Number(usage.line_bytes) + file.size > RECEIPT_LINE_BYTE_LIMIT) {
       throw new HttpError(413, 'This expense has reached its receipt storage limit.');
     }
     if (Number(usage.company_count) >= RECEIPT_COMPANY_COUNT_LIMIT || Number(usage.company_bytes) + file.size > RECEIPT_COMPANY_BYTE_LIMIT) {
       throw new HttpError(413, 'This company has reached its receipt storage limit.');
+    }
+    if (Number(usage.member_count) >= RECEIPT_MEMBER_COUNT_LIMIT || Number(usage.member_bytes) + file.size > RECEIPT_MEMBER_BYTE_LIMIT) {
+      throw new HttpError(413, 'You have reached your receipt storage limit.');
     }
     const receiptId=randomUUID();
     await c.query('INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[receiptId,a.company_id,lineId,filename,mime,file.size,file.sha256,bytes,a.user_id]);

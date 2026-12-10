@@ -515,7 +515,7 @@ test('the company receipt allowance includes retained originals and concurrent u
           (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
    FROM receipts WHERE company_id=$1
  `, [second])).rows[0];
- const fixtureLimit = async (rows: { line: string; size: number }[], target: 'expense' | 'company') => {
+ const fixtureLimit = async (rows: { line: string; size: number }[], target: 'expense' | 'company' | 'member') => {
   const ids = (await query<{id:string}>(`
     WITH fixture AS MATERIALIZED (
       SELECT line_id, size, $4::bytea || decode(repeat('00', size-octet_length($4::bytea)), 'hex') AS bytes
@@ -529,7 +529,9 @@ test('the company receipt allowance includes retained originals and concurrent u
    const before = await usage();
    assert.ok(before.receipts < 1_000);
    const denied = await result(await uploadBytes(report,line,bytes,'image/png','limit-check.png',who),413);
-   assert.match(denied.error, new RegExp(`This ${target} has reached its receipt storage limit`));
+   assert.equal(denied.error, target === 'member'
+     ? 'You have reached your receipt storage limit.'
+     : `This ${target} has reached its receipt storage limit.`);
    assert.deepEqual(await usage(),before);
   } finally {
    await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,ids]);
@@ -543,6 +545,7 @@ test('the company receipt allowance includes retained originals and concurrent u
   const sibling = await add(await create(who),fields,who);
   companyLines.push(sibling.lines[0].id);
  }
+ await fixtureLimit(Array.from({length:5},(_,index)=>({line:companyLines[Math.floor(index/3)],size:10_000_000})),'member');
  const companyRows: {line:string;size:number}[] = [];
  let remaining = 100_000_000 - (await usage()).bytes;
  while(remaining > 0) {
@@ -552,11 +555,29 @@ test('the company receipt allowance includes retained originals and concurrent u
  }
  await fixtureLimit(companyRows,'company');
 
+ const memberFixture = await query<{id:string}>(`
+   INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'member-quota.png','image/png',$3,$4,$5,$6
+   FROM generate_series(1,500-(SELECT count(*)::int FROM receipts WHERE company_id=$1 AND uploaded_by=$6))
+   RETURNING id
+ `, [second,evidenceLine,bytes.length,hash,bytes,people[recipient].userId]);
+ try {
+   const denied = await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','member-limit.png',recipient),413);
+   assert.equal(denied.error,'You have reached your receipt storage limit.');
+   // The previously submitted original still counts, and a different member can attach a receipt.
+   assert.deepEqual(await revision(),frozen);
+   assert.equal((await usage()).receipts,500);
+   await result(await uploadBytes(report,line,bytes,'image/png','other-member.png',who),201);
+ } finally {
+   await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,memberFixture.rows.map(row=>row.id)]);
+ }
+
  await query(`
    INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
-   SELECT gen_random_uuid(),$1,$2,'retained.png','image/png',$3,$4,$5,$6
-   FROM generate_series(1, 999 - (SELECT count(*)::int FROM receipts WHERE company_id=$1))
- `, [second, retainedLine, bytes.length, hash, bytes, people[who].userId]);
+   SELECT gen_random_uuid(),$1,$2,'retained.png','image/png',$3,$4,$5,
+     CASE WHEN i<=499-(SELECT count(*)::int FROM receipts WHERE company_id=$1 AND uploaded_by=$6) THEN $6 ELSE $7 END
+   FROM generate_series(1, 999 - (SELECT count(*)::int FROM receipts WHERE company_id=$1)) i
+ `, [second, retainedLine, bytes.length, hash, bytes, people[who].userId,people[recipient].userId]);
  const before = await usage();
  assert.equal(before.receipts, 999);
  const uploads = await Promise.all([
