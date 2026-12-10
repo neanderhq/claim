@@ -934,16 +934,20 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   const owner=(await snapshot(cookie,company)).people[0].id;
   const {rows:[{user_id:userId}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
   const {rows:[{day:date}]}=await query<{day:string}>('SELECT current_date::text AS day');
-  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID(),ambiguous=randomUUID();
+  const accepted=randomUUID(),superseded=randomUUID(),unknown=randomUUID(),ambiguous=randomUUID(),precise=randomUUID();
+  const commonTime=new Date(Date.now()-60000).toISOString();
   const revision=async (report:string,number:number,age:string)=>query(`INSERT INTO report_revisions
     (id,company_id,report_id,revision,snapshot,sha256,created_by,created_at)
     VALUES($1,$2,$3,$4,'{}',$5,$6,now()-$7::interval)`,
     [randomUUID(),company,report,number,createHash('sha256').update('{}').digest('hex'),userId,age]);
   await clearOutbox();
-  for(const report of [accepted,superseded,unknown,ambiguous]){
+  for(const report of [accepted,superseded,unknown,ambiguous,precise]){
     await query(`INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
       VALUES($1,$2,$3,'Same title','EUR','submitted',1,$4)`,[report,company,owner,date]);
-    if(report===ambiguous)await revision(report,1,'2 minutes');
+    if(report===precise)await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,snapshot,sha256,created_by,created_at)
+      VALUES($1,$2,$3,1,'{}',$4,$5,$6::timestamptz+interval '0.0002 seconds')`,
+      [randomUUID(),company,precise,createHash('sha256').update('{}').digest('hex'),userId,commonTime]);
+    else if(report===ambiguous)await revision(report,1,'2 minutes');
     else if(report!==unknown)await revision(report,1,'5 minutes');
     await query(`INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days,created_at)
       VALUES($1,$2,$3,0,now()-interval '3 minutes')`,[company,report,date]);
@@ -953,11 +957,15 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
   await queueEmail(message,key(accepted),undefined,company);
   await queueEmail(message,key(superseded),undefined,company);
   await queueEmail(message,key(ambiguous),undefined,company);
+  await queueEmail(message,key(precise),undefined,company);
   const acceptedJob=await state(key(accepted)),supersededJob=await state(key(superseded)),ambiguousJob=await state(key(ambiguous));
   await query(`UPDATE delivery_jobs SET created_at=now()-interval '3 minutes' WHERE id=ANY($1)`,[[acceptedJob.id,supersededJob.id,ambiguousJob.id]]);
   await query("UPDATE delivery_jobs SET status='provider_accepted',attempts=1 WHERE id=$1",[acceptedJob.id]);
+  await revision(accepted,2,'1 minute');
   await revision(superseded,2,'1 minute');
-  await query('UPDATE expense_reports SET revision=2 WHERE company_id=$1 AND id=$2',[company,superseded]);
+  await query('UPDATE expense_reports SET revision=2 WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,[superseded,accepted]]);
+  await query("UPDATE report_due_reminders SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE report_id=$1",[precise,commonTime]);
+  await query("UPDATE delivery_jobs SET created_at=$2::timestamptz+interval '0.0008 seconds' WHERE event_key=$1",[key(precise),commonTime]);
   const migration=await readFile(new URL('../drizzle/0013_claim_reminder_revision.sql',import.meta.url),'utf8');
   const backfill=migration.split('--> statement-breakpoint')[1];
   assert.ok(backfill);
@@ -969,7 +977,9 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       assert.equal((await state(key(accepted))).id,acceptedJob.id);
       assert.equal((await state(key(superseded))).status,'cancelled');
       assert.equal((await state(key(ambiguous))).status,'cancelled');
-      for(const report of [accepted,unknown]){
+      const preciseJob=await state(key(precise));
+      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+preciseJob.id).length,1);
+      for(const report of [accepted,unknown,precise]){
         assert.equal((await query("SELECT id FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2",
           [company,`report-due:${report}:${date}:0:r%:`+email])).rowCount,0);
       }

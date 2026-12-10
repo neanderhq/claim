@@ -14,7 +14,7 @@ import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; releaseReservation?:boolean};
 type Job = {
-  id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; created_at:Date;
+  id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; created_at_exact:string;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
 };
 
@@ -151,7 +151,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
     `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,reportComment?.[1]??null,
-      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at])).rowCount);
+      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at_exact])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
   if (legacyApproval) {
@@ -182,7 +182,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval}
         ))
-    `,[job.company_id,reportId,dueDate,threshold,message.to,revision??null,message.subject,reminderSubject,job.created_at])).rowCount);
+    `,[job.company_id,reportId,dueDate,threshold,message.to,revision??null,message.subject,reminderSubject,job.created_at_exact])).rowCount);
   }
   if (reportComment) {
     const [,commentId,email]=reportComment;
@@ -402,7 +402,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
-      RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,
+      RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,j.created_at::text AS created_at_exact,
         (SELECT name FROM companies WHERE id=j.company_id) AS company_name
     `,[preference])).rows[0]);
     if (!job) break;
