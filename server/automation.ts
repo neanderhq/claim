@@ -1,7 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { eligibleResetLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
+import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -92,12 +92,18 @@ async function eligibleEmail(job: Job, message: Message): Promise<boolean | 'def
     return transaction(async c => {
       const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[accountId])).rows[0];
       if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
-      if (!message.resetIdentifier) return true;
+      const identifier=message.resetIdentifier ?? (job.event_key.startsWith('verification:') ? job.event_key.slice('verification:'.length) : undefined);
+      if (!identifier) {
+        if (!message.verification) return true;
+        if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
+        const version=await c.query('SELECT 1 FROM auth_verification WHERE identifier=$1',['password-version:'+accountId]);
+        return !version.rowCount;
+      }
       const live=await c.query('SELECT 1 FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp()',
-        [message.resetIdentifier,accountId]);
+        [identifier,accountId]);
       if (!live.rowCount) return false;
       if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
-      return eligibleResetLink(c,message.resetIdentifier,accountId);
+      return eligibleVersionedAccountLink(c,identifier,accountId);
     });
   }
   if (job.event_key.startsWith('report-due:')) {

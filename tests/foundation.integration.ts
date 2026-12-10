@@ -18,7 +18,7 @@ import { POST as tick } from '../app/api/jobs/tick/route';
 import { tickToken } from '../server/scheduling';
 import { seal, unseal, queueEmail, sealRequest } from '../server/email';
 import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
-import { eligibleResetLink } from '../server/auth';
+import { eligibleVersionedAccountLink } from '../server/auth';
 import { HttpError } from '../server/http';
 import { transaction } from '../server/transaction';
 import { nativeUser, tenantAuth } from '../server/managed-auth';
@@ -273,7 +273,7 @@ for(const action of ['change-password','reset-password'] as const) {
     const earlier=await requestReset(email),selected=await requestReset(email);
     assert.notEqual(earlier.identifier,selected.identifier);
     for(const {identifier} of [earlier,selected]) {
-      assert.equal(await transaction(c=>eligibleResetLink(c,identifier,account.id)),true);
+      assert.equal(await transaction(c=>eligibleVersionedAccountLink(c,identifier,account.id)),true);
     }
 
     const newPassword=randomUUID();
@@ -290,7 +290,7 @@ for(const action of ['change-password','reset-password'] as const) {
 
     await signin(email,newPassword);
     for(const {identifier} of [earlier,selected]) {
-      assert.equal(await transaction(c=>eligibleResetLink(c,identifier,account.id)),false);
+      assert.equal(await transaction(c=>eligibleVersionedAccountLink(c,identifier,account.id)),false);
     }
     if(action==='reset-password') {
       assert.equal((await query('SELECT id FROM auth_verification WHERE identifier=$1',[selected.identifier])).rowCount,0);
@@ -330,7 +330,7 @@ test('deferred enrollment preserves an already issued mailbox reset',async conte
     const completion=await auth('complete-sign-up',{token,email,name:'Deferred signup',password:randomUUID()});
     assert.equal(completion.status,503);
     assert.equal(enrollment.mock.callCount(),1);
-    assert.equal(await transaction(client=>eligibleResetLink(client,reset.identifier,id)),true);
+    assert.equal(await transaction(client=>eligibleVersionedAccountLink(client,reset.identifier,id)),true);
   } finally { enrollment.mock.restore(); }
   const newPassword=randomUUID();
   assert.equal((await auth('reset-password',{token:reset.token,newPassword})).status,200);
@@ -549,7 +549,7 @@ test('a pending reset link remains usable after an enrollment lookup fails',asyn
   } finally {
     lookup.mock.restore();
   }
-  assert.equal(await transaction(client=>eligibleResetLink(client,reset.identifier,id)),true);
+  assert.equal(await transaction(client=>eligibleVersionedAccountLink(client,reset.identifier,id)),true);
   assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
 });
 
@@ -572,7 +572,9 @@ test('a reset link and its pending email survive a deferred enrollment',async t=
   try {
     await Promise.race([started.promise,resetting]);
     assert.equal(enrollment.mock.callCount(),1);
-    assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),false);
+    assert.equal(await transaction(c=>eligibleVersionedAccountLink(c,identifier,id)),false);
+    assert.equal((await auth('sign-up/email',{email})).status,503);
+    assert.equal((await query('SELECT id FROM delivery_jobs WHERE company_id IS NULL')).rowCount,2);
     const aws=await startAwsFixture();
     await mockMail(aws,async()=>{
       await runJobs(fetch,2);
@@ -583,7 +585,7 @@ test('a reset link and its pending email survive a deferred enrollment',async t=
       assert.equal(aws.emailRequests.length,0);
       unblock.resolve(undefined);
       assert.equal((await resetting).status,503);
-      assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),true);
+      assert.equal(await transaction(c=>eligibleVersionedAccountLink(c,identifier,id)),true);
       for(const delivery of deliveries)await due(delivery.id);
       await runJobs(fetch,2);
       for(const delivery of deliveries){
@@ -598,7 +600,7 @@ test('a reset link and its pending email survive a deferred enrollment',async t=
     enrollment.mock.restore();
   }
   assert.equal((await auth('reset-password',{token,newPassword})).status,200);
-  assert.equal(await transaction(c=>eligibleResetLink(c,identifier,id)),false);
+  assert.equal(await transaction(c=>eligibleVersionedAccountLink(c,identifier,id)),false);
   await signin(email,newPassword);
 });
 
@@ -871,10 +873,13 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
         'UPDATE auth_user SET email_verified=false WHERE email=$1 RETURNING id',[verificationEmail],
       );
       const verificationKeys=Array.from({length:9},()=>`verification:${randomUUID()}`);
-      for(const key of verificationKeys)await queueEmail({
-        ...message,to:verificationEmail,accountId:verificationAccount.id,
-        verification:true,expiresAt:Date.now()+60_000,
-      },key);
+      for(const key of verificationKeys){
+        await query(`INSERT INTO auth_verification (id,identifier,value,expires_at)
+          VALUES($1||':'||COALESCE((SELECT value FROM auth_verification WHERE identifier='password-version:'||$3),''),$2,$3,now()+interval '1 minute')`,
+        [randomUUID(),key.slice('verification:'.length),verificationAccount.id]);
+        await queueEmail({...message,to:verificationEmail,accountId:verificationAccount.id,
+          verification:true,expiresAt:Date.now()+60_000},key);
+      }
       const verificationJobs=(await query<{id:string}>("SELECT id FROM delivery_jobs WHERE event_key=ANY($1)",[verificationKeys])).rows.map(job=>job.id);
       assert.equal(verificationJobs.length,9);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '5 minutes' WHERE id=ANY($1)",[verificationJobs]);
@@ -1278,7 +1283,8 @@ test('verification survives repeated opens and recovery failures without keeping
 });
 
 test('verification and enrollment require a link issued for the current password version',async()=>{
-  const id=randomUUID(),email='enrollment-current-version@example.test';
+  await clearOutbox();
+  const id=randomUUID(),email='enrollment-current-version@example.invalid';
   const newPassword=randomUUID();
   await tenantAuth().createUser({uid:id,email,password,emailVerified:false});
   await transaction(async client=>{
@@ -1300,6 +1306,17 @@ test('verification and enrollment require a link issued for the current password
   const current=await signin(email,newPassword);
   const fresh=await sendVerification(current);
   assert.notEqual(fresh.href,old.href);
+  const verificationJob=(url:URL)=>'verification:'+
+    createHash('sha256').update('verify-email:'+url.searchParams.get('token')).digest('base64url');
+  const aws=await startAwsFixture();
+  try {
+    await mockMail(aws,async()=>{
+      await runJobs();
+      assert.equal((await state(verificationJob(old))).status,'cancelled');
+      assert.equal((await state(verificationJob(fresh))).status,'queued');
+      assert.deepEqual(aws.emailRequests.map(({recipients})=>recipients),[[email]]);
+    });
+  } finally {await aws.close();}
   const verified=await authGET(new Request(fresh));
   assert.equal(verified.status,302);
   assert.equal((await auth('sign-up/email',{email})).status,200);
@@ -1488,7 +1505,12 @@ test('deferred enrollment keeps password reset and invitation delivery available
     assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[inviteEmail])).rowCount,0);
     const aws=await startAwsFixture();
     await mockMail(aws,async()=>{
-      for(let tick=0;tick<3;tick++) await runManagedTick();
+      for(let tick=0;tick<3;tick++) {
+        await runManagedTick();
+        // Advance the scheduler interval for enrollment workers that saw the same recipient lock.
+        await query(`UPDATE delivery_jobs SET next_at=now() WHERE status='retry'
+          AND last_error='Password update is in progress' AND event_key LIKE 'enrollment-invite:%'`);
+      }
       const recipients=aws.emailRequests.flatMap(request=>request.recipients);
       assert.ok(recipients.includes(ownerEmail),'The managed tick sends the password reset despite older enrollments');
       const mail=aws.emailRequests.filter(request=>request.recipients.includes(inviteEmail)).map(request=>JSON.parse(request.body).subject);

@@ -121,7 +121,7 @@ async function finishPasswordUpdate(
   await transaction(finalize);
   if(revocationFailure)throw revocationFailure.error;
 }
-export async function eligibleResetLink(client:PoolClient,identifier:string,id:string) {
+export async function eligibleVersionedAccountLink(client:PoolClient,identifier:string,id:string) {
   return Boolean((await client.query(`SELECT id FROM auth_verification v
     WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier,id])).rowCount);
 }
@@ -387,6 +387,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
     const emailQueued=await transaction(async client=>{
+      if(!await reservePasswordMutation(client,email))return false;
       await lockIdentity(client,email);
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       const enrollmentPrefix=lane.prefix;
@@ -550,7 +551,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const recovery=await transaction(async client=>{
         await lockIdentity(client,owner.email);
         const current=await profile(owner.email,client);
-        if(current?.id!==p.id||current.uid!==p.uid||!await eligibleResetLink(client,identifier,p.id))throw invalidLink();
+        if(current?.id!==p.id||current.uid!==p.uid||!await eligibleVersionedAccountLink(client,identifier,p.id))throw invalidLink();
         const guard=recoveryIdentifier(p.id);
         const {rows:[previousRecovery]}=await client.query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1',[guard]);
         await markRecovery(client,p.id,identifier);
