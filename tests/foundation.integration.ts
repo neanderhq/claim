@@ -668,6 +668,15 @@ test('deferred enrollment keeps password reset and invitation delivery available
     assert.ok(firstInviteToken);
     assert.equal((await auth('sign-up/email',{email:inviteEmail,callbackURL})).status,200);
     assert.equal(await enrollmentToken(inviteEmail),firstInviteToken);
+    const obsoleteRecipients:string[]=[];
+    for(let index=0;index<3;index++) {
+      const obsolete=`superseded-signup-${index}@example.invalid`;
+      obsoleteRecipients.push(obsolete);
+      await mutate(owner,company,{action:'invite',email:obsolete,role:'employee'});
+      const older=await queued(obsolete,'Your invitation');
+      assert.equal((await auth('sign-up/email',{email:obsolete,callbackURL:older.text.split(' ').at(-1)})).status,200);
+      await mutate(owner,company,{action:'invite',email:obsolete,role:'employee'});
+    }
     await mutate(owner,company,{action:'invite',email:inviteEmail,role:'employee'});
     const replacementInvite=await queued(inviteEmail,'Your invitation');
     const replacementCallback=replacementInvite.text.split(' ').at(-1)!;
@@ -682,12 +691,14 @@ test('deferred enrollment keeps password reset and invitation delivery available
     assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[inviteEmail])).rowCount,0);
     const aws=await startAwsFixture();
     await mockMail(aws,async()=>{
-      await runManagedTick();
+      for(let tick=0;tick<3;tick++) await runManagedTick();
       const recipients=aws.emailRequests.flatMap(request=>request.recipients);
       assert.ok(recipients.includes(ownerEmail),'The managed tick sends the password reset despite older enrollments');
       const mail=aws.emailRequests.filter(request=>request.recipients.includes(inviteEmail)).map(request=>JSON.parse(request.body).subject);
       assert.ok(mail.includes('Your invitation · Claim'),'The managed tick sends the invitation despite older enrollments');
-      assert.ok(mail.includes('Verify your email · Claim'),'The managed tick sends the invitee enrollment separately');
+      assert.equal(mail.filter(subject=>subject==='Verify your email · Claim').length,1,'Only the replacement enrollment is sent');
+      const obsolete=aws.emailRequests.filter(request=>request.recipients.some((recipient:string)=>obsoleteRecipients.includes(recipient)));
+      assert.ok(obsolete.every(request=>JSON.parse(request.body).subject!=='Verify your email · Claim'));
       const operatorMail=aws.emailRequests.find(request=>request.recipients.includes(operatorEmail));
       assert.ok(operatorMail,'The managed tick sends company setup mail while public enrollment is full');
       assert.ok(!operatorMail.body.includes(process.env.COMPANY_SETUP_KEY!));

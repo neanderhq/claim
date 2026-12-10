@@ -71,8 +71,14 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
 async function eligibleEmail(job: Job, message: Message) {
   if (message.enrollmentIdentifier) {
     return transaction(async c => Boolean((await c.query(
-      'SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now() AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)',
-      [message.enrollmentIdentifier,message.to],
+      `SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()
+        AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)
+        AND ($3::uuid IS NULL OR EXISTS (
+          SELECT 1 FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
+          WHERE i.id=$3 AND i.email=$2 AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+            AND i.expires_at>now() AND m.active AND m.role='admin'
+        ))`,
+      [message.enrollmentIdentifier,message.to,message.enrollmentInvitationId??null],
     )).rowCount));
   }
   if (message.accountId) {
