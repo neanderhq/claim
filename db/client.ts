@@ -12,7 +12,7 @@ function connectionSettings() {
 }
 export function getPool(): Pool {
   const settings=connectionSettings();
-  pool ??= new Pool({...settings,max:5});
+  pool ??= new Pool({...settings,max:5,connectionTimeoutMillis:5000});
   return pool;
 }
 export function getPasswordMutationPool(): Pool {
