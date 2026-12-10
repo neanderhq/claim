@@ -242,12 +242,17 @@ test('pending identity enrollment leaves database connections available and link
     WHERE u.email=$1 AND a.provider_id='neander-identity'`,[email]);
   assert.equal(links.rowCount,1);
 });
-function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie='') {
+function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie='',interruptBeforeProvider=false) {
   const program=`
     import {readFileSync} from 'node:fs';
     import {POST} from './app/api/auth/[...all]/route.ts';
     import {getPool,getPasswordMutationPool} from './db/client.ts';
-    const {action,body,cookie}=JSON.parse(readFileSync(0,'utf8'));
+    import {tenantAuth} from './server/managed-auth.ts';
+    const {action,body,cookie,interruptBeforeProvider}=JSON.parse(readFileSync(0,'utf8'));
+    if(interruptBeforeProvider)tenantAuth().getUserByEmail=async ()=>{
+      process.stdout.write('before-provider');
+      await new Promise(()=>{});
+    };
     const origin=process.env.BETTER_AUTH_URL;
     const response=await POST(new Request(origin+'/api/auth/'+action,{
       method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body),
@@ -255,17 +260,21 @@ function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie=
     process.stdout.write(String(response.status));
     await Promise.all([getPool().end(),getPasswordMutationPool().end()]);
   `;
-  return new Promise<number>((resolve,reject)=>{
+  return new Promise<number|'interrupted'>((resolve,reject)=>{
     const child=spawn(process.execPath,['--import','tsx','--input-type=module','-e',program],{
       stdio:['pipe','pipe','ignore'],timeout:15000,
     });
     let output='';
-    child.stdout.setEncoding('utf8').on('data',chunk=>{output+=chunk;});
-    child.on('error',reject).on('close',code=>{
+    child.stdout.setEncoding('utf8').on('data',chunk=>{
+      output+=chunk;
+      if(interruptBeforeProvider&&output==='before-provider')child.kill('SIGKILL');
+    });
+    child.on('error',reject).on('close',(code,signal)=>{
+      if(interruptBeforeProvider&&output==='before-provider'&&signal==='SIGKILL')return resolve('interrupted');
       if(code!==0||!/^\d{3}$/.test(output))return reject(new Error('Claim auth fixture process did not return an HTTP status'));
       resolve(Number(output));
     });
-    child.stdin.end(JSON.stringify({action,body,cookie}));
+    child.stdin.end(JSON.stringify({action,body,cookie,interruptBeforeProvider}));
   });
 }
 
@@ -280,23 +289,39 @@ test('a mailbox reset owns the password handoff across app processes',async()=>{
   assert.ok(resetToken);
   const newPassword='Cross-instance-recovery-12345';
   const staleChange={currentPassword:password,newPassword:'Cross-instance-existing-12345'};
-  let resetting!:Promise<number>;
+  let resetting!:ReturnType<typeof authInSeparateProcess>;
   await transaction(async client=>{
     await client.query('SELECT id FROM auth_verification WHERE identifier=$1 FOR UPDATE',[resetIdentifier]);
     resetting=authInSeparateProcess('reset-password',{token:resetToken,newPassword});
     let waiting=false;
     for(let attempt=0;attempt<120&&!waiting;attempt++){
       waiting=Boolean((await query(
-        "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'UPDATE auth_verification SET id=%'",
+        "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DELETE FROM auth_verification%'",
       )).rowCount);
       if(!waiting)await delay(25);
     }
     assert.ok(waiting,'The separate reset process holds the password reservation');
     assert.equal(await authInSeparateProcess('change-password',staleChange,cookie),409);
+    assert.equal(await authInSeparateProcess('sign-in/email',{email,password}),409);
   });
   assert.equal(await resetting,200);
   assert.equal(await authInSeparateProcess('change-password',staleChange,cookie),401);
   await signin(email,newPassword);
+});
+
+test('an interrupted reset releases the same unexpired mailbox link',async()=>{
+  const email='interrupted-password-reset@example.test';
+  await signup(email);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const message=await queued(email,'Reset');
+  const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  const reset={token,newPassword:'Recovered-after-interruption-12345'};
+  assert.equal(await authInSeparateProcess('reset-password',reset,'',true),'interrupted');
+  await signin(email);
+  assert.equal((await auth('reset-password',reset)).status,200);
+  assert.equal((await auth('reset-password',reset)).status,400);
+  await signin(email,reset.newPassword);
 });
 
 test('a single-use Claim email link verifies the bound profile without changing the identity tenant',async()=>{

@@ -25,18 +25,27 @@ async function withPublicIdentity(work:()=>Promise<Response>) {
   try {return await work();} finally {publicIdentityCalls--;}
 }
 
-async function withPasswordMutation<T>(email:string,work:()=>Promise<T>) {
+async function reservePasswordMutation(client:PoolClient,email:string) {
+  const {rows:[reservation]}=await client.query<{locked:boolean}>(
+    "SELECT pg_try_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1)) AS locked",[email],
+  );
+  if(!reservation.locked)throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
+}
+
+async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>) {
   // Hold only the dedicated identity connection while the remote password write finishes.
   const client=await getPasswordMutationPool().connect();
   try {
     await client.query('BEGIN');
-    const {rows:[reservation]}=await client.query<{locked:boolean}>(
-      "SELECT pg_try_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1)) AS locked",[email],
-    );
-    if(!reservation.locked)throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
-    return await work();
+    await reservePasswordMutation(client,email);
+    const result=await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch(error) {
+    await client.query('ROLLBACK');
+    throw error;
   } finally {
-    try {await client.query('ROLLBACK');} finally {client.release();}
+    client.release();
   }
 }
 
@@ -266,6 +275,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const claims=await passwordSignIn(email,password);
       if(claims.uid!==(p.uid??p.id))throw failedCredentials();
       return transaction(async client=>{
+        await reservePasswordMutation(client,email);
         const current=await currentProfile(client,p);
         if(current.revision!==p.revision||current.legacy_password!==p.legacy_password)throw failedCredentials();
         if(!current.uid)await linkProfile(client,current.id,claims.uid);
@@ -291,36 +301,24 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     const identifier=linkIdentifier(action,body.token);
     const initial=await linkProfileFor(identifier);
     const email=initial.email.toLowerCase();
-    return withIdentityEmail(email,()=>withPasswordMutation(email,async ()=>{
-      // Reserve the link before mutating the provider, including across app processes.
-      const reservation='reset-pending:';
-      const {p,linkId}=await transaction(async client=>{
-        const current=await currentProfile(client,initial);
-        const reserved=await client.query<{id:string}>(`UPDATE auth_verification SET id=$1::text||id
-          WHERE identifier=$2 AND value=$3 AND expires_at>now() AND left(id,length($1))<>$1 RETURNING id`,[reservation,identifier,current.id]);
-        if(!reserved.rows[0])throw invalidLink();
-        return {p:current,linkId:reserved.rows[0].id};
-      });
-      try {
-        const uid=p.uid??p.id;
-        const remote=await nativeUser(p.email);
-        if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-        if(remote) {
-          await tenantAuth().updateUser(uid,{password,emailVerified:true});
-          await tenantAuth().revokeRefreshTokens(uid);
-        } else if((await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true})).uid!==uid)throw failedCredentials();
-        await transaction(async client=>{
-          await currentProfile(client,p);
-          await linkProfile(client,p.id,uid);
-          await markMailboxVerified(client,p.id);
-          await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
-          const consumed=await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND id=$2',[identifier,linkId]);
-          if(!consumed.rowCount)throw invalidLink();
-        });
-      } catch(error) {
-        await query('UPDATE auth_verification SET id=substring(id,length($1::text)+1) WHERE identifier=$2 AND id=$3',[reservation,identifier,linkId]);
-        throw error;
+    return withIdentityEmail(email,()=>withPasswordMutation(email,async client=>{
+      const p=await currentProfile(client,initial);
+      // Keep consumption and the account update in one transaction so an interrupted request releases the link.
+      const consumed=await client.query(`DELETE FROM auth_verification
+        WHERE identifier=$1 AND value=$2 AND expires_at>now() RETURNING id`,[identifier,p.id]);
+      if(!consumed.rowCount)throw invalidLink();
+      const uid=p.uid??p.id;
+      const remote=await nativeUser(p.email);
+      if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
+      if(remote) {
+        await tenantAuth().updateUser(uid,{password,emailVerified:true});
+        await tenantAuth().revokeRefreshTokens(uid);
+      } else if((await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true})).uid!==uid) {
+        throw failedCredentials();
       }
+      await linkProfile(client,p.id,uid);
+      await markMailboxVerified(client,p.id);
+      await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
       return Response.json({success:true});
     }));
   }
@@ -345,21 +343,19 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     if(password===old)throw new HttpError(400,'Choose a new password that differs from your current password.');
     if(typeof old!=='string'||old.length>128)throw failedCredentials();
     const email=session.user.email.toLowerCase();
-    await withIdentityEmail(email,()=>withPasswordMutation(email,async ()=>{
-      const p=await profile(email);
+    await withIdentityEmail(email,()=>withPasswordMutation(email,async client=>{
+      const p=await profile(email,client);
       if(!p||p.id!==session.user.id||p.uid!==session.uid)throw failedCredentials();
-      const active=await query('SELECT id FROM auth_session WHERE id=$1 AND user_id=$2 AND expires_at>now()',[session.session.id,p.id]);
+      const active=await client.query('SELECT id FROM auth_session WHERE id=$1 AND user_id=$2 AND expires_at>now()',[session.session.id,p.id]);
       if(!active.rowCount)throw new HttpError(401,'Sign in to continue.');
       const claims=await passwordSignIn(email,old);
       if(claims.uid!==session.uid)throw failedCredentials();
       await tenantAuth().updateUser(session.uid,{password});
       await tenantAuth().revokeRefreshTokens(session.uid);
-      await transaction(async client=>{
-        await currentProfile(client,p);
-        await client.query('UPDATE auth_user SET updated_at=clock_timestamp() WHERE id=$1',[p.id]);
-        await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
-        await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
-      });
+      await currentProfile(client,p);
+      await client.query('UPDATE auth_user SET updated_at=clock_timestamp() WHERE id=$1',[p.id]);
+      await client.query('DELETE FROM auth_session WHERE user_id=$1 AND id<>$2',[session.user.id,session.session.id]);
+      await client.query('UPDATE auth_session SET created_at=clock_timestamp() WHERE id=$1',[session.session.id]);
     }));
     return Response.json({success:true});
   }
