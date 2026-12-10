@@ -55,7 +55,8 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
  append(`,"company":${JSON.stringify(company)},"companyId":${JSON.stringify(a.company_id)},"createdAt":${JSON.stringify(new Date().toISOString())},"tables":{`);
 
  const manifest:ReceiptSummary[]=[];
- const currentDecisionIds:string[]=[];
+ const reports:{id:string;owner_id:string}[]=[];
+ let hasExceptionDecisions=false;
  const exportSlots:{id:string;csv:number;pdf:number}[]=[];
  const csvField=',"csv_bytes_base64":"';
  const pdfField='","pdf_bytes_base64":"';
@@ -91,7 +92,8 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
    }else{
     append(JSON.stringify(row));
     if(table==='receipts')manifest.push({table:'receipts',id:String(row.id),sha256:String(row.sha256),bytes:Number(row.size)});
-    if(table==='expense_reports')currentDecisionIds.push(...await findCurrentDecisionIds(c,a,row));
+    if(table==='expense_reports')reports.push({id:String(row.id),owner_id:String(row.owner_id)});
+    if(table==='expense_exception_decisions')hasExceptionDecisions=true;
    }
   }
   await c.query('CLOSE backup_rows');
@@ -107,7 +109,13 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
   append('"}');
  }
  append('],"currentDecisionIds":[');
- for(const [index,id] of currentDecisionIds.entries())append(`${index?',':''}${JSON.stringify(id)}`);
+ let firstDecision=true;
+ if(hasExceptionDecisions)for(const report of reports){
+  for(const id of await findCurrentDecisionIds(c,a,report)){
+   append(`${firstDecision?'':','}${JSON.stringify(id)}`);
+   firstDecision=false;
+  }
+ }
  append(']');
 
  const hmac=createHmac('sha256',signingKey());

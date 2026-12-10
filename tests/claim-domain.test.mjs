@@ -70,6 +70,10 @@ test('backup rejects oversized metadata without fetching its payload or binary f
   let cursorTable;
   let rejectedRowSent = false;
   const company = { name: 'Example', currency: 'USD' };
+  const stagedRows = {
+    expense_reports: [{ id: 'report', owner_id: recoveryActor.id }],
+    expense_exception_decisions: [{ id: 'decision', line_id: 'line' }],
+  };
   const client = {
     async query(sql, params) {
       assert.equal(rejectedRowSent, false, 'No queries should follow the oversized-row marker');
@@ -91,7 +95,9 @@ test('backup rejects oversized metadata without fetching its payload or binary f
         return {};
       }
       assert.equal(sql, 'FETCH FORWARD 1 FROM backup_rows');
-      if (cursorTable !== 'report_revisions') return { rows: [] };
+      if (cursorTable !== 'report_revisions') {
+        return { rows: (stagedRows[cursorTable] ?? []).splice(0, 1).map(row => ({ row })) };
+      }
       rejectedRowSent = true;
       return { rows: [{ row: null }] };
     },

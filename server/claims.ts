@@ -71,8 +71,11 @@ async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:R
   }
   return {exceptions:result,history:decisions};
 }
+async function activeExpenseLines(c:PoolClient,companyId:string,reportId:string){
+  return (await c.query('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL ORDER BY id',[companyId,reportId])).rows;
+}
 async function details(c:PoolClient,a:Actor,report:Row){
-  const lines=(await c.query('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL ORDER BY id',[a.company_id,report.id])).rows;
+  const lines=await activeExpenseLines(c,a.company_id,String(report.id));
   const receipts=(await c.query('SELECT r.id,r.line_id,r.filename,r.mime,r.size,r.sha256,j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id LEFT JOIN receipt_jobs j ON j.company_id=r.company_id AND j.receipt_id=r.id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',[a.company_id,report.id])).rows;
   const review=await exceptions(c,a,report,lines,receipts);
   const approvals=(await c.query('SELECT ap.*,m.user_id,m.active FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage',[a.company_id,report.id,report.revision])).rows;
@@ -89,7 +92,15 @@ async function details(c:PoolClient,a:Actor,report:Row){
   return {report,lines,receipts,approvals,comments,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner:report.owner_id===a.id,canEdit:report.owner_id===a.id&&report.state==='draft',canOverride:report.owner_id!==a.id&&['admin','manager','finance'].includes(a.role),canStartReview:report.state==='submitted'&&approvals.some(x=>x.approver_id===a.id&&x.active&&x.stage==='manager'&&x.decision==='pending')&&['manager','admin'].includes(a.role)&&report.owner_id!==a.id,canDecide:approvals.some(x=>x.approver_id===a.id&&x.active&&x.decision==='pending'&&x.stage==='manager'&&report.state==='manager_review'&&['manager','admin'].includes(a.role))||canFinanceDecide||canAdminFallback,canExport,canCorrect:['finance','admin'].includes(a.role)&&['approved','exported'].includes(String(report.state)),canArchive:['finance','admin'].includes(a.role)&&report.state==='exported',canRestore:['finance','admin'].includes(a.role)&&report.state==='archived'};
 }
 export async function refreshExceptionEvidence(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4',[item.evidence,a.company_id,item.lineId,item.type]);}
-export async function currentDecisionIds(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);return view.exceptions.flatMap(item=>item.decision?.id?[String(item.decision.id)]:[]);}
+export async function currentDecisionIds(c:PoolClient,a:Actor,report:{id:string;owner_id:string}){
+  const lines=await activeExpenseLines(c,a.company_id,report.id);
+  const receipts=(await c.query(
+    'SELECT r.id,r.line_id,r.sha256 FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',
+    [a.company_id,report.id],
+  )).rows;
+  const review=await exceptions(c,a,report,lines,receipts);
+  return review.exceptions.flatMap(item=>item.decision?.id?[String(item.decision.id)]:[]);
+}
 export async function refreshExceptionEvidenceForDecisions(c:PoolClient,a:Actor,report:Row,decisionIds:Set<string>){if(!decisionIds.size)return;const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4 AND id=ANY($5::uuid[])',[item.evidence,a.company_id,item.lineId,item.type,[...decisionIds]]);}
 export async function listReports(request:Request){
   const a=await claimActor(request);const id=new URL(request.url).searchParams.get('id');
