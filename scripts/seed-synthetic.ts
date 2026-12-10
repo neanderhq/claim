@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
@@ -30,6 +30,10 @@ export async function seedSyntheticCompany(){
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const signup=await completeSyntheticSignup(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email,name,password:'Synthetic-claims-password-123'})}));
   const signupBody=await responseJson(signup),userId=String((signupBody.user as JsonObject).id),cookie=signup.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');if(!cookie)throw new Error('Synthetic signup did not return an authenticated session.');
+  // Each synthetic actor represents a separate signup window in this dedicated local database.
+  const recipientKey=createHash('sha256').update('public-enrollment:'+email).digest('base64url');
+  await query(`UPDATE delivery_jobs SET created_at=now()-interval '6 minutes'
+    WHERE starts_with(event_key,'enrollment:') AND split_part(event_key,':',3)=$1`,[recipientKey]);
   await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[memberId,company,userId,role]);
   actors.push({id:memberId,userId,cookie,company,role});
   if(role==='employee')await query('INSERT INTO team_members(company_id,team_id,member_id,manager) VALUES($1,$2,$3,false)',[company,teams[(i-11)%teams.length],memberId]);

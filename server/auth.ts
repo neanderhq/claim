@@ -253,12 +253,15 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       // Dispatch validates whether the mailbox needs enrollment. Keep request admission
       // independent of existing account state and use the explicit reset endpoint for recovery.
       const enrollmentPrefix=lane.prefix;
+      const recipientKey=digest('public-enrollment:'+email);
       const recent=await client.query<{payload:string;event_key:string}>(`
-        SELECT j.payload,j.event_key FROM auth_verification v JOIN delivery_jobs j
-          ON j.event_key=$2||v.identifier OR ($2='enrollment-invite:' AND j.event_key LIKE $2||v.identifier||':%')
-        WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
-          AND ($2='enrollment:' OR j.status NOT IN ('failed','cancelled','rejected','expired'))
-        ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix]);
+        SELECT j.payload,j.event_key FROM delivery_jobs j LEFT JOIN auth_verification v
+          ON v.identifier=split_part(j.event_key,':',2)
+        WHERE starts_with(j.event_key,$2) AND j.payload<>'' AND j.created_at>now()-interval '1 minute'
+          AND (($2='enrollment:' AND split_part(j.event_key,':',3)=$3)
+            OR (v.value=$1 AND v.expires_at>now()
+              AND ($2='enrollment:' OR j.status NOT IN ('failed','cancelled','rejected','expired'))))
+        ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix,recipientKey]);
       if(invitationId ? recent.rows.some(row=>row.event_key.endsWith(':'+invitationId)
         ||enrollmentInvitation(row.payload)===invitationId) : recent.rowCount){
         return true;
@@ -268,10 +271,10 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       );
       if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // Reserve short-term admission capacity independently of delivery status and link expiry.
-        const {rowCount}=await client.query(`SELECT 1 FROM auth_verification v
-          JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
-          WHERE j.created_at>clock_timestamp()-interval '5 minutes' LIMIT $1`,[lane.pending]);
+        // A consumed mailbox link leaves the admission record for the full public window.
+        const {rowCount}=await client.query(`SELECT 1 FROM delivery_jobs
+          WHERE starts_with(event_key,'enrollment:') AND payload<>''
+            AND created_at>clock_timestamp()-interval '5 minutes' LIMIT $1`,[lane.pending]);
         if((rowCount??0)>=lane.pending)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
@@ -297,7 +300,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         } else if(pending.length>=lane.pending)return false;
       }
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
-      const eventKey=enrollmentPrefix+identifier+(invitationId ? ':'+invitationId : '');
+      const targetKey=enrollmentPrefix==='enrollment:'?recipientKey:invitationId;
+      const eventKey=enrollmentPrefix+identifier+(targetKey?':'+targetKey:'');
       const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},eventKey,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
       return queued;
