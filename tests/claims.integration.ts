@@ -574,6 +574,61 @@ test('reviewer access follows the current report assignment',async()=>{
  }
 });
 
+test('removed comments and withdrawn reports cancel unsent notices for recipients who still have access', async () => {
+ const withdrawn=await create();
+ const commented=await create();
+ for(const id of [withdrawn,commented]) {
+  const draft=await add(id,{amount:'2.00'});
+  await mutate({action:'submit',reportId:id,version:draft.report.version});
+ }
+ const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+ await mutate({action:'dueDate',reportId:withdrawn,dueDate:due,version:(await view(withdrawn)).report.version},'admin');
+ await runTick();
+ const created=await mutate({action:'comment',reportId:commented,body:'Pending review note'},'manager',201);
+ const targets=[`report-due:${withdrawn}:%`,`report-comment:${created.commentId}:%`];
+ const jobs=()=>query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,targets]);
+ const queued=(await jobs()).rows;
+ assert.equal(queued.length,3);
+ assert.ok(queued.every(({payload,status})=>unseal(payload).report&&status==='pending'));
+
+ await mutate({action:'remove_comment',reportId:commented,commentId:created.commentId,version:(await view(commented)).report.version},'manager');
+ await mutate({action:'withdraw',reportId:withdrawn,version:(await view(withdrawn)).report.version});
+ assert.equal((await view(commented)).report.state,'submitted');
+ assert.equal((await view(withdrawn)).report.state,'draft');
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,targets]);
+ let submissions=0;
+ await runJobs(async () => {submissions++;return Response.json({status:'queued'});},queued.length);
+ assert.equal(submissions,0);
+ assert.deepEqual((await jobs()).rows.map(({status})=>status),['cancelled','cancelled','cancelled']);
+});
+
+test('withdrawal and correction cancel decision emails about superseded revisions', async () => {
+ const withdrawn=await create();
+ const corrected=await create();
+ for(const id of [withdrawn,corrected]) {
+  const draft=await add(id,{amount:'2.00'});
+  await mutate({action:'submit',reportId:id,version:draft.report.version});
+  let v=await view(id,'manager');
+  await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},'manager');
+  v=await view(id,'manager');
+  await mutate({action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'approved'},'manager');
+ }
+ const financeReview=await view(corrected,'finance');
+ await mutate({action:'decide',reportId:corrected,version:financeReview.report.version,revision:1,stage:'finance',decision:'approved'},'finance');
+ const targeted=[`decision:${withdrawn}:1:manager:%`,`decision:${corrected}:1:finance`];
+ const readJobs=()=>query<{status:string; attempts:number}>(`
+   SELECT status,attempts FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)
+ `,[company,targeted]);
+ const queued=(await readJobs()).rows;
+ assert.equal(queued.length,3);
+ assert.ok(queued.every(job=>job.status==='pending'));
+ await mutate({action:'withdraw',reportId:withdrawn,version:(await view(withdrawn)).report.version});
+ await mutate({action:'correct',reportId:corrected,version:(await view(corrected,'finance')).report.version},'finance');
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,targeted]);
+ await runJobs(undefined,queued.length);
+ assert.ok((await readJobs()).rows.every(job=>job.status==='cancelled'&&job.attempts===0));
+});
+
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
  const id=await create();const added=await add(id,{amount:'5.00'});lineId=added.lines[0].id;let v=await view(id);
  const today=String((await query('SELECT current_date::text AS day')).rows[0].day);
@@ -611,6 +666,13 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  const plain=JSON.parse(JSON.stringify(backup)) as {company:Record<string,unknown>;signature?:string;sha256?:string} & Record<string,unknown>;delete plain.signature;plain.company.name='tampered';plain.sha256=createHash('sha256').update(JSON.stringify(plain)).digest('hex');assert.equal((await restorePOST(request('/api/recovery','admin',plain))).status,400);
  const sourceCounts:Record<string,number>={};for(const table of ['memberships','teams','team_members','categories','cost_centers','expense_reports','expense_lines','receipts','receipt_jobs','report_revisions','report_approvals','report_comments','report_comment_history','export_batches','delivery_jobs','csv_import_batches','report_due_reminders'])sourceCounts[table]=Number((await query(`SELECT count(*)::int AS n FROM "${table}" WHERE company_id=$1`,[company])).rows[0].n);const sourceBytes=(await query('SELECT id,original FROM receipts WHERE company_id=$1 ORDER BY id',[company])).rows.map(r=>({id:r.id,digest:createHash('sha256').update(r.original as Buffer).digest('hex')}));
  const sourceReport=(await query('SELECT id,title,created_at FROM expense_reports WHERE company_id=$1 AND id=$2',[company,id])).rows[0];const restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.restored,true);assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));
+ const legacy=structuredClone(backup);
+ assert.ok(legacy.tables.report_due_reminders.length,'legacy fixture includes a reminder row');
+ for(const reminder of legacy.tables.report_due_reminders)delete reminder.report_revision;
+ const legacyRestore=await result(await restorePOST(request('/api/recovery','admin',signBackup(legacy))));
+ assert.equal(legacyRestore.counts.report_due_reminders,legacy.tables.report_due_reminders.length);
+ const legacyReminders=await query('SELECT report_revision FROM report_due_reminders WHERE company_id=$1',[legacyRestore.companyId]);
+ assert.ok(legacyReminders.rows.every(row=>row.report_revision===0));
  const queuedJobs=backup.tables.receipt_jobs.filter((r:Record<string,unknown>)=>['queued','running'].includes(String(r.status))).length;assert.equal(Number((await query("SELECT count(*)::int AS n FROM receipt_jobs WHERE company_id=$1 AND status='failed' AND last_error='Restored copy'",[restored.companyId])).rows[0].n),queuedJobs);
  for(const [table,count] of Object.entries(sourceCounts))assert.equal(Number((await query(`SELECT count(*)::int AS n FROM "${table}" WHERE company_id=$1`,[company])).rows[0].n),count);assert.deepEqual((await query('SELECT id,original FROM receipts WHERE company_id=$1 ORDER BY id',[company])).rows.map(r=>({id:r.id,digest:createHash('sha256').update(r.original as Buffer).digest('hex')})),sourceBytes);
  for(const revision of restored.revisions){const row=(await query('SELECT snapshot,sha256,created_at FROM report_revisions WHERE company_id=$1 AND id=$2',[restored.companyId,revision.revisionId])).rows[0];assert.equal(createHash('sha256').update(stableJson(row.snapshot)).digest('hex'),row.sha256);assert.equal(row.sha256,revision.restoredSha256);}

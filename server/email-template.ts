@@ -13,7 +13,7 @@ const copy: Record<string, { heading: string; action: string }> = {
   changes_requested: { heading: 'Changes were requested on your Claim report', action: 'Open report' },
   approved: { heading: 'Your Claim report was approved', action: 'Open report' },
   comment: { heading: 'There is a new comment on a Claim report', action: 'Open report' },
-  reminder: { heading: 'A Claim report is nearing its due date', action: 'Open report' },
+  reminder: { heading: 'A Claim report has a due date', action: 'Open report' },
   report_update: { heading: 'There is an update to a Claim report', action: 'Open report' }
 };
 

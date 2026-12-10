@@ -1,5 +1,5 @@
 {
-  "id": "dd8d1b71-e1bf-46c9-90dd-dc98be06a2c5",
+  "id": "deefdd63-c0b8-40c6-a109-1aff5a6038b7",
   "prevId": "a681476e-6eda-43fe-ba76-9f40a847eed6",
   "version": "7",
   "dialect": "postgresql",
@@ -184,58 +184,6 @@
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.backup_leases": {
-      "name": "backup_leases",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "expires_at": {
-          "name": "expires_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "backup_leases_company_id_unique": {
-          "name": "backup_leases_company_id_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "company_id"
-          ]
-        },
-        "backup_leases_user_id_unique": {
-          "name": "backup_leases_user_id_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "user_id"
-          ]
-        }
-      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -2783,6 +2731,13 @@
           "type": "integer",
           "primaryKey": false,
           "notNull": true
+        },
+        "report_revision": {
+          "name": "report_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "created_at": {
           "name": "created_at",
