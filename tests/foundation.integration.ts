@@ -426,12 +426,25 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
   }
 });
 
-test('a managed tick sends setup enrollment alongside an older account mail backlog',async()=>{
+test('a managed tick sends setup enrollment ahead of revoked invitations and older account mail',async()=>{
   await clearOutbox();
+  await query('DELETE FROM request_limits');
   const recipient='setup-enrollment@claim.example.invalid';
   const aws=await startAwsFixture({autoAccept:false});
+  const previousTickSecret=process.env.JOB_TICK_SECRET;
+  process.env.JOB_TICK_SECRET='fixture-tick-secret-with-at-least-32-characters';
   try {
     await mockMail(aws,async()=>{
+      const admin=await signin('admin@example.test');
+      const companyId=await createCompany(admin,'Enrollment delivery fixture');
+      const formerInvitee='revoked-enrollment@claim.example.invalid';
+      await mutate(admin,companyId,{action:'invite',email:formerInvitee,role:'employee'});
+      const callbackURL=new URL((await queued(formerInvitee,'invitation')).text.split(' ').at(-1)!);
+      assert.equal((await auth('sign-up/email',{email:formerInvitee,callbackURL:callbackURL.pathname+callbackURL.search})).status,200);
+      const formerEnrollment=await queued(formerInvitee,'Verify');
+      await mutate(admin,companyId,{action:'revokeInvitation',id:formerEnrollment.enrollmentInvitationId});
+      const formerJob=await state('enrollment-invite:'+formerEnrollment.enrollmentIdentifier+':'+formerEnrollment.enrollmentInvitationId);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '10 minutes' WHERE id=$1",[formerJob.id]);
       const response=await auth('sign-up/email',{email:recipient,setupKey:process.env.COMPANY_SETUP_KEY});
       assert.equal(response.status,200);
       const enrollment=await queued(recipient,'Verify');
@@ -441,11 +454,16 @@ test('a managed tick sends setup enrollment alongside an older account mail back
         await queueEmail({to:'account-backlog@example.test',subject:'Fictional reset',text:'Queue fixture'},'reset:fixture-'+index);
       }
       await query("UPDATE delivery_jobs SET next_at=now()-interval '5 minutes' WHERE event_key LIKE 'reset:fixture-%'");
-      await runManagedTick();
+      assert.equal((await tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}))).status,200);
       assert.ok(aws.emailRequests.some(({key})=>key==='claim-'+enrollmentJob.id));
+      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+formerJob.id));
       assert.ok((await query("SELECT id FROM delivery_jobs WHERE event_key LIKE 'reset:fixture-%' AND status='pending'")).rowCount);
     });
-  } finally { await aws.close(); }
+  } finally {
+    if(previousTickSecret===undefined)delete process.env.JOB_TICK_SECRET;
+    else process.env.JOB_TICK_SECRET=previousTickSecret;
+    await aws.close();
+  }
 });
 
 test('an authenticated tick stops polling overdue invitation receipts and still sends fresh mail',async()=>{

@@ -247,6 +247,13 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
             AND EXISTS (
               SELECT 1 FROM auth_verification link
               WHERE link.identifier=split_part(delivery_jobs.event_key,':',2) AND link.expires_at>now()
+                AND (delivery_jobs.event_key LIKE 'enrollment-setup:%' OR EXISTS (
+                  SELECT 1 FROM invitations i
+                  JOIN memberships inviter ON inviter.company_id=i.company_id AND inviter.id=i.invited_by
+                  WHERE i.id::text=split_part(delivery_jobs.event_key,':',3) AND i.email=link.value
+                    AND i.expires_at>now() AND i.revoked_at IS NULL AND i.accepted_at IS NULL
+                    AND inviter.active AND inviter.role='admin'
+                ))
             ) THEN 0
           WHEN $1::text='account-receipt' AND company_id IS NULL
             AND status IN ('queued','uncertain') THEN 0

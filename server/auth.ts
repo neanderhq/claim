@@ -251,7 +251,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       const enrollmentPrefix=lane.prefix;
       const recent=await client.query<{payload:string}>(`
-        SELECT j.payload FROM auth_verification v JOIN delivery_jobs j ON j.event_key=$2||v.identifier
+        SELECT j.payload FROM auth_verification v JOIN delivery_jobs j
+          ON j.event_key=$2||v.identifier OR ($2='enrollment-invite:' AND j.event_key LIKE $2||v.identifier||':%')
         WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
           AND j.status NOT IN ('failed','cancelled','rejected','expired')
         ORDER BY j.created_at DESC LIMIT 5`,[email,enrollmentPrefix]);
@@ -264,7 +265,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       if(!admission.locked)return false;
       const {rows:pending}=await client.query<{payload:string;email:string}>(`
         SELECT j.payload,v.value AS email
-        FROM auth_verification v JOIN delivery_jobs j ON j.event_key=$1||v.identifier
+        FROM auth_verification v JOIN delivery_jobs j
+          ON j.event_key=$1||v.identifier OR ($1='enrollment-invite:' AND j.event_key LIKE $1||v.identifier||':%')
         WHERE v.expires_at>now() AND (
           (j.status IN ('pending','retry','not_configured','disabled') AND j.attempts<5)
           OR j.status='processing'
@@ -283,7 +285,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         if(activePending.length>=lane.pending)return false;
       } else if(pending.length>=lane.pending)return false;
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
-      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},enrollmentPrefix+identifier,client);
+      const eventKey=enrollmentPrefix+identifier+(invitationId ? ':'+invitationId : '');
+      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},eventKey,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
       return queued;
     });
