@@ -60,12 +60,13 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
 }
 
 async function eligibleEmail(job: Job, message: Message) {
-  if (message.accountId) {
+  const { accountId } = message;
+  if (accountId) {
     return transaction(async c => {
-      const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
+      const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[accountId])).rows[0];
       if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
       if (!message.resetIdentifier) return true;
-      return eligibleResetLink(c,message.resetIdentifier,message.accountId);
+      return eligibleResetLink(c,message.resetIdentifier,accountId);
     });
   }
   if (!job.event_key.startsWith('invitation:')) return true;

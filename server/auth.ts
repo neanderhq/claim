@@ -6,7 +6,7 @@ import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { HttpError } from './http';
-import { nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
+import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
 
 const identityProvider='neander-identity';
@@ -155,8 +155,8 @@ async function resolveLink(client:PoolClient,kind:'verify-email'|'reset-password
   if(!p||(kind==='reset-password'&&p.id!==found.value))throw new HttpError(400,'This account is no longer available.');
   return p;
 }
-export async function markMailboxVerified(client:PoolClient,id:string,uid:string) {
-  await tenantAuth().updateUser(uid,{emailVerified:true});
+export async function markMailboxVerified(client:PoolClient,id:string) {
+  // Claim records the proof from its own email link or invitation.
   await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[id]);
 }
 export async function authGet(request:Request) {
@@ -169,7 +169,7 @@ export async function authGet(request:Request) {
       if(!token.includes('.')) {
         const p=await resolveLink(client,'verify-email',token);
         if(!p.uid)throw new HttpError(409,'Sign in and request a new verification email.');
-        await markMailboxVerified(client,p.id,p.uid);
+        await markMailboxVerified(client,p.id);
         return;
       }
       // Honor unexpired mailbox links issued before the identity cutover.
@@ -178,8 +178,7 @@ export async function authGet(request:Request) {
       const p=legacy&&typeof legacy.email==='string'&&typeof legacy.exp==='number'&&!legacy.updateTo
         ? await profile(legacy.email.toLowerCase(),client) : undefined;
       if(!p||legacy?.userId!==p.id)throw new HttpError(400,'This link is invalid or expired. Request a new email.');
-      if(p.uid)await markMailboxVerified(client,p.id,p.uid);
-      else await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+      await markMailboxVerified(client,p.id);
     });
     return new Response(null,{status:302,headers:{Location:appOrigin()+next}});
   }
@@ -211,7 +210,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
         if(prior) {
           if(prior.uid!==uid||(await passwordSignIn(email,password)).uid!==uid)throw failedCredentials();
         } else {
-          await tenantAuth().createUser({uid,email,password,displayName:name});
+          if((await enrollPassword({uid,email,password,displayName:name})).uid!==uid)throw failedCredentials();
         }
         const id=randomUUID();
         await client.query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,false)',[id,name,email]);
@@ -224,9 +223,9 @@ export async function authPost(request:Request,action:string,body:Record<string,
           if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
           const remote=await nativeUser(email);
           if(remote&&remote.uid!==p.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-          const migrated=remote??await tenantAuth().createUser({uid:p.id, email,password,displayName:p.name,emailVerified:p.email_verified});
-          const claims=await passwordSignIn(email,password);
-          if(claims.uid!==migrated.uid)throw failedCredentials();
+          const claims=remote?await passwordSignIn(email,password):
+            await enrollPassword({uid:p.id,email,password,displayName:p.name,emailVerified:p.email_verified});
+          if(claims.uid!==p.id)throw failedCredentials();
           await linkProfile(client,p.id,claims.uid);
           p={...p,uid:claims.uid,legacy_password:null};
         } else {
@@ -259,15 +258,18 @@ export async function authPost(request:Request,action:string,body:Record<string,
       if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const uid=remote?.uid??p.id;
       await advancePasswordVersion(client,p.id);
-      return finishPasswordUpdate(client,
-        ()=>remote
-          ? tenantAuth().updateUser(uid,{password,emailVerified:true})
-          : tenantAuth().createUser({uid,email:p.email,password,displayName:p.name,emailVerified:true}),
-        async()=>{
-          await linkProfile(client,p.id,uid);
-          await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
-          await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
-        },remote?.uid);
+      return finishPasswordUpdate(client,async()=>{
+        if(remote) {
+          await tenantAuth().updateUser(uid,{password,emailVerified:true});
+          return;
+        }
+        const claims=await enrollPassword({uid,email:p.email,password,displayName:p.name,emailVerified:true});
+        if(claims.uid!==uid)throw failedCredentials();
+      },async()=>{
+        await linkProfile(client,p.id,uid);
+        await client.query('UPDATE auth_user SET email_verified=true,updated_at=now() WHERE id=$1',[p.id]);
+        await client.query('DELETE FROM auth_session WHERE user_id=$1',[p.id]);
+      },remote?.uid);
     });
     if(failure)throw failure.error;
     return Response.json({success:true});
