@@ -324,25 +324,33 @@ const state=async (event:string)=>(await query<{id:string;status:string;attempts
 test('a company lock timeout does not consume the last managed delivery attempt',async()=>{
   await clearOutbox();
   const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
-  const event='company-contention-retry';
+  const event='company-contention-retry', first='company-contention-first-send';
   const aws=await startAwsFixture({autoAccept:false});
   try {
     await mockMail(aws,async()=>{
       const message={to:'retry@claim.example.invalid',subject:'Fictional retry',text:'Retry fixture'};
       await queueEmail(message,event,undefined,companyId);
+      await queueEmail(message,first,undefined,companyId);
       const prepared=sealRequest(JSON.stringify({...message,to:[message.to],html:'<p>Retry fixture</p>'}));
       await query("UPDATE delivery_jobs SET attempts=4,status='retry',managed_phase='prepared',managed_request=$2 WHERE event_key=$1",[event,prepared]);
       await transaction(async client=>{
         await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyId]);
-        assert.equal((await runJobs(undefined,1)).processed,1);
+        const deferred=await Promise.all([runJobs(undefined,1),runJobs(undefined,1)]);
+        assert.ok(deferred.every(batch=>batch.processed===1));
       });
       const deferred=await state(event);
-      assert.deepEqual([deferred.status,deferred.attempts,deferred.managed_phase],['retry',4,'prepared']);
+      const deferredFirst=await state(first);
+      assert.deepEqual([deferred.status,deferred.attempts,deferred.managed_phase,deferred.managed_request],['retry',4,'prepared',prepared]);
+      assert.deepEqual([deferredFirst.status,deferredFirst.attempts,deferredFirst.managed_phase,deferredFirst.managed_request],['retry',0,null,null]);
       assert.equal(aws.emailRequests.length,0);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '1 second' WHERE event_key=$1",[event]);
       assert.equal((await runJobs(undefined,1)).processed,1);
       assert.equal(aws.emailRequests.length,1);
       assert.deepEqual([(await state(event)).status,(await state(event)).attempts],['queued',5]);
+      await due(deferredFirst.id);
+      assert.equal((await runJobs(undefined,1)).processed,1);
+      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+deferredFirst.id).length,1);
+      assert.deepEqual([(await state(first)).status,(await state(first)).attempts],['queued',1]);
     });
   } finally { await aws.close(); }
 });
@@ -819,44 +827,54 @@ test('signed 503 and lost responses replay exactly one managed key and body acro
   });
 });
 
-test('restoring a report due date requeues its unsent reminder exactly once',async()=>{
-  await query('DELETE FROM auth_rate_limit');
-  await query('DELETE FROM request_limits');
-  const email='restored-reminder-owner@example.invalid';
-  const cookie=await signup(email);
-  const company=await createCompany(cookie,'Restored reminder fixture');
-  const owner=(await snapshot(cookie,company)).people[0].id;
-  const report=randomUUID();
-  const date=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
-  await query(`
-    INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
-    VALUES($1,$2,$3,'Restored reminder','EUR','submitted',1,$4)
-  `,[report,company,owner,date]);
-  await clearOutbox();
-  const event=`report-due:${report}:${date}:0:r1:${email}`;
-  const changeDate=async (dueDate:string)=>{
-    const {version}=(await query('SELECT version FROM expense_reports WHERE company_id=$1 AND id=$2',[company,report])).rows[0];
-    const response=await createClaim(request('/api/claims',{action:'dueDate',reportId:report,version,dueDate},cookie,company));
-    assert.equal(response.status,200,await response.text());
-  };
-  const aws=await startAwsFixture();
-  await mockMail(aws,async()=>{
-    await runTick();
-    const reminder=await state(event);
-    assert.equal(reminder.status,'pending');
-    await changeDate('2099-01-15');
-    await runJobs();
-    assert.equal((await state(event)).status,'cancelled');
-    assert.equal((await state(event)).attempts,0);
-    await changeDate(date);
-    await runTick();
-    assert.equal((await state(event)).status,'pending');
-    await runTick();
-    await runTick();
-    assert.equal((await state(event)).attempts,1);
-    assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id).length,1);
+for(const legacy of [false,true]) {
+  test(`restoring a report due date requeues its unsent ${legacy?'legacy ':''}reminder exactly once`,async()=>{
+    await query('DELETE FROM auth_rate_limit');
+    await query('DELETE FROM request_limits');
+    const email=`restored-reminder-owner-${legacy}@example.invalid`;
+    const cookie=await signup(email);
+    const company=await createCompany(cookie,'Restored reminder fixture');
+    const owner=(await snapshot(cookie,company)).people[0].id;
+    const report=randomUUID();
+    const date=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+    await query(`
+      INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
+      VALUES($1,$2,$3,'Restored reminder','EUR','submitted',1,$4)
+    `,[report,company,owner,date]);
+    await clearOutbox();
+    const taggedEvent=`report-due:${report}:${date}:0:r1:${email}`;
+    const event=legacy?`report-due:${report}:${date}:0:${email}`:taggedEvent;
+    if(legacy){
+      const {rows:[{user_id}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
+      await query(`INSERT INTO report_revisions (id,company_id,report_id,revision,snapshot,sha256,created_by)
+        VALUES($1,$2,$3,1,'{}',$4,$5)`,[randomUUID(),company,report,createHash('sha256').update('{}').digest('hex'),user_id]);
+    }
+    const changeDate=async (dueDate:string)=>{
+      const {version}=(await query('SELECT version FROM expense_reports WHERE company_id=$1 AND id=$2',[company,report])).rows[0];
+      const response=await createClaim(request('/api/claims',{action:'dueDate',reportId:report,version,dueDate},cookie,company));
+      assert.equal(response.status,200,await response.text());
+    };
+    const aws=await startAwsFixture();
+    await mockMail(aws,async()=>{
+      await runTick();
+      if(legacy)await query('UPDATE delivery_jobs SET event_key=$2 WHERE event_key=$1',[taggedEvent,event]);
+      const reminder=await state(event);
+      assert.equal(reminder.status,'pending');
+      await changeDate('2099-01-15');
+      await runJobs();
+      assert.equal((await state(event)).status,'cancelled');
+      assert.equal((await state(event)).attempts,0);
+      await changeDate(date);
+      await runTick();
+      assert.equal((await state(event)).status,'pending');
+      await runTick();
+      await runTick();
+      assert.equal((await state(event)).attempts,1);
+      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id).length,1);
+      if(legacy)assert.equal(await state(taggedEvent),undefined);
+    });
   });
-});
+}
 
 test('the worker skips stale report revisions and the scheduler queues the current reminder',async()=>{
   await query('DELETE FROM request_limits');

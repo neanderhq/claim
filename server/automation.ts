@@ -415,12 +415,13 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
       const updated=await client.query(`
         UPDATE delivery_jobs SET status=$3,last_error=$4,provider_id=$5,
           managed_phase=CASE WHEN $8 THEN $9 ELSE COALESCE($6,managed_phase) END,
+          managed_request=CASE WHEN $8 THEN $11 ELSE managed_request END,
           attempts=CASE WHEN $8 THEN $10 ELSE attempts END,
           next_at=now()+$7::int*interval '1 second'
         WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz
         RETURNING attempts
       `,[job.id,job.claim_until,delivery.status,delivery.detail,delivery.providerId??null,delivery.phase??null,
-        delay,delivery.releaseReservation??false,job.managed_phase,job.attempts]);
+        delay,delivery.releaseReservation??false,job.managed_phase,job.attempts,job.managed_request]);
       if (!updated.rowCount) return false;
       if (delivery.releaseReservation || delivery.status!==job.prior_status || updated.rows[0].attempts!==job.attempts) {
         await attempt(client,job.id,delivery);
@@ -445,7 +446,11 @@ async function queueDueReminders(max:number) {
         WHERE j.status='cancelled' AND j.last_error=$1 AND j.attempts<5
           AND (j.managed_phase='prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
           AND r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7
-          AND j.event_key LIKE 'report-due:' || r.id::text || ':' || r.due_date::text || ':' || (${reminderDays})::text || ':r' || r.revision || ':%'
+          AND j.event_key LIKE 'report-due:' || r.id::text || ':' || r.due_date::text || ':' || (${reminderDays})::text || ':%'
+          AND (
+            split_part(j.event_key,':',5)='r' || r.revision
+            OR (split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$' AND r.revision=${revisionAtReminder('j.created_at')})
+          )
         ORDER BY r.due_date,j.id LIMIT $2 FOR UPDATE OF j SKIP LOCKED
       )
       UPDATE delivery_jobs SET status='pending',next_at=now(),last_error=NULL
