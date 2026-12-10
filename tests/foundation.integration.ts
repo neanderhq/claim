@@ -12,6 +12,8 @@ import { POST as accept } from '../app/api/invitations/accept/route';
 import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { POST as importEmployees } from '../app/api/import/route';
+import { POST as tick } from '../app/api/jobs/tick/route';
+import { tickToken } from '../server/scheduling';
 import { seal, unseal, queueEmail, sealRequest } from '../server/email';
 import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
@@ -358,43 +360,54 @@ test('a bounded delivery batch reserves a company claim when older account recei
   assert.equal((await query("SELECT count(*)::int AS n FROM delivery_jobs WHERE status='uncertain' AND next_at<=now()")).rows[0].n,1);
 });
 
-test('a managed tick progresses a due receipt, fresh recovery mail and company work during a backlog',async()=>{
+test('a managed tick advances an eligible reset replay alongside new mail and receipts',async()=>{
   await clearOutbox();
   const companyId=String((await query('SELECT id FROM companies LIMIT 1')).rows[0].id);
   const message={to:'recovery@claim.example.invalid',subject:'Fictional claim mail',text:'Fictional account notice'};
-  await queueEmail(message,'account:receipt');
-  await queueEmail({...message,accountId:randomUUID(),expiresAt:Date.now()-1000},'account:expired-replay');
-  const receipt=await state('account:receipt'),expired=await state('account:expired-replay');
-  await query(`UPDATE delivery_jobs SET status='queued',managed_phase='receipted',managed_request=$2,attempts=1,
-    next_at=now()-interval '4 minutes' WHERE id=$1`,[receipt.id,preparedTestDelivery()]);
-  await query(`UPDATE delivery_jobs SET status='retry',managed_phase='unknown',managed_request=$2, attempts=1,
-    next_at=now()-interval '5 minutes' WHERE id=$1`,[expired.id,preparedTestDelivery()]);
   const account=(await query<{id:string;email:string}>("SELECT id,email FROM auth_user WHERE email='security@example.test'")).rows[0];
-  const oldEmail=account.email;
+  const previousTickSecret=process.env.JOB_TICK_SECRET;
+  const aws=await startAwsFixture({autoAccept:false,emailResponses:[503]});
   try {
+    process.env.JOB_TICK_SECRET='fixture-tick-secret-with-at-least-32-characters';
     await query('UPDATE auth_user SET email=$2 WHERE id=$1',[account.id,message.to]);
-    assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
-    const freshMessage=await queued(message.to,'Reset');
-    assert.ok(freshMessage.resetIdentifier);
-    const [fresh]=(await query<{id:string}>("SELECT id FROM delivery_jobs WHERE company_id IS NULL AND status='pending'")).rows;
-    assert.ok(fresh);
-    for(let index=0;index<6;index++){
-      await queueEmail({...message,to:'fixture@example.test'},'account:competing:'+index);
-      await queueEmail({...message,to:'fixture@example.test'},'company:competing:'+index,undefined,companyId);
-    }
-    const aws=await startAwsFixture({autoAccept:false});
-    const receiptKey='claim-'+receipt.id;
-    aws.receipts.set(receiptKey,{body:'',receipt:{status:'accepted',provider_message_id:'fixture-reconciled'}});
     await mockMail(aws,async()=>{
-      await runManagedTick();
+      assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
+      const reset=await queued(message.to,'Reset');
+      assert.ok(reset.resetIdentifier);
+      const [retry]=(await query<{id:string}>("SELECT id FROM delivery_jobs WHERE company_id IS NULL AND status='pending'")).rows;
+      assert.equal((await runJobs(fetch,1)).processed,1);
+      const [initialRequest]=aws.emailRequests;
+      assert.equal(initialRequest.key,'claim-'+retry.id);
+      assert.equal(initialRequest.status,503);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '4 minutes' WHERE id=$1 AND status='retry'",[retry.id]);
+
+      await queueEmail(message,'account:receipt');
+      await queueEmail({...message,accountId:randomUUID(),expiresAt:Date.now()-1000},'account:expired-replay');
+      const receipt=await state('account:receipt'),expired=await state('account:expired-replay');
+      await query(`UPDATE delivery_jobs SET status='queued',managed_phase='receipted',managed_request=$2,attempts=1,
+        next_at=now()-interval '3 minutes' WHERE id=$1`,[receipt.id,preparedTestDelivery()]);
+      await query(`UPDATE delivery_jobs SET status='retry',managed_phase='unknown',managed_request=$2,attempts=1
+        WHERE id=$1`,[expired.id,preparedTestDelivery()]);
+      for(let index=0;index<8;index++){
+        await queueEmail({...message,to:'fixture@example.test'},'account:competing:'+index);
+        await queueEmail({...message,to:'fixture@example.test'},'company:competing:'+index,undefined,companyId);
+      }
+      const receiptKey='claim-'+receipt.id;
+      aws.receipts.set(receiptKey,{body:'',receipt:{status:'accepted',provider_message_id:'fixture-reconciled'}});
+      const response=await tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+      assert.equal(response.status,200,await response.clone().text());
       assert.equal((await state('account:receipt')).status,'provider_accepted');
       assert.ok(aws.receiptReads.includes(receiptKey));
-      assert.ok(aws.emailRequests.some(({key})=>key==='claim-'+fresh.id));
+      const replay=aws.emailRequests.slice(1).find(({key})=>key===initialRequest.key);
+      assert.equal(replay?.body,initialRequest.body);
       assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expired.id));
+      assert.ok((await query("SELECT id FROM delivery_jobs WHERE event_key LIKE 'account:competing:%' AND status='qa_blocked'")).rowCount);
       assert.ok((await query("SELECT id FROM delivery_jobs WHERE company_id=$1 AND status='qa_blocked'",[companyId])).rowCount);
     });
   } finally {
-    await query('UPDATE auth_user SET email=$2 WHERE id=$1',[account.id,oldEmail]);
+    if(previousTickSecret===undefined)delete process.env.JOB_TICK_SECRET;
+    else process.env.JOB_TICK_SECRET=previousTickSecret;
+    await query('UPDATE auth_user SET email=$2 WHERE id=$1',[account.id,account.email]);
   }
 });
 

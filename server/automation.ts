@@ -153,9 +153,9 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-type DeliveryPreference = 'fresh-account' | 'account-receipt' | 'company';
+type DeliveryPreference = 'account-send' | 'account-receipt' | 'company';
 
-export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='fresh-account') {
+export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
@@ -180,9 +180,9 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           WHEN $1::text='account-receipt' AND company_id IS NULL
             AND status IN ('queued','uncertain') THEN 0
           WHEN company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
-            AND (managed_phase IS NULL OR managed_phase='prepared') THEN 1
-          WHEN company_id IS NULL AND status='retry' AND managed_phase='unknown' THEN 2
-          ELSE 3
+            AND (managed_phase IS NULL OR managed_phase='prepared'
+              OR (status='retry' AND managed_phase='unknown')) THEN 1
+          ELSE 2
         END,next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
