@@ -64,6 +64,39 @@ before(async()=>{
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
 after(async()=>{await getPool().end();});
 
+test('aborting a staged backup rolls back before freeing a download slot', {timeout:12000}, async()=>{
+ const lock=await getPool().connect();
+ const controller=new AbortController();
+ const pending:Promise<Response>[]=[];
+ try{
+  await lock.query('BEGIN');
+  await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
+  pending.push(backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal})));
+  pending.push(backupGET(request('/api/recovery','adminPeer')));
+  let waiting=0;
+  for(let attempt=0;attempt<100&&waiting<2;attempt++){
+   const {rows:[state]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
+     WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
+   waiting=state.waiting;
+   if(waiting<2)await new Promise(resolve=>setTimeout(resolve,20));
+  }
+  assert.equal(waiting,2);
+  await result(await backupGET(request('/api/recovery','foreignAdmin')),503);
+  controller.abort();
+  await result(await pending[0],408);
+  const {rows:[state]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
+    WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
+  assert.equal(state.waiting,1);
+ }finally{
+  controller.abort();
+  await lock.query('ROLLBACK');
+  lock.release();
+  for(const response of await Promise.all(pending))if(!response.bodyUsed)await response.body?.cancel();
+ }
+ const backup=await result(await backupGET(request('/api/recovery','foreignAdmin')));
+ assert.equal(backup.companyId,second);
+});
+
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
  assert.equal(exponent('JPY'),0);assert.equal(exponent('EUR'),2);assert.equal(exponent('BHD'),3);
  assert.equal(amountMinor('0.01','EUR'),1n);assert.equal(amountMinor('1.5','EUR'),150n);assert.throws(()=>amountMinor('1.005','EUR'),/EUR allows at most 2 decimal places/);assert.throws(()=>amountMinor('0.5','JPY'),/JPY allows at most 0 decimal places/);

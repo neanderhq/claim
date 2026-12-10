@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import type { PoolClient } from 'pg';
+import { Client, type PoolClient, type QueryResultRow } from 'pg';
+import { getPool } from '../db/client';
 import { transaction } from './transaction';
 import { actor, boundedText, HttpError, type Actor } from './http';
 import { stableJson } from '../lib/expense-money';
@@ -18,21 +19,62 @@ function digestBytes(value:Buffer){return createHash('sha256').update(value).dig
 const backupBudget=64*1024*1024;
 const maxConcurrentBackups=2;
 const backupIdleMs=30_000;
+const backupStagingMs=30_000;
 let activeBackups=0;
 
 function backupTooLarge(){
  return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
 }
 
+async function cancelBackupQuery(pid:number){
+ const {connectionString,ssl}=getPool().options;
+ const control=new Client({connectionString,ssl,connectionTimeoutMillis:1000,statement_timeout:1000,query_timeout:1500});
+ try{
+  await control.connect();
+  await control.query('SELECT pg_cancel_backend($1)',[pid]);
+ }catch{
+  // The staging connection also has a statement deadline.
+ }finally{
+  await control.end().catch(()=>undefined);
+ }
+}
+
 // Stage bounded JSON fragments in the same snapshot as the size check and binary reads.
-export async function stageCompanyBackup(c:PoolClient,a:Actor){
+export async function stageCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
+ signal?.throwIfAborted();
  await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+ if(!signal)return collectCompanyBackup(c,a);
+ // A statement deadline also bounds the wait if cancellation cannot reach PostgreSQL.
+ await c.query("SET LOCAL statement_timeout='10s'");
+ const {rows:[{pid}]}=await c.query<{pid:number}>('SELECT pg_backend_pid() AS pid');
+ let cancellation:Promise<unknown>|undefined;
+ const cancel=()=>{
+  cancellation=cancelBackupQuery(pid);
+ };
+ signal.addEventListener('abort',cancel,{once:true});
+ try{
+  signal.throwIfAborted();
+  const chunks=await collectCompanyBackup(c,a,signal);
+  signal.throwIfAborted();
+  return chunks;
+ }finally{
+  signal.removeEventListener('abort',cancel);
+  // Keep this connection checked out until the cancellation signal has been delivered.
+  await cancellation;
+ }
+}
+
+async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
+ const read=<R extends QueryResultRow>(text:string,values?:unknown[])=>{
+  signal?.throwIfAborted();
+  return c.query<R>(text,values);
+ };
  const tenant=[a.company_id];
- const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active",[a.id,a.company_id,a.user_id])).rowCount;
+ const active=(await read("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active",[a.id,a.company_id,a.user_id])).rowCount;
  if(!active)throw new HttpError(403,'Administrator access is no longer active.');
 
  // Count base64 bytes with padding for each file. Receipt size is constrained in PostgreSQL.
- const projection=await c.query<{bytes:string}>(`SELECT
+ const projection=await read<{bytes:string}>(`SELECT
    (SELECT COALESCE(sum(4 * ((size::bigint + 2) / 3)), 0) FROM receipts WHERE company_id=$1) +
    (SELECT COALESCE(sum(4 * ((octet_length(csv_bytes)::bigint + 2) / 3 +
                             (octet_length(pdf_bytes)::bigint + 2) / 3)), 0)
@@ -46,7 +88,7 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
   chunks.push(chunk);
  }
  append('{"format":"claim-company-backup-v1"');
- const {rows:[companyResult]}=await c.query<{row:RecoveryRow|null}>(`SELECT
+ const {rows:[companyResult]}=await read<{row:RecoveryRow|null}>(`SELECT
    CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $2 THEN to_jsonb(t) END AS row
    FROM companies t WHERE id=$1`,[a.company_id,backupBudget-projectedBytes]);
  if(!companyResult)throw new HttpError(404,'Current company no longer exists.');
@@ -69,13 +111,13 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
   const order=table==='receipts'?'ORDER BY t.id ':'';
   const rowOverhead=table==='export_batches'?1+Buffer.byteLength(csvField+pdfField+'"'):1;
   // The cursor sends no payload once this table exceeds the remaining metadata budget.
-  await c.query(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT
+  await read(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT
     CASE WHEN sum(octet_length(convert_to(to_jsonb(t)::text,'UTF8'))::bigint + $3)
       OVER (${order}ROWS UNBOUNDED PRECEDING) <= $2 THEN to_jsonb(t) END AS row
     FROM (SELECT ${columns} FROM "${table}" WHERE ${where}) t ${order}`,[a.company_id,backupBudget-projectedBytes,rowOverhead]);
   let first=true;
   while(true){
-   const {rows:[result]}=await c.query<{row:RecoveryRow|null}>('FETCH FORWARD 1 FROM backup_rows');
+   const {rows:[result]}=await read<{row:RecoveryRow|null}>('FETCH FORWARD 1 FROM backup_rows');
    if(!result)break;
    const {row}=result;
    if(row===null)throw backupTooLarge();
@@ -96,7 +138,7 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
     if(table==='expense_exception_decisions')hasExceptionDecisions=true;
    }
   }
-  await c.query('CLOSE backup_rows');
+  await read('CLOSE backup_rows');
   append(']');
  }
  append('},"manifest":[');
@@ -111,6 +153,7 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
  append('],"currentDecisionIds":[');
  let firstDecision=true;
  if(hasExceptionDecisions)for(const report of reports){
+  signal?.throwIfAborted();
   for(const id of await findCurrentDecisionIds(c,a,report)){
    append(`${firstDecision?'':','}${JSON.stringify(id)}`);
    firstDecision=false;
@@ -120,18 +163,18 @@ export async function stageCompanyBackup(c:PoolClient,a:Actor){
 
  const hmac=createHmac('sha256',signingKey());
  for(const {id,csv,pdf} of exportSlots){
-  const {rows:[batch]}=await c.query<{csv_bytes:Buffer;pdf_bytes:Buffer}>('SELECT csv_bytes,pdf_bytes FROM export_batches WHERE company_id=$1 AND id=$2',[a.company_id,id]);
+  const {rows:[batch]}=await read<{csv_bytes:Buffer;pdf_bytes:Buffer}>('SELECT csv_bytes,pdf_bytes FROM export_batches WHERE company_id=$1 AND id=$2',[a.company_id,id]);
   chunks[csv]=batch.csv_bytes.toString('base64');
   chunks[pdf]=batch.pdf_bytes.toString('base64');
  }
  for(const [index,receipt] of manifest.entries()){
-  const {rows:[row]}=await c.query<{original:Buffer}>('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[a.company_id,receipt.id]);
+  const {rows:[row]}=await read<{original:Buffer}>('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[a.company_id,receipt.id]);
   if(digestBytes(row.original)!==receipt.sha256||row.original.length!==receipt.bytes)throw new HttpError(409,'A stored receipt failed its checksum.');
   chunks[receiptSlots[index]]=row.original.toString('base64');
  }
  for(const chunk of chunks)hmac.update(chunk);
  const signature=hmac.update('}').digest('hex');
- await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
+ await read('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
  chunks.push(`,"signature":"${signature}"}`);
  return chunks;
 }
@@ -190,12 +233,16 @@ export async function backupCompany(request:Request){
   released=true;
   activeBackups--;
  }
+ const deadline=AbortSignal.timeout(backupStagingMs);
+ const stagingSignal=AbortSignal.any([request.signal,deadline]);
  try{
-  const chunks=await transaction(c=>stageCompanyBackup(c,a));
+  const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal));
   const body=streamCompanyBackup(chunks,request.signal,release);
   return new Response(body,{headers:{'Content-Type':'application/json','Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
  }catch(error){
   release();
+  if(request.signal.aborted)throw new HttpError(408,'The backup request was cancelled.');
+  if(deadline.aborted||(error as {code?:string})?.code==='57014')throw new HttpError(503,'Backup preparation timed out. Try again shortly.');
   throw error;
  }
 }
