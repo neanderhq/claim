@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { hashPassword } from 'better-auth/crypto';
 import { tenantAuth } from '../server/managed-auth';
 import { getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
@@ -281,6 +282,9 @@ function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie=
 test('a mailbox reset owns the password handoff across app processes',async()=>{
   const email='cross-instance-password@example.test';
   const cookie=await signup(email);
+  const otherCookie=await signup('unrelated-during-credential-change@example.test');
+  const verification=await queued(email,'Verify your email');
+  const verifyPath='verify-email'+new URL(verification.text.split(' ').at(-1)!).search;
   assert.equal((await auth('request-password-reset',{email})).status,200);
   const message=await queued(email,'Reset');
   const {resetIdentifier}=message;
@@ -303,10 +307,49 @@ test('a mailbox reset owns the password handoff across app processes',async()=>{
     assert.ok(waiting,'The separate reset process holds the password reservation');
     assert.equal(await authInSeparateProcess('change-password',staleChange,cookie),409);
     assert.equal(await authInSeparateProcess('sign-in/email',{email,password}),409);
+    const deadline=delay(800,undefined,{ref:false}).then(()=>assert.fail('Mailbox verification waited for the password mutation'));
+    assert.equal((await Promise.race([auth(verifyPath),deadline])).status,409);
+    assert.equal((await me(request('/api/me',undefined,otherCookie))).status,200);
   });
   assert.equal(await resetting,200);
   assert.equal(await authInSeparateProcess('change-password',staleChange,cookie),401);
   await signin(email,newPassword);
+  assert.equal((await auth(verifyPath)).status,302);
+});
+
+test('legacy sign-in cannot enroll another password while a mailbox reset holds the handoff',async t=>{
+  const email='legacy-reset-admission@example.test', localId=randomUUID();
+  await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,false)',[localId,'Legacy fixture',email]);
+  await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+    [randomUUID(),localId,await hashPassword(password)]);
+  assert.equal((await auth('request-password-reset',{email})).status,200);
+  const message=await queued(email,'Reset');
+  const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
+  assert.ok(token);
+  const provider=tenantAuth();
+  const getUser=provider.getUserByEmail.bind(provider);
+  const found=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
+  t.mock.method(provider,'getUserByEmail',async (address:string)=>{
+    try {return await getUser(address);}
+    finally {
+      if(address===email) {
+        found.resolve();
+        await release.promise;
+      }
+    }
+  });
+  const replacement='Legacy-mailbox-recovery-12345';
+  const resetting=auth('reset-password',{token,newPassword:replacement});
+  try {
+    await Promise.race([found.promise,resetting.then(()=>assert.fail('Expected the reset to wait for the provider'))]);
+    assert.equal(await authInSeparateProcess('sign-in/email',{email,password}),409);
+    await assert.rejects(getUser(email),{code:'auth/user-not-found'});
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await resetting).status,200);
+  assert.equal((await auth('sign-in/email',{email,password})).status,401);
+  await signin(email,replacement);
 });
 
 test('an interrupted reset releases the same unexpired mailbox link',async()=>{

@@ -63,13 +63,20 @@ async function withIdentityEmail<T>(email:string,work:()=>Promise<T>) {
   }
 }
 
-async function lockIdentity(client:PoolClient,email:string) {
-  await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+async function lockIdentity(client:PoolClient,email:string,wait=true) {
+  if(wait) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    return;
+  }
+  const {rows:[identity]}=await client.query<{locked:boolean}>(
+    "SELECT pg_try_advisory_xact_lock(hashtext('claim-identity'),hashtext($1)) AS locked",[email],
+  );
+  if(!identity.locked)throw new HttpError(409,'This account is being updated. Try this link again shortly.');
 }
 
-async function currentProfile(client:PoolClient,expected:Profile) {
+async function currentProfile(client:PoolClient,expected:Profile,wait=true) {
   const email=expected.email.toLowerCase();
-  await lockIdentity(client,email);
+  await lockIdentity(client,email,wait);
   const p=await profile(email,client);
   if(!p||p.id!==expected.id||p.uid!==expected.uid)throw new HttpError(409,'This account changed. Try again.');
   return p;
@@ -192,7 +199,7 @@ export async function authGet(request:Request) {
       p=local;
     }
     await transaction(async client=>{
-      await currentProfile(client,p);
+      await currentProfile(client,p,false);
       if(identifier) {
         const consumed=await client.query('DELETE FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[identifier,p.id]);
         if(!consumed.rowCount)throw invalidLink();
@@ -266,17 +273,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       }
 
       if(!p)throw failedCredentials();
-      if(!p.uid) {
-        if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
-        const remote=await nativeUser(email);
-        if(remote&&remote.uid!==p.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-        if(!remote&&(await enrollPassword({uid:p.id,email,password,displayName:p.name,emailVerified:p.email_verified})).uid!==p.id)throw failedCredentials();
-      }
-      const claims=await passwordSignIn(email,password);
-      if(claims.uid!==(p.uid??p.id))throw failedCredentials();
-      return transaction(async client=>{
-        await reservePasswordMutation(client,email);
-        const current=await currentProfile(client,p);
+      const sessionFor=async (client:PoolClient,current:Profile,claims:Awaited<ReturnType<typeof passwordSignIn>>)=>{
+        if(claims.uid!==(current.uid??current.id))throw failedCredentials();
         if(current.revision!==p.revision||current.legacy_password!==p.legacy_password)throw failedCredentials();
         if(!current.uid)await linkProfile(client,current.id,claims.uid);
         if(claims.email_verified&&!current.email_verified) {
@@ -284,6 +282,24 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
           current.email_verified=true;
         }
         return openSession(client,current,request);
+      };
+      if(!p.uid) {
+        return withPasswordMutation(email,async client=>{
+          const current=await currentProfile(client,p);
+          if(current.revision!==p.revision||!current.legacy_password||
+             !await verifyPassword({hash:current.legacy_password,password}))throw failedCredentials();
+          const remote=await nativeUser(email);
+          if(remote&&remote.uid!==current.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
+          const claims=remote ? await passwordSignIn(email,password) : await enrollPassword({
+            uid:current.id,email,password,displayName:current.name,emailVerified:current.email_verified,
+          });
+          return sessionFor(client,current,claims);
+        });
+      }
+      const claims=await passwordSignIn(email,password);
+      return transaction(async client=>{
+        await reservePasswordMutation(client,email);
+        return sessionFor(client,await currentProfile(client,p),claims);
       });
     }));
   }
