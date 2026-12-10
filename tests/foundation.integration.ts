@@ -650,9 +650,8 @@ test('requesting a reset waits for a concurrent legacy sign-in before queuing ma
   const unrelated=await signup(unrelatedEmail);
   const started:Promise<Response>[]=[];
   await transaction(async gate=>{
-    for(const address of [email,secondEmail]) {
-      await gate.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[address]);
-    }
+    await gate.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+    await gate.query("SELECT pg_advisory_xact_lock(hashtext('claim-password-mutation'),hashtext($1))",[secondEmail]);
     const waitForLock=async (namespace:string)=>{
       for(let turn=0;turn<100;turn++){
         const {rows:[{waiting}]}=await gate.query<{waiting:boolean}>(`SELECT EXISTS(
@@ -690,6 +689,35 @@ test('requesting a reset waits for a concurrent legacy sign-in before queuing ma
   const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
   assert.ok(token);
   assert.equal((await auth('reset-password',{token,newPassword:randomUUID()})).status,200);
+});
+
+test('managed sign-in does not delay issuing a reset email',async context=>{
+  await query('DELETE FROM request_limits');
+  const email='managed-sign-in-reset@example.test';
+  await signup(email);
+  const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const original=globalThis.fetch;
+  context.mock.method(globalThis,'fetch',async (url:RequestInfo|URL,init?:RequestInit)=>{
+    if(String(url).includes('/accounts:signInWithPassword')&&typeof init?.body==='string'&&JSON.parse(init.body).email===email) {
+      entered.resolve();
+      await release.promise;
+    }
+    return original(url,init);
+  });
+  const signIn=auth('sign-in/email',{email,password});
+  let reset:Promise<Response>|undefined;
+  try {
+    await Promise.race([entered.promise,signIn.then(()=>assert.fail('Expected a pending managed sign-in'))]);
+    reset=auth('request-password-reset',{email});
+    const timeout=new Promise<Response>((_,reject)=>setTimeout(()=>reject(new Error('Reset issuance waited for sign-in')),1_500).unref());
+    const result=await Promise.race([reset,timeout]);
+    assert.equal(result.status,200);
+    assert.ok((await queued(email,'Reset')).resetIdentifier);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([signIn,reset]);
+  }
+  assert.equal((await signIn).status,200);
 });
 
 async function clearOutbox() {

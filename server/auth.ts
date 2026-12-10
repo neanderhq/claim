@@ -64,10 +64,6 @@ async function queuePasswordReset(email:string) {
   for(;;) {
     const complete=await transaction(async client=>{
       if(!await reservePasswordMutation(client,email))return false;
-      const {rows:[identity]}=await client.query<{locked:boolean}>(
-        "SELECT pg_try_advisory_xact_lock(hashtext('claim-identity'),hashtext($1)) AS locked",[email],
-      );
-      if(!identity.locked)return false;
       const p=await profile(email,client);
       if(p)await issueLink(client,p,'reset-password','/reset-password');
       return true;
