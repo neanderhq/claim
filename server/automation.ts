@@ -9,13 +9,22 @@ import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
-import { reportVisibility } from './report-visibility';
+import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
 type Job = {
   id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
 };
+
+const reminderRecipients = `
+  FROM memberships m
+  JOIN auth_user u ON u.id=m.user_id
+  JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$2
+  WHERE m.company_id=$1 AND m.active
+    AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
+    AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role',true)})
+`;
 
 export { emailConfigured };
 export function emailKindForEvent(message: Message, eventKey: string) {
@@ -70,13 +79,12 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
   const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
   if (message.report) {
     const {id, recipientId, approvalId, role} = message.report;
-    const approvalAccess = job.event_key.startsWith('report-comment:') ? 'current' : 'historical';
     return Boolean((await c.query(`
       SELECT 1 FROM expense_reports r
       JOIN memberships m ON m.company_id=r.company_id AND m.id=$3
       JOIN auth_user u ON u.id=m.user_id
       WHERE r.company_id=$1 AND r.id=$2 AND m.active AND lower(u.email)=lower($4)
-        AND ${reportVisibility('m.id','m.role',approvalAccess)}
+        AND ${reportVisibility('m.id','m.role')}
         AND ($5::text IS NULL OR m.role=$5)
         AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
@@ -136,7 +144,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
       JOIN auth_user u ON u.id=m.user_id
       WHERE comment.company_id=$1 AND comment.id=$2 AND comment.removed_at IS NULL
         AND m.active AND lower(u.email)=lower($3)
-        AND ${reportVisibility('m.id','m.role','current')}
+        AND ${reportVisibility('m.id','m.role')}
     `,[job.company_id,commentId,message.to])).rowCount);
   }
   const legacyOwnerDecision = job.event_key.match(/^decision:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([1-9][0-9]{0,8}):(manager|finance)$/i);
@@ -332,7 +340,7 @@ async function queueDueReminders(max:number) {
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query('INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING report_id',[report.company_id,report.id,report.due_date,threshold]);if(!inserted.rowCount)continue;
-      const recipients=(await client.query("SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$3 AND decision='pending'))",[report.company_id,report.owner_id,report.id])).rows;
+      const recipients=(await client.query(`SELECT DISTINCT m.id,u.email ${reminderRecipients}`,[report.company_id,report.id])).rows;
       const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
       for(const recipient of recipients){const email=String(recipient.email);await queueEmail({report:{id:report.id,recipientId:recipient.id},to:email,subject:`Claim report due date reminder · ${report.title}`,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-due:${report.id}:${report.due_date}:${threshold}:${email}`,client,report.company_id);queued++;}
     }
