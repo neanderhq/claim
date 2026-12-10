@@ -13,7 +13,7 @@ import { GET as claims, POST as createClaim } from '../app/api/claims/route';
 import { POST as exportClaims } from '../app/api/export/route';
 import { POST as importEmployees } from '../app/api/import/route';
 import { seal, unseal, queueEmail, sealRequest } from '../server/email';
-import { runJobs, authenticateTick, retryDelivery } from '../server/automation';
+import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
 import { transaction } from '../server/transaction';
 import { nativeUser } from '../server/managed-auth';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
@@ -43,6 +43,45 @@ test('workspace distinguishes missing account configuration from anonymous acces
   const response=await me(request('/api/me'));
   assert.equal(response.status,401);
   assert.equal((await response.json()).error,'Sign in to Claim to continue.');
+});
+test('auth rate limits use canonical action buckets and prune expired rows', async () => {
+  assert.equal((await auth('unknown', {})).status, 404);
+  assert.equal((await query('SELECT key FROM request_limits')).rowCount, 0);
+
+  const hash = (key: string) => createHash('sha256').update(key).digest('hex');
+  const signIn = 'auth:/api/auth/sign-in/email';
+  const reset = 'auth:/api/auth/request-password-reset';
+  assert.equal((await auth('sign-in/email', { email: ' Invalid ' })).status, 400);
+  assert.equal((await auth('sign-in/email?source=test', { email: 'invalid' })).status, 400);
+  assert.equal((await auth('request-password-reset', { email: 'invalid' })).status, 400);
+
+  const expiredKeys = [hash(signIn), hash(`${signIn}:invalid`)];
+  const activeKeys = [hash(reset), hash(`${reset}:invalid`)];
+  const counts = async () => new Map((await query<{key: string; count: number}>(
+    'SELECT key, count FROM request_limits',
+  )).rows.map(({ key, count }) => [key, count]));
+  assert.deepEqual(await counts(), new Map([
+    ...expiredKeys.map(key => [key, 2] as const),
+    ...activeKeys.map(key => [key, 1] as const),
+  ]));
+
+  await query("UPDATE request_limits SET expires_at = now() - interval '1 minute' WHERE key = ANY($1)", [expiredKeys]);
+  await runTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
+
+  await query(`
+    INSERT INTO request_limits (key, count, expires_at)
+    SELECT lpad(to_hex(n), 64, '0'), 1, now() - interval '1 minute'
+    FROM generate_series(1, 4097) AS fixture(n)
+  `);
+  await runManagedTick();
+  const remaining = await counts();
+  for (const key of activeKeys) assert.equal(remaining.get(key), 1);
+  assert.equal(remaining.size, activeKeys.length + 1);
+  assert.equal((await query('SELECT key FROM request_limits WHERE expires_at < now()')).rowCount, 1);
+
+  await runManagedTick();
+  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
 });
 test('empty-install migrations, real authentication, company administration and isolation',async()=>{
   assert.equal((await query('SELECT count(*)::int AS n FROM claim_migrations')).rows[0].n,2);
