@@ -10,12 +10,22 @@ import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
 import { assertInvitationCapacity } from './invitation-budget';
+import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
 type Job = {
   id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
 };
+
+const reminderRecipients = `
+  FROM memberships m
+  JOIN auth_user u ON u.id=m.user_id
+  JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$2
+  WHERE m.company_id=$1 AND m.active
+    AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
+    AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role',true)})
+`;
 
 export { emailConfigured };
 export function emailKindForEvent(message: Message, eventKey: string) {
@@ -68,6 +78,25 @@ async function eligibleEmail(job: Job, message: Message) {
       return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
     });
   }
+  if (job.event_key.startsWith('report-due:')) {
+    const reportId=job.event_key.split(':',3)[1];
+    return transaction(async c => Boolean((await c.query(
+      `SELECT 1 ${reminderRecipients} AND u.email=$3 LIMIT 1`,[job.company_id,reportId,message.to],
+    )).rowCount));
+  }
+  if (job.event_key.startsWith('report-comment:')) {
+    const event=job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
+    if (!event || event[2].toLowerCase()!==message.to.toLowerCase()) return false;
+    return transaction(async c => Boolean((await c.query(`
+      SELECT 1 FROM report_comments comment
+      JOIN expense_reports r ON r.company_id=comment.company_id AND r.id=comment.report_id
+      JOIN memberships m ON m.company_id=comment.company_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE comment.company_id=$1 AND comment.id=$2 AND comment.removed_at IS NULL
+        AND m.active AND lower(u.email)=lower($3) AND ${reportVisibility('m.id','m.role')}
+      LIMIT 1
+    `,[job.company_id,event[1],message.to])).rowCount));
+  }
   if (!job.event_key.startsWith('invitation:')) return true;
   return transaction(async c => Boolean((await c.query(
     "SELECT i.id FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by WHERE i.id=$1 AND i.company_id=$2 AND i.email=$3 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>now() AND m.active AND m.role='admin'",
@@ -81,7 +110,7 @@ async function deliver(job: Job, transport: typeof fetch) {
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
   if (message && !await eligibleEmail(job,message)) {
-    if (!mayHaveSubmitted) return {status:'cancelled',detail:'Account or invitation link is no longer eligible'};
+    if (!mayHaveSubmitted) return {status:'cancelled',detail:'The recipient is no longer eligible for this message'};
     lookup = true;
   }
   if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
@@ -226,7 +255,7 @@ async function queueDueReminders(max:number) {
     for(const report of reports){
       const days=Number(report.days_until),threshold=Number(report.threshold_days);
       const inserted=await client.query('INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING report_id',[report.company_id,report.id,report.due_date,threshold]);if(!inserted.rowCount)continue;
-      const recipients=(await client.query("SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$3 AND decision='pending'))",[report.company_id,report.owner_id,report.id])).rows;
+      const recipients=(await client.query(`SELECT DISTINCT u.email ${reminderRecipients}`,[report.company_id,report.id])).rows;
       const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
       for(const recipient of recipients){const email=String(recipient.email);await queueEmail({to:email,subject:`Claim report due date reminder · ${report.title}`,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-due:${report.id}:${report.due_date}:${threshold}:${email}`,client,report.company_id);queued++;}
     }
