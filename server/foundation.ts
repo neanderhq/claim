@@ -23,7 +23,12 @@ const unusedReceipt = `NOT EXISTS (
 ) AND NOT EXISTS (
   SELECT 1 FROM expense_line_edits edit
   WHERE edit.company_id=r.company_id AND edit.line_id=r.line_id AND edit.receipt_id=r.id
-)`;
+) AND (l.removed_at IS NOT NULL OR NOT EXISTS (
+  SELECT 1 FROM receipts matching
+  JOIN expense_lines other ON other.company_id=matching.company_id AND other.id=matching.line_id
+  WHERE matching.company_id=r.company_id AND matching.line_id<>r.line_id AND matching.sha256=r.sha256
+    AND other.removed_at IS NULL
+))`;
 
 async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId: string | null) {
   if(reportId) {

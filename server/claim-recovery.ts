@@ -11,6 +11,8 @@ type ReceiptBytes={table:'receipts';id:string;sha256:string;bytes:number;base64:
 type ReceiptSummary={table:'receipts';id:string;sha256:string;bytes:number};
 function signingKey(){const value=process.env.BACKUP_SIGNING_KEY;if(!value||value.length<32)throw new HttpError(503,'BACKUP_SIGNING_KEY must contain at least 32 characters.');return value;}
 const sign=(v:unknown)=>createHmac('sha256',signingKey()).update(JSON.stringify(v)).digest('hex');
+const backupBudget=64*1024*1024;
+const oversizedBackup=()=>new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
 const ids=(rows:RecoveryRow[])=>rows.map(r=>String(r.id??r.report_id??r.company_id));
 function byteText(value:unknown){return Buffer.isBuffer(value)?value.toString('base64'):Buffer.from(String(value).replace(/^\\x/,''),'hex').toString('base64');}
 function object(value:unknown):RecoveryRow{return value&&typeof value==='object'&&!Array.isArray(value)?value as RecoveryRow:{ };}
@@ -21,6 +23,11 @@ export async function backupCompany(request:Request){
  return transaction(async c=>{
   await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
   const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active",[a.id,a.company_id,a.user_id])).rowCount;if(!active)throw new HttpError(403,'Administrator access is no longer active.');
+  const {rows:[projection]}=await c.query<{bytes:string}>(`SELECT
+    (SELECT COALESCE(sum(4*((size::bigint+2)/3)),0) FROM receipts WHERE company_id=$1) +
+    (SELECT COALESCE(sum(4*((octet_length(csv_bytes)::bigint+2)/3+(octet_length(pdf_bytes)::bigint+2)/3)),0)
+      FROM export_batches WHERE company_id=$1) AS bytes`,[a.company_id]);
+  if(Number(projection.bytes)>backupBudget)throw oversizedBackup();
   const data={} as Data;
   for(const table of tables){const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';data[table]=(await c.query(`SELECT to_jsonb(t) AS row FROM "${table}" t WHERE ${where} ORDER BY 1::text`,[a.company_id])).rows.map(r=>r.row);}
   const company=(await c.query('SELECT * FROM companies WHERE id=$1',[a.company_id])).rows[0];
@@ -32,7 +39,7 @@ export async function backupCompany(request:Request){
   const currentDecisionIds:string[]=[];
   for(const report of data.expense_reports)currentDecisionIds.push(...await findCurrentDecisionIds(c,a,report));
   const payload={format:'claim-company-backup-v1',company,companyId:a.company_id,createdAt:new Date().toISOString(),tables:data,manifest,bytes:manifests,currentDecisionIds};
-  const serialized=JSON.stringify(payload);if(Buffer.byteLength(serialized)>64*1024*1024)throw new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
+  const serialized=JSON.stringify(payload);if(Buffer.byteLength(serialized)>backupBudget)throw oversizedBackup();
   const signature=sign(payload);await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.exported',signature]);
   return Response.json({...payload,signature},{headers:{'Content-Disposition':`attachment; filename="claim-backup-${a.company_id}.json"`}});
  });
