@@ -11,7 +11,7 @@ type Company = { company_id:string; name:string; currency:string; role:string };
 type Person = { id:string; name:string; email:string; role:string; active:boolean; version:number };
 type Named = { id:string; name:string; active:boolean; threshold_minor?:string|null };
 type Invitation = { id:string; email:string; role:string; expires_at:string; accepted_at:string|null; revoked_at:string|null };
-type Settings = { deliveries?:{id:string;status:string;attempts:number;last_error:string|null;retryable:boolean}[]; role:string; company:{ id:string; name:string; currency:string; version:number; receipt_threshold_minor:string }; people?:Person[]; teams?:Named[]; categories?:Named[]; costCenters?:Named[]; assignments?:{ team_id:string; member_id:string; manager:boolean }[]; invitations?:Invitation[]; emailDelivery?:{ configured:boolean; pending:string; retrying:string } };
+type Settings = { deliveries?:{id:string;status:string;attempts:number;last_error:string|null;retryable:boolean}[]; role:string; company:{ id:string; name:string; currency:string; version:number; receipt_threshold_minor:string }; people?:Person[]; teams?:Named[]; categories?:Named[]; costCenters?:Named[]; assignments?:{ team_id:string; member_id:string; manager:boolean }[]; invitations?:Invitation[]; emailDelivery?:{ configured:boolean; pending:string; retrying:string }; inactiveDrafts?:{id:string;title:string;owner:string;receipts:number}[] };
 class ApiError extends Error { constructor(message:string,public status:number) { super(message); } }
 async function api(path:string, body?:unknown, company?:string) {
   const response = await fetch(path,{ method:body === undefined ? 'GET':'POST',headers:{ 'Content-Type':'application/json',...(company ? { 'x-claim-company':company }: {}) }, ...(body === undefined ? {} : { body:JSON.stringify(body) }) });
@@ -88,7 +88,17 @@ export function SettingsScreen() {
         <summary>Free space used by deleted draft expenses</summary>
         <p>Remove unused receipts from deleted expenses in draft reports. Receipts recorded in a submitted revision are kept.</p>
         <button type="button" disabled={busy} onClick={()=>void perform({action:'reclaimDraftReceipts',confirm:true})}>Permanently remove unused receipts</button>
-      </details></section>
+      </details>{Boolean(settings.inactiveDrafts?.length)&&<details>
+        <summary>Free space from an inactive member’s draft</summary>
+        <p>This permanently removes unused receipts from the selected draft. Receipts recorded in a submitted revision are kept.</p>
+        <form className="claim-form-grid" onSubmit={e=>{const {reportId}=fields(e);void perform({action:'reclaimDraftReceipts',confirm:true,reportId});}}>
+          <label className="claim-field">Draft report<select name="reportId" required>
+            <option value="">Choose a draft</option>
+            {settings.inactiveDrafts?.map(draft=><option key={draft.id} value={draft.id}>{draft.title} · {draft.owner} · {draft.receipts} to remove</option>)}
+          </select></label>
+          <button type="submit" disabled={busy}>Permanently remove selected receipts</button>
+        </form>
+      </details>}</section>
       <section className="claim-card"><h2>Category review thresholds</h2><p>Optional limits in company minor units. Expenses above the limit need a review reason.</p>{settings.categories?.map(category=><form key={category.id+'threshold'+category.threshold_minor} onSubmit={e=>save(e,'categoryThreshold',{id:category.id})} className="claim-form-grid"><Input name="thresholdMinor" label={category.name+' threshold (blank: no limit)'} defaultValue={category.threshold_minor||''} pattern="[0-9]{0,15}"/><button disabled={busy}>Save threshold</button></form>)}</section>
 
       <div className="claim-grid">{([['category','Categories',settings.categories],['costCenter','Cost centers',settings.costCenters],['team','Teams',settings.teams]] as const).map(([action,title,items])=><section className="claim-card" key={action}><h2>{title}</h2><form onSubmit={e=>save(e,action)} className="claim-stack"><Input name="name" label={`New ${action==='costCenter'?'cost center':action}`} maxLength={120}/><button disabled={busy}>Add</button></form><ul className="claim-records">{items?.map(item=><li key={item.id}><form onSubmit={e=>save(e,action,{id:item.id,active:item.active})}><label className="claim-field">Name<input name="name" defaultValue={item.name} required maxLength={120}/></label><div className="claim-links"><button disabled={busy}>Rename</button><button type="button" disabled={busy} onClick={()=>perform({action,id:item.id,name:item.name,active:!item.active})}>{item.active?'Deactivate':'Restore'}</button></div></form></li>)}</ul></section>)}</div>

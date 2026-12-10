@@ -15,7 +15,7 @@ import { POST as retry } from '../app/api/receipts/[id]/ocr/route';
 import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { POST as importPOST } from '../app/api/import/route';
 import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
-import { POST as settingsPOST } from '../app/api/settings/route';
+import { GET as settingsGET, POST as settingsPOST } from '../app/api/settings/route';
 import { runJobs, runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
@@ -583,7 +583,30 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.equal((await query('SELECT id FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[second,evidence.id])).rowCount,1);
  assert.equal((await query("SELECT count(*)::int AS count FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.reclaimed'",[second,people[who].userId])).rows[0].count,removed.receipts);
  assert.deepEqual((await result(await settingsPOST(request('/api/settings',who,reclaimedAction)))).reclaimed,{receipts:0,bytes:0});
- await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','recovered.png',recipient),201);
+ const separateReceipt=await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','recovered.png',recipient),201);
+
+ const draft=(await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'4.00'},recipient));
+ const occupiedLine=draft.lines[0].id;
+ await query(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'unused-draft.png','image/png',$3,$4,$5,$6
+   FROM generate_series(1,1000-(SELECT count(*)::int FROM receipts WHERE company_id=$1))`,
+   [second,occupiedLine,bytes.length,hash,bytes,people[recipient].userId]);
+ const releaseInactive={...reclaimedAction,reportId:evidenceReport};
+ const beforeInactive=(await usage()).receipts;
+ assert.equal(beforeInactive,1000);
+ assert.equal((await settingsPOST(request('/api/settings',who,releaseInactive))).status,404);
+ await result(await settingsPOST(request('/api/settings',who,{action:'member',id:people[recipient].id,role:'finance',active:false,version:1})));
+ const listed=await result(await settingsGET(request('/api/settings',who)));
+ assert.ok(listed.inactiveDrafts.some((item:{id:string})=>item.id===evidenceReport));
+ assert.ok(listed.inactiveDrafts.some((item:{id:string})=>item.id===recipientReport));
+ await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','before-inactive-reclaim.png',who),413);
+ const released=(await result(await settingsPOST(request('/api/settings',who,releaseInactive)))).reclaimed;
+ assert.ok(released.receipts>0);
+ assert.equal((await usage()).receipts,beforeInactive-released.receipts);
+ assert.deepEqual(await revision(),frozen);
+ assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,[evidence.id,separateReceipt.id]])).rowCount,2);
+ assert.equal((await query("SELECT count(*)::int AS count FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.reclaimed'",[second,people[who].userId])).rows[0].count,removed.receipts+released.receipts);
+ await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','after-inactive-reclaim.png',who),201);
 });
 
 test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async()=>{

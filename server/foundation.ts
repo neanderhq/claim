@@ -15,19 +15,30 @@ function threshold(value: unknown) { if (typeof value !== 'string' || !/^\d{1,15
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
 
-async function reclaimDraftReceipts(client: PoolClient, member: Actor) {
+const unfrozenReceipt = `NOT EXISTS (
+  SELECT 1 FROM report_revisions frozen
+  WHERE frozen.company_id=r.company_id AND frozen.report_id=report.id
+    AND frozen.snapshot @> jsonb_build_object('receipts',jsonb_build_array(jsonb_build_object('id',r.id::text)))
+)`;
+
+async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId: string | null) {
+  if(reportId) {
+    const draft=await client.query(`
+      SELECT report.id FROM expense_reports report
+      JOIN memberships owner ON owner.company_id=report.company_id AND owner.id=report.owner_id
+      WHERE report.company_id=$1 AND report.id=$2 AND report.state='draft' AND NOT owner.active
+      FOR UPDATE OF report`,[member.company_id,reportId]);
+    if(!draft.rowCount)throw new HttpError(404,'Inactive member draft not found.');
+  }
   const {rows}=await client.query<{id:string;size:number}>(`
     SELECT r.id,r.size FROM receipts r
     JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id
     JOIN expense_reports report ON report.company_id=l.company_id AND report.id=l.report_id
-    WHERE r.company_id=$1 AND l.removed_at IS NOT NULL AND report.state='draft'
-      AND NOT EXISTS (
-        SELECT 1 FROM report_revisions frozen
-        WHERE frozen.company_id=r.company_id AND frozen.report_id=report.id
-          AND frozen.snapshot @> jsonb_build_object('receipts',jsonb_build_array(jsonb_build_object('id',r.id::text)))
-      )
+    WHERE r.company_id=$1 AND report.state='draft'
+      AND (($2::uuid IS NULL AND l.removed_at IS NOT NULL) OR report.id=$2)
+      AND ${unfrozenReceipt}
     FOR UPDATE OF r
-  `,[member.company_id]);
+  `,[member.company_id,reportId]);
   if(rows.length===0)return { receipts:0, bytes:0 };
   const ids=rows.map(receipt=>receipt.id);
   await client.query('DELETE FROM receipt_jobs WHERE company_id=$1 AND receipt_id=ANY($2::uuid[])',[member.company_id,ids]);
@@ -36,6 +47,7 @@ async function reclaimDraftReceipts(client: PoolClient, member: Actor) {
     INSERT INTO foundation_audit(id,company_id,actor_id,action,target)
     SELECT gen_random_uuid(),$1,$2,'receipt.reclaimed',id::text FROM unnest($3::uuid[]) AS removed(id)
   `,[member.company_id,member.user_id,ids]);
+  if(reportId)await client.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2',[member.company_id,reportId]);
   return { receipts:rows.length, bytes:rows.reduce((total,receipt)=>total+receipt.size,0) };
 }
 
@@ -67,7 +79,7 @@ export async function settings(request: Request) {
   const member = await actor(request);
   const company = await query('SELECT c.id,c.name,c.currency,p.version,p.receipt_threshold_minor FROM companies c JOIN company_policy p ON p.company_id=c.id WHERE c.id=$1',[member.company_id]);
   if (member.role !== 'admin') return Response.json({ company:company.rows[0], role:member.role });
-  const [people, teams, assignments, categories, centers, invitations, mail, deliveries] = await Promise.all([
+  const [people, teams, assignments, categories, centers, invitations, mail, deliveries, inactiveDrafts] = await Promise.all([
     query('SELECT m.id,m.role,m.active,m.version,u.name,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE company_id=$1 ORDER BY u.name',[member.company_id]),
     query('SELECT id,name,active FROM teams WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT team_id,member_id,manager FROM team_members WHERE company_id=$1',[member.company_id]),
@@ -75,9 +87,18 @@ export async function settings(request: Request) {
     query('SELECT id,name,active FROM cost_centers WHERE company_id=$1 ORDER BY name',[member.company_id]),
     query('SELECT id,email,role,team_id,expires_at,accepted_at,revoked_at FROM invitations WHERE company_id=$1 ORDER BY expires_at DESC LIMIT 100',[member.company_id]),
     query(`SELECT count(*) FILTER (WHERE status IN ('pending','processing','queued','retry','not_configured','disabled')) AS pending,count(*) FILTER (WHERE status='retry') AS retrying FROM delivery_jobs WHERE company_id=$1`,[member.company_id]),
-    query<{id:string;status:string;attempts:number;last_error:string|null;provider_id:string|null;created_at:Date;managed_phase:'prepared'|'unknown'|'receipted'|null;has_payload:boolean}>("SELECT id,status,attempts,last_error,provider_id,created_at,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE company_id=$1 ORDER BY created_at DESC LIMIT 100",[member.company_id])
+    query<{id:string;status:string;attempts:number;last_error:string|null;provider_id:string|null;created_at:Date;managed_phase:'prepared'|'unknown'|'receipted'|null;has_payload:boolean}>("SELECT id,status,attempts,last_error,provider_id,created_at,managed_phase,payload<>'' AS has_payload FROM delivery_jobs WHERE company_id=$1 ORDER BY created_at DESC LIMIT 100",[member.company_id]),
+    query<{id:string;title:string;owner:string;receipts:number}>(`
+      SELECT report.id,report.title,u.name AS owner,count(*)::int AS receipts
+      FROM expense_reports report
+      JOIN memberships m ON m.company_id=report.company_id AND m.id=report.owner_id AND NOT m.active
+      JOIN auth_user u ON u.id=m.user_id
+      JOIN expense_lines l ON l.company_id=report.company_id AND l.report_id=report.id
+      JOIN receipts r ON r.company_id=l.company_id AND r.line_id=l.id
+      WHERE report.company_id=$1 AND report.state='draft' AND ${unfrozenReceipt}
+      GROUP BY report.id,u.name ORDER BY report.updated_at DESC,report.id LIMIT 100`,[member.company_id])
   ]);
-  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, deliveries:deliveries.rows.map(({managed_phase,has_payload,...row})=>({...row,retryable:canRetryDelivery(row.status,row.attempts,managed_phase,has_payload)})), emailDelivery: { configured:emailConfigured(), ...mail.rows[0] } });
+  return Response.json({ company:company.rows[0], role:member.role, people:people.rows, teams:teams.rows, assignments:assignments.rows, categories:categories.rows, costCenters:centers.rows, invitations:invitations.rows, inactiveDrafts:inactiveDrafts.rows, deliveries:deliveries.rows.map(({managed_phase,has_payload,...row})=>({...row,retryable:canRetryDelivery(row.status,row.attempts,managed_phase,has_payload)})), emailDelivery: { configured:emailConfigured(), ...mail.rows[0] } });
 }
 export async function updateSettings(request: Request) {
   const member = await actor(request,['admin']), body = await jsonBody(request);
@@ -146,7 +167,8 @@ export async function updateSettings(request: Request) {
       await queueEmail(message, `invitation:${target}`, client, member.company_id);
     } else if (action === 'reclaimDraftReceipts') {
       if (body.confirm !== true) throw new HttpError(400,'Confirm removal of unused draft receipts.');
-      return Response.json({ saved:true, reclaimed:await reclaimDraftReceipts(client,member) });
+      const reportId=body.reportId===undefined?null:uuid(body.reportId);
+      return Response.json({ saved:true, reclaimed:await reclaimDraftReceipts(client,member,reportId) });
     } else if (action === 'retryDelivery') {
       target = uuid(body.id);
       if (!await retryDelivery(client,target,member.company_id)) throw new HttpError(409,'Only eligible failures with fewer than five submission attempts can retry.');
