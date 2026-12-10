@@ -1,11 +1,12 @@
 import { canRetryDelivery, emailConfigured, retryDelivery } from './automation';
 import { requireVerifiedSession } from './auth';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
+import { configuredCompanySetupKey, matchesCompanySetupKey } from './setup-key';
 import { transaction } from './transaction';
 import { actor, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
 const roles = ['admin','finance','manager','employee'];
@@ -19,10 +20,9 @@ export async function bootstrap(request: Request) {
   // Global durable limit does not trust spoofable proxy/IP headers.
   await limit('company-bootstrap', 5);
   const session = await identity(request), body = await jsonBody(request);
-  const expected = process.env.COMPANY_SETUP_KEY;
-  if (!expected || expected.length < 32) throw new HttpError(503,'Company setup has not been configured.');
-  const supplied = typeof body.setupKey === 'string' ? body.setupKey : '';
-  if (!timingSafeEqual(Buffer.from(hash(expected),'hex'),Buffer.from(hash(supplied),'hex'))) throw new HttpError(403,'Invalid company setup key.');
+  const expected = configuredCompanySetupKey();
+  if (!expected) throw new HttpError(503,'Company setup has not been configured.');
+  if (!matchesCompanySetupKey(expected,body.setupKey)) throw new HttpError(403,'Invalid company setup key.');
   const name = text(body.name,'Company name'), code = currency(body.currency), receipt = threshold(body.receiptThresholdMinor ?? '0');
   const companyId = randomUUID();
   await transaction(async client => {

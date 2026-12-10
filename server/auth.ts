@@ -8,6 +8,7 @@ import { queueEmail } from './email';
 import { HttpError, limit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { transaction } from './transaction';
+import { configuredCompanySetupKey, matchesCompanySetupKey } from './setup-key';
 
 const identityProvider='neander-identity';
 const sessionCookie='claim-session';
@@ -229,14 +230,21 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
   if(action==='sign-up/email') {
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
-    const invited=await activeEnrollmentInvitation(email,next);
-    const signupBudget=invited?'auth:/api/auth/sign-up/email:invited':'auth:/api/auth/sign-up/email';
-    await limit(signupBudget,invited?40:400);
+    const setupKey=configuredCompanySetupKey();
+    const companySetup=Boolean(setupKey&&matchesCompanySetupKey(setupKey,body.setupKey));
+    const invited=!companySetup&&await activeEnrollmentInvitation(email,next);
+    const lane=companySetup
+      ? {name:':setup',limit:12,pending:4,prefix:'enrollment-setup:'}
+      : invited
+        ? {name:':invited',limit:40,pending:4,prefix:'enrollment-invite:'}
+        : {name:'',limit:400,pending:16,prefix:'enrollment:'};
+    const signupBudget='auth:/api/auth/sign-up/email'+lane.name;
+    await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
     const emailQueued=await transaction(async client=>{
       await lockIdentity(client,email);
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
-      const enrollmentPrefix=invited?'enrollment-invite:':'enrollment:';
+      const enrollmentPrefix=lane.prefix;
       const recent=await client.query(`
         SELECT 1 FROM auth_verification v JOIN delivery_jobs j ON j.event_key=$2||v.identifier
         WHERE v.value=$1 AND v.expires_at>now() AND j.created_at>now()-interval '1 minute'
@@ -255,7 +263,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
           OR j.status='processing'
           OR (j.status IN ('queued','uncertain') AND j.managed_phase IN ('unknown','receipted'))
         )`,[enrollmentPrefix]);
-      if(pending.count>=(invited?4:16))return false;
+      if(pending.count>=lane.pending)return false;
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next);
       const queued=await queueEmail({enrollmentIdentifier:identifier,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},enrollmentPrefix+identifier,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);

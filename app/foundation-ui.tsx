@@ -45,7 +45,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
       if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
       if (mode==='sign-up') {
         if (enrollmentToken) { await api('/api/auth/complete-sign-up',{...body,token:enrollmentToken}); router.replace(destination || '/'); }
-        else { await api('/api/auth/sign-up/email',{email:body.email,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for a link to finish creating your account.'); }
+        else { await api('/api/auth/sign-up/email',{email:body.email,setupKey:body.setupKey,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for a link to finish creating your account.'); }
       }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox.'); }
       if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
@@ -60,6 +60,10 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
         aria-invalid={enrollmentEmailError?true:undefined} aria-describedby={enrollmentEmailError?'claim-email-error':undefined}/>
       <Notice id="claim-email-error" message={enrollmentEmailError}/>
     </div>}
+    {mode==='sign-up'&&!enrollmentToken&&authNext?.split('?')[0]!=='/invitation' && <details>
+      <summary>Setting up a company?</summary>
+      <Input name="setupKey" label="Company setup key (optional)" type="password" autoComplete="off" required={false}/>
+    </details>}
     {(mode==='sign-in'||mode==='reset-password'||enrollmentToken) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
     {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units (EUR 10.00 = 1000)" defaultValue="0" pattern="[0-9]{1,15}"/><Input name="setupKey" label="Company setup key" type="password" autoComplete="off"/></>}
     {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form><Notice message={enrollmentEmailError?'':message}/>{mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;

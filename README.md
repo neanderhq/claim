@@ -6,7 +6,7 @@ Claim is an open-source expense-management app: collect receipts, record exact c
 
 ## Use with Neander
 
-Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Choose a private setup key of at least 32 characters in the masked Publish prompt. Open Claim from its home page, create your account, enter the setup key, set your expense policy and invite a colleague. Use separate teammates for manager and finance approvals.
+Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Choose a private setup key of at least 32 characters in the masked Publish prompt. Open Claim from its home page, create your account, enter the setup key, set your expense policy and invite a colleague. If public signup is busy, use the private setup key under **Setting up a company?** on the signup page and continue through the email link. Use separate teammates for manager and finance approvals.
 
 Public source includes the app, publishing recipe, migrations, fixtures and read-only CI. Neander's verifier/publisher stays private: it builds and checks committed source, scans the actual image, stores images in Artifact Registry and release metadata/gallery assets in Cloud Storage, then registers the completed release. Source stays on GitHub; no source archive or shared running app is published.
 

@@ -653,6 +653,14 @@ test('deferred enrollment keeps password reset and invitation delivery available
     assert.equal((await auth('sign-up/email',{email:inviteEmail})).status,429);
     await exhaust(publicBudget,400);
     assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,429);
+    const operatorEmail='enrollment-operator@example.invalid';
+    assert.equal((await auth('sign-up/email',{email:operatorEmail,setupKey:'incorrect-setup-key'})).status,429);
+    const operator=await auth('sign-up/email',{email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY});
+    assert.equal(operator.status,200);
+    assert.equal(cookies(operator),'');
+    assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[operatorEmail])).rowCount,0);
+    const operatorToken=await enrollmentToken(operatorEmail);
+    assert.ok(operatorToken);
     const invitee=await auth('sign-up/email',{email:inviteEmail,callbackURL});
     assert.equal(invitee.status,200);
     assert.equal(cookies(invitee),'');
@@ -666,7 +674,14 @@ test('deferred enrollment keeps password reset and invitation delivery available
       const mail=aws.emailRequests.filter(request=>request.recipients.includes(inviteEmail)).map(request=>JSON.parse(request.body).subject);
       assert.ok(mail.includes('Your invitation · Claim'),'The managed tick sends the invitation despite older enrollments');
       assert.ok(mail.includes('Verify your email · Claim'),'The managed tick sends the invitee enrollment separately');
+      const operatorMail=aws.emailRequests.find(request=>request.recipients.includes(operatorEmail));
+      assert.ok(operatorMail,'The managed tick sends company setup mail while public enrollment is full');
+      assert.ok(!operatorMail.body.includes(process.env.COMPANY_SETUP_KEY!));
     });
+    const confirmed=await auth('complete-sign-up',{email:operatorEmail,token:operatorToken,name:'Company Operator',password});
+    assert.equal(confirmed.status,200);
+    assert.ok(cookies(confirmed));
+    assert.ok(await createCompany(cookies(confirmed),'Verified operator fixture'));
   } finally {
     await clearOutbox();
     await query("DELETE FROM auth_verification WHERE value LIKE 'enrollment-fixture-%@example.invalid'");

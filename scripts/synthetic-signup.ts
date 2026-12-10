@@ -8,7 +8,9 @@ import { unseal } from '../server/email';
 async function readEnrollmentLink(email:string,origin:string) {
   const {rows:[job]}=await query<{payload:string}>(`
     SELECT j.payload FROM auth_verification v
-    JOIN delivery_jobs j ON j.event_key='enrollment:'||v.identifier
+    JOIN delivery_jobs j ON j.event_key IN (
+      'enrollment:'||v.identifier, 'enrollment-invite:'||v.identifier, 'enrollment-setup:'||v.identifier
+    )
     WHERE v.value=$1 AND v.expires_at>now() AND j.payload<>''
     ORDER BY j.created_at DESC, j.id DESC LIMIT 1`,[email.trim().toLowerCase()]);
   assert.ok(job,'Enrollment email was not queued.');
