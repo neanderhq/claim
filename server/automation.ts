@@ -96,6 +96,35 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
           OR (ap.stage='finance' AND r.state='finance_review'))
     `,[job.company_id,legacyApproval,message.to])).rowCount);
   }
+  const legacyFinance = job.event_key.match(/^decision:([0-9a-f-]{36}):([1-9][0-9]{0,8}):manager:([0-9a-f-]{36})$/i);
+  if (legacyFinance) {
+    const [,reportId,revision,recipientId]=legacyFinance;
+    return Boolean((await c.query(`
+      SELECT 1 FROM expense_reports r
+      JOIN memberships m ON m.company_id=r.company_id AND m.id::text=lower($4)
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision=$3 AND r.state='finance_review'
+        AND m.active AND m.role='finance' AND lower(u.email)=lower($5)
+    `,[job.company_id,reportId,revision,recipientId,message.to])).rowCount);
+  }
+  const legacyReminder = job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):(-?\d+):(.+)$/i);
+  if (legacyReminder) {
+    const [,reportId,dueDate,threshold,email]=legacyReminder;
+    if(email.toLowerCase()!==message.to.toLowerCase())return false;
+    return Boolean((await c.query(`
+      SELECT 1 FROM expense_reports r
+      JOIN report_due_reminders d ON d.company_id=r.company_id AND d.report_id=r.id AND d.due_date=r.due_date
+      JOIN memberships m ON m.company_id=r.company_id
+      JOIN auth_user u ON u.id=m.user_id
+      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.due_date::text=$3 AND d.reminder_days::text=$4
+        AND r.state IN ('submitted','manager_review','finance_review','changes_requested')
+        AND m.active AND lower(u.email)=lower($5)
+        AND (r.owner_id=m.id OR EXISTS (
+          SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
+            AND ap.approver_id=m.id AND ${pendingApproval}
+        ))
+    `,[job.company_id,reportId,dueDate,threshold,message.to])).rowCount);
+  }
   const legacyOwnerDecision = job.event_key.match(/^decision:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):([1-9][0-9]{0,8}):(manager|finance)$/i);
   if (legacyOwnerDecision) {
     const [,reportId,revision,stage] = legacyOwnerDecision;

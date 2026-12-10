@@ -375,8 +375,11 @@ test('queued comments and legacy approval notices respect current review access'
   const company=await createCompany(ownerCookie,'Review mail fixture');
   const owner=(await snapshot(ownerCookie,company)).people[0].id;
   const activeEmail='review-mail-active@example.invalid', formerEmail='review-mail-former@example.invalid';
+  const retiredEmail='review-mail-retired@example.invalid', financeEmail='review-mail-finance@example.invalid';
   await signup(activeEmail);
   await signup(formerEmail);
+  await signup(retiredEmail);
+  await signup(financeEmail);
   async function addReviewer(email:string) {
     const id=randomUUID();
     await query("INSERT INTO memberships(id,company_id,user_id,role) SELECT $1,$2,id,'manager' FROM auth_user WHERE email=$3",[id,company,email]);
@@ -389,17 +392,27 @@ test('queued comments and legacy approval notices respect current review access'
     return {id,report};
   }
   const active=await addReviewer(activeEmail), former=await addReviewer(formerEmail);
+  const retired=await addReviewer(retiredEmail), finance=await addReviewer(financeEmail);
+  await mutate(ownerCookie,company,{action:'member',id:finance,role:'finance',active:true,version:1});
   const commented=await assignment(former,'pending');
   const current=await assignment(active,'pending'), revoked=await assignment(active,'revoked');
   const ownerDecision=await assignment(active,'changes_requested');
   const disabledDecision=await assignment(active,'changes_requested');
-  await query('UPDATE expense_reports SET owner_id=$1 WHERE company_id=$2 AND id=$3',[former,company,disabledDecision.report]);
+  await query('UPDATE expense_reports SET owner_id=$1 WHERE company_id=$2 AND id=$3',[retired,company,disabledDecision.report]);
+  const financeReport=await assignment(active,'approved');
+  await query("UPDATE expense_reports SET state='finance_review' WHERE company_id=$1 AND id=$2",[company,financeReport.report]);
+  const reminderReport=await assignment(former,'pending');
+  await query("UPDATE expense_reports SET due_date='2030-01-03' WHERE company_id=$1 AND id=$2",[company,reminderReport.report]);
+  await query("INSERT INTO report_due_reminders(company_id,report_id,due_date,reminder_days) VALUES($1,$2,'2030-01-03',7)",
+    [company,reminderReport.report]);
   await clearOutbox();
   const comment=await createClaim(request('/api/claims',{action:'comment',reportId:commented.report,body:'I added the missing reference.'},ownerCookie,company));
   assert.equal(comment.status,201);
   const commentEvent=`report-comment:${(await comment.json()).commentId}:${formerEmail}`;
   assert.equal((await state(commentEvent)).status,'pending');
-  await mutate(ownerCookie,company,{action:'member',id:former,role:'employee',active:false,version:1});
+  await mutate(ownerCookie,company,{action:'member',id:former,role:'employee',active:true,version:1});
+  await mutate(ownerCookie,company,{action:'member',id:retired,role:'employee',active:false,version:1});
+  assert.equal((await snapshot(ownerCookie,company)).people.find((member:{id:string})=>member.id===former).active,true);
 
   for(const approval of [current,revoked]) {
     const payload=seal({to:activeEmail,subject:'A Claim report is ready for review',text:`Sign in to review it: ${origin}/claims?id=${approval.report}`});
@@ -407,23 +420,35 @@ test('queued comments and legacy approval notices respect current review access'
   }
   const allowedOwnerEvent=`decision:${ownerDecision.report}:1:manager`;
   const disabledOwnerEvent=`decision:${disabledDecision.report}:1:manager`;
-  for(const [event,to,report] of [[allowedOwnerEvent,ownerEmail,ownerDecision.report],[disabledOwnerEvent,formerEmail,disabledDecision.report]]) {
+  for(const [event,to,report] of [[allowedOwnerEvent,ownerEmail,ownerDecision.report],[disabledOwnerEvent,retiredEmail,disabledDecision.report]]) {
     await queueEmail({to,subject:'Changes were requested on your Claim report',text:`Sign in to see feedback: ${origin}/claims?id=${report}`},event,undefined,company);
+  }
+  const legacyFinance=`decision:${financeReport.report}:1:manager:${finance}`;
+  const legacyStoppedFinance=`decision:${financeReport.report}:1:manager:${former}`;
+  for (const [event,to] of [[legacyFinance,financeEmail],[legacyStoppedFinance,formerEmail]]) {
+    await queueEmail({to,subject:'A Claim report is ready for finance review',text:`Sign in: ${origin}/claims?id=${financeReport.report}`},event,undefined,company);
+  }
+  const legacyOwnerReminder=`report-due:${reminderReport.report}:2030-01-03:7:${ownerEmail}`;
+  const legacyRevokedReminder=`report-due:${reminderReport.report}:2030-01-03:7:${formerEmail}`;
+  for (const [event,to] of [[legacyOwnerReminder,ownerEmail],[legacyRevokedReminder,formerEmail]]) {
+    await queueEmail({to,subject:'Claim report due date reminder',text:`Sign in: ${origin}/claims?id=${reminderReport.report}`},event,undefined,company);
   }
   const aws=await startAwsFixture();
   await mockMail(aws,async()=>{
     await runJobs();
-    for(const event of [commentEvent,`approval:${revoked.id}`,disabledOwnerEvent]) {
+    for(const event of [commentEvent,`approval:${revoked.id}`,disabledOwnerEvent,legacyStoppedFinance,legacyRevokedReminder]) {
       const row=await state(event);
       assert.deepEqual([row.status,row.attempts],['cancelled',0]);
     }
     const allowed=await state(`approval:${current.id}`);
     assert.equal(allowed.status,'queued');
     assert.equal((await state(allowedOwnerEvent)).status,'queued');
+    assert.equal((await state(legacyFinance)).status,'queued');
+    assert.equal((await state(legacyOwnerReminder)).status,'queued');
     await due(allowed.id);
     await runJobs();
     assert.equal((await state(`approval:${current.id}`)).status,'provider_accepted');
-    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,ownerEmail]);
+    assert.deepEqual(aws.emailRequests.flatMap(request=>request.recipients).sort(),[activeEmail,financeEmail,ownerEmail,ownerEmail].sort());
   });
 });
 
