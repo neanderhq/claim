@@ -190,7 +190,8 @@ async function openSession(client:PoolClient,p:Profile,request:Request) {
 export async function getSession(request:Request) {
   const raw=request.headers.get('cookie')?.match(/(?:^|;\s*)claim-session=([\w-]{43})(?:;|$)/)?.[1];
   if(!raw)return null;
-  const record=(await query<Profile&{session_id:string;started_at:Date}>(`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,s.id AS session_id,s.created_at AS started_at
+  const record=(await query<Profile&{session_id:string;started_at:Date;started_exact:string}>(`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,s.id AS session_id,
+      s.created_at AS started_at,s.created_at::text AS started_exact
     FROM auth_session s JOIN auth_user u ON u.id=s.user_id JOIN auth_account n ON n.user_id=u.id AND n.provider_id=$2
     WHERE s.token=$1 AND s.expires_at>now()`,[digest(raw),identityProvider])).rows[0];
   if(!record?.uid)return null;
@@ -203,6 +204,11 @@ export async function getSession(request:Request) {
     if((error as {code?:string}).code==='auth/user-not-found')return null;
     throw error;
   }
+  const {rowCount:active}=await query(`SELECT 1 FROM auth_session
+    WHERE id=$1 AND user_id=$2 AND created_at=$3::timestamptz AND expires_at>clock_timestamp()
+      AND NOT EXISTS (SELECT 1 FROM auth_verification WHERE identifier=$4)`,
+  [record.session_id,record.id,record.started_exact,recoveryIdentifier(record.id)]);
+  if(!active)return null;
   return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid};
 }
 

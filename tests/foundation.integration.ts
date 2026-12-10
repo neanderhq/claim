@@ -385,6 +385,34 @@ for(const action of ['reset-password','change-password'] as const) {
  });
 }
 
+test('settings denies a session revoked while provider authentication is pending',async context=>{
+  await clearOutbox();
+  const email='settings-recovery-overlap@example.test';
+  const cookie=await signup(email);
+  const company=await createCompany(cookie,'Original settings fixture');
+  const reset=await requestReset(email);
+  const {uid}=(await query<{uid:string}>(`SELECT a.account_id AS uid FROM auth_account a
+    JOIN auth_user u ON u.id=a.user_id WHERE u.email=$1 AND a.provider_id='neander-identity'`,[email])).rows[0];
+  const provider=tenantAuth(),find=provider.getUser.bind(provider);
+  const started=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  let held=false;
+  context.mock.method(provider,'getUser',async (id:string)=>{
+    const user=await find(id);
+    if(id===uid&&!held){held=true;started.resolve();await release.promise;}
+    return user;
+  });
+  const pending=update(request('/api/settings',
+    {action:'policy',name:'Stale settings update',currency:'EUR',receiptThresholdMinor:'1000',version:1},cookie,company));
+  try {
+    await Promise.race([started.promise,pending.then(()=>assert.fail('Expected the settings request to wait for authentication'))]);
+    assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await pending).status,401);
+  assert.equal((await query('SELECT name FROM companies WHERE id=$1',[company])).rows[0].name,'Original settings fixture');
+});
+
 test('a reset link and its pending email survive a deferred enrollment',async t=>{
   await clearOutbox();
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
