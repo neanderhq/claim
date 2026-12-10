@@ -307,38 +307,37 @@ test('approved signup gets the next enrollment slot after public signup',async c
   assert.equal((await approved)?.status,200);
   assert.equal(operatorStarted,true);
 });
-test('a login wait leaves shared reads and password recovery available',async()=>{
+test('same-mailbox login and recovery waits leave unrelated sign-in and recovery available',async()=>{
   await query('DELETE FROM request_limits');
   const logins=['held-login-one@example.test','held-login-two@example.test'];
   for(const email of logins)await signup(email);
-  const recoveryEmail='recovery-during-login-wait@example.test';
-  const cookie=await signup(recoveryEmail);
-  assert.equal((await auth('request-password-reset',{email:recoveryEmail})).status,200);
-  const reset=new URL((await queued(recoveryEmail,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
-  const pending:Promise<Response>[]=[];
+  const heldResetTokens=await Promise.all(logins.map(requestReset));
+  const independent='recovery-during-login-wait@example.test';
+  const cookie=await signup(independent);
+  const {token}=await requestReset(independent);
+  const pendingLogins:Promise<Response>[]=[];
+  const pendingResets:Promise<Response>[]=[];
   try {
     await transaction(async client=>{
       for(const email of logins)await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
-      pending.push(...logins.map(email=>auth('sign-in/email',{email,password})));
-      let waiting=0;
-      for(let attempt=0;attempt<100&&waiting<2;attempt++){
-        const {rows:[row]}=await client.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
-          WHERE locktype='advisory' AND NOT granted AND classid=hashtext('claim-identity')::oid
-            AND objid IN (hashtext($1)::oid,hashtext($2)::oid)`,logins);
-        waiting=row.waiting;
-        if(waiting<2)await delay(10);
-      }
-      assert.equal(waiting,2);
-      const deadline=delay(1400,undefined,{ref:false}).then(()=>assert.fail('Independent work waited for the login transactions'));
-      const signup=await Promise.race([auth('sign-up/email',{email:logins[0]}),deadline]);
-      assert.equal(signup.status,409);
+      const counter=(action:string)=>createHash('sha256').update('auth:/api/auth/'+action).digest('hex');
+      const buckets=[counter('sign-in/email'),counter('reset-password')];
+      const admitted=async()=>Number((await query('SELECT sum(count)::int AS n FROM request_limits WHERE key=ANY($1)',[buckets])).rows[0]?.n??0);
+      const before=await admitted();
+      pendingLogins.push(...[0,1].map(()=>auth('sign-in/email',{email:logins[0],password})));
+      pendingResets.push(...heldResetTokens.map(reset=>auth('reset-password',{token:reset.token,newPassword:randomUUID()})));
+      for(let attempt=0;attempt<100&&await admitted()<before+4;attempt++)await delay(10);
+      assert.equal(await admitted(),before+4);
+      const deadline=delay(1400,undefined,{ref:false}).then(()=>assert.fail('An identity wait used another account’s connections'));
+      assert.equal((await Promise.race([auth('sign-in/email',{email:independent,password}),deadline])).status,200);
       assert.equal((await Promise.race([me(request('/api/me',undefined,cookie)),deadline])).status,200);
-      assert.equal((await Promise.race([auth('reset-password',{token:reset,newPassword:randomUUID()}),deadline])).status,200);
+      assert.equal((await Promise.race([auth('reset-password',{token,newPassword:randomUUID()}),deadline])).status,200);
     });
   } finally {
-    await Promise.allSettled(pending);
+    await Promise.allSettled([...pendingLogins,...pendingResets]);
   }
-  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[200,200]);
+  assert.deepEqual((await Promise.all(pendingResets)).map(response=>response.status),[200,200]);
+  assert.ok((await Promise.all(pendingLogins)).every(response=>[200,401].includes(response.status)));
 });
 
 test('a verified mailbox reset can wait for an unsuccessful sign-in for the same address',async context=>{
@@ -801,12 +800,14 @@ test('unrelated password reset completes while two enrollment lookups wait for t
     forms.push({email,token:await enrollmentToken(email),name:'Enrollment delay fixture',password});
   }
   const provider=tenantAuth(),find=provider.getUserByEmail.bind(provider);
-  const pending=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+  const pending=Promise.withResolvers<void>();
+  const releases=emails.map(()=>Promise.withResolvers<void>());
   let held=0;
   context.mock.method(provider,'getUserByEmail',async (email:string)=>{
-    if(emails.includes(email)){
+    const index=emails.indexOf(email);
+    if(index>=0){
       if(++held===2)pending.resolve();
-      await release.promise;
+      await releases[index].promise;
     }
     return find(email);
   });
@@ -815,8 +816,10 @@ test('unrelated password reset completes while two enrollment lookups wait for t
     await Promise.race([pending.promise,delay(1500,undefined,{ref:false})
       .then(()=>assert.fail('Expected the regular and approved enrollment lookups to wait'))]);
     assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+    releases[0].resolve();
+    assert.equal((await signups[0]).status,200);
   } finally {
-    release.resolve();
+    for(const release of releases)release.resolve();
     await Promise.allSettled(signups);
   }
   assert.deepEqual((await Promise.all(signups)).map(response=>response.status),[200,200]);

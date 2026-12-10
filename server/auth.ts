@@ -6,7 +6,7 @@ import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPoo
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail, unseal } from './email';
-import { HttpError, limit } from './http';
+import { HttpError, IdentityLockBusy, limit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { TenantPasswordEnrollmentNotStarted } from './tenant-password-enrollment';
 import { transaction } from './transaction';
@@ -50,7 +50,7 @@ async function lockIdentity(client:PoolClient,email:string,wait=true) {
   const {rows:[identity]}=await client.query<{locked:boolean}>(
     "SELECT pg_try_advisory_xact_lock(hashtext('claim-identity'),hashtext($1)) AS locked",params,
   );
-  if(!identity.locked)throw new HttpError(409,'This account is being updated. Try this link again shortly.');
+  if(!identity.locked)throw new IdentityLockBusy('This account is being updated. Try this link again shortly.');
 }
 
 export async function reservePasswordMutation(client:PoolClient,email:string) {
@@ -60,34 +60,41 @@ export async function reservePasswordMutation(client:PoolClient,email:string) {
   return reservation.locked;
 }
 
-async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,
-  pool=getPasswordMutationPool(),waitForReservation=false) {
+async function retryIdentityLock<T>(work:()=>Promise<T>) {
   const deadline=performance.now()+10_000;
   let pause=25;
   for(;;) {
+    try {return await work();}
+    catch(error) {
+      const remaining=deadline-performance.now();
+      if(!(error instanceof IdentityLockBusy)||remaining<=0)throw error;
+      await delay(Math.min(pause,remaining));
+      pause=Math.min(pause*2,150);
+    }
+  }
+}
+
+async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,
+  pool=getPasswordMutationPool(),waitForReservation=false) {
+  const attempt=async()=>{
     const client=await pool.connect().catch(()=>{
       throw new HttpError(503,'Claim account services are busy. Try again shortly.');
     });
     try {
       await client.query('BEGIN');
-      if(await reservePasswordMutation(client,email)) {
-        const result=await work(client);
-        await client.query('COMMIT');
-        return result;
-      }
-      await client.query('ROLLBACK');
+      if(!await reservePasswordMutation(client,email))
+        throw new IdentityLockBusy('Your account credentials are already being updated. Try again shortly.');
+      const result=await work(client);
+      await client.query('COMMIT');
+      return result;
     } catch(error) {
       await client.query('ROLLBACK');
       throw error;
     } finally {
       client.release();
     }
-    const remaining=deadline-performance.now();
-    if(!waitForReservation||remaining<=0)
-      throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
-    await delay(Math.min(pause,remaining));
-    pause=Math.min(pause*2,150);
-  }
+  };
+  return waitForReservation ? retryIdentityLock(attempt) : attempt();
 }
 
 async function queuePasswordReset(email:string) {
@@ -554,7 +561,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         const recovery=recoveryIdentifier(existing.id);
         if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recovery])).rowCount)
           throw failedCredentials();
-        await lockIdentity(client,email);
+        await lockIdentity(client,email,!existing.uid);
         let p=await profile(email,client);
         if(!p)throw failedCredentials();
         if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(p.id)])).rowCount)throw failedCredentials();
@@ -578,7 +585,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         return openSession(client,p,request);
       };
       const pool=getPasswordSignInPool();
-      return existing.uid ? transaction(signIn,pool) : withPasswordMutation(email,signIn,pool);
+      return existing.uid ? retryIdentityLock(()=>transaction(signIn,pool)) : withPasswordMutation(email,signIn,pool);
     });
   }
   if(action==='request-password-reset') {
@@ -595,20 +602,20 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       WHERE v.identifier=$1 AND v.expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier]);
     if(!owner)throw invalidLink();
     await withPasswordMutation(owner.email,async()=>{
-      const p=await profile(owner.email);
-      if(!p||p.id!==owner.id)throw invalidLink();
-      const remote=await nativeUser(p.email);
-      if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
-      const uid=remote?.uid??p.id;
       const recovery=await transaction(async client=>{
-        await lockIdentity(client,owner.email);
-        const current=await profile(owner.email,client);
-        if(current?.id!==p.id||current.uid!==p.uid||!await eligibleVersionedAccountLink(client,identifier,p.id))throw invalidLink();
+        // Never leave either a recovery or shared connection waiting for a login.
+        await lockIdentity(client,owner.email,false);
+        const p=await profile(owner.email,client);
+        if(p?.id!==owner.id||!await eligibleVersionedAccountLink(client,identifier,p.id))throw invalidLink();
+        const remote=await nativeUser(p.email);
+        if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
         const guard=recoveryIdentifier(p.id);
         const {rows:[previousRecovery]}=await client.query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1',[guard]);
         await markRecovery(client,p.id,identifier);
-        return {epoch:await advancePasswordVersion(client,p.id),guard,previousRecovery};
+        return {p,remote,epoch:await advancePasswordVersion(client,p.id),guard,previousRecovery};
       });
+      const {p,remote}=recovery;
+      const uid=remote?.uid??p.id;
       await finishPasswordUpdate(recovery.epoch,async()=>{
         if(remote) {
           await tenantAuth().updateUser(uid,{password,emailVerified:true});
