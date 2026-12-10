@@ -23,6 +23,9 @@ const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
+// Line edits retain a request body capped at 16 KB. PostgreSQL can expand each
+// exponent-form number into hundreds of decimal characters before transmission.
+const expandedEditRowBytes=1024*1024;
 const activeBackupOwners=new Map<string,string>();
 
 function backupTooLarge(){
@@ -108,7 +111,8 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
     if(row===null){
      const {rows:[large]}=await read<{row:RecoveryRow|null}>(`SELECT
        CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $3 THEN to_jsonb(t) END AS row
-       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,remainingRowBytes()]);
+       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,
+       table==='expense_line_edits'?Math.max(remainingRowBytes(),expandedEditRowBytes):remainingRowBytes()]);
      row=large?.row??null;
      if(row===null)throw backupTooLarge();
     }

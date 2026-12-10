@@ -653,6 +653,33 @@ test('three 9.9 MB receipts are backed up once each and restore under the size l
  for(let i=0;i<3;i++){const viewNow=await add(id,{amount:`${i+1}.00`}),line=viewNow.lines.at(-1)!,source=await sharp(fixture).resize(321+i).jpeg({quality:80}).toBuffer(),large=Buffer.concat([source,Buffer.alloc(9_900_000-source.length)]);const receipt=await result(await uploadBytes(id,line.id,large,'image/jpeg',`large-${i}.jpg`),201);receiptIds.push(receipt.id);}
  const started=performance.now(),backupResponse=await backupGET(request('/api/recovery','admin')),backupBytes=Buffer.from(await backupResponse.arrayBuffer()),backup=JSON.parse(backupBytes.toString('utf8')) as {bytes:{id:string;base64:string}[];tables:{receipts:Record<string,unknown>[]};signature:string};assert.equal(backupResponse.status,200);for(const receiptId of receiptIds){const byteRows=backup.bytes.filter(r=>r.id===receiptId);assert.equal(byteRows.length,1);assert.equal(backup.tables.receipts.some(r=>r.id===receiptId&&'original_base64'in r),false);assert.equal(backupBytes.toString('utf8').split(byteRows[0].base64).length-1,1);}
  const backedUp=performance.now(),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));console.log(`Large receipt backup+restore: ${backupBytes.length} bytes, ${(performance.now()-started).toFixed(0)} ms total; backup ${(backedUp-started).toFixed(0)} ms`);
+
+ const editReport=await create(),numbers=Array.from({length:1400},()=>1e-260);
+ const edit=await add(editReport,{fixtureNumbers:numbers});
+ const editLine=edit.lines[0].id;
+ const {rows:[expanded]}=await query<{bytes:number}>(`SELECT octet_length("values"::text) AS bytes
+   FROM expense_line_edits WHERE line_id=$1`,[editLine]);
+ assert.ok(expanded.bytes>300*1024,'PostgreSQL expands the exponent-form values');
+ const cap=64*1024*1024;
+ let padding=Math.floor((cap-backupBytes.length-64*1024)*3/4);
+ for(let count=0;padding>0;count++){
+  const row=await add(editReport,{amount:`${count+1}.00`}),line=row.lines.at(-1)!;
+  const source=await sharp(fixture).resize(290+count).jpeg().toBuffer();
+  const size=Math.min(9_900_000,padding);
+  if(size<source.length)break;
+  await result(await uploadBytes(editReport,line.id,Buffer.concat([source,Buffer.alloc(size-source.length)]),'image/jpeg',`padding-${count}.jpg`),201);
+  padding-=size;
+ }
+ const nearCapResponse=await backupGET(request('/api/recovery','admin'));
+ if(nearCapResponse.status!==200)assert.fail(await nearCapResponse.text());
+ const nearCapBytes=Buffer.from(await nearCapResponse.arrayBuffer());
+ assert.ok(nearCapBytes.length<cap&&cap-nearCapBytes.length<128*1024);
+ const nearCap=JSON.parse(nearCapBytes.toString('utf8'));
+ const nearCapRestore=await result(await restorePOST(request('/api/recovery','admin',nearCap)));
+ const {rows:[restoredEdit]}=await query<{numbers:number[]}>(`SELECT "values"->'fixtureNumbers' AS numbers
+   FROM expense_line_edits WHERE company_id=$1 AND "values"?'fixtureNumbers'`,[nearCapRestore.companyId]);
+ assert.deepEqual(restoredEdit.numbers,numbers);
+
  const revisionId=randomUUID();
  await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,created_by,snapshot,sha256)
    VALUES($1,$2,$3,1,$4,jsonb_build_object('fixture',repeat('f',$5::integer)),repeat('a',64))`,
