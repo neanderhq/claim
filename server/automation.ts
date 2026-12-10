@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
 import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
-import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
+import { queueEmail, seal, sealRequest, unseal, unsealRequest, type Message } from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
@@ -29,6 +29,8 @@ const reminderRecipients = `
 `;
 const reminderDateChanged = 'Report due date changed before this reminder was sent';
 const reminderSubject = 'Claim report due date reminder · ';
+const reminderText = (title:string, dueDate:string, reportId:string) =>
+  `The due date for your Claim report “${title}” is ${dueDate}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(reportId)}`;
 const reminderDays = `CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1
   WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END`;
 // A legacy message has no revision in its key. Timestamps cannot identify
@@ -467,13 +469,16 @@ async function queueDueReminders(max:number) {
     // Legacy transaction timestamps can precede the revision they observed.
     const unsentLegacyJob=`(j.managed_phase IS NOT DISTINCT FROM 'prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
       AND j.provider_id IS NULL AND j.status IN ('pending','retry','failed','cancelled','disabled','not_configured')`;
-    const requeued=await client.query(`
-      WITH restored AS (
-        SELECT j.id FROM delivery_jobs j
+    const restored=await client.query<{
+      id:string;payload:string;title:string;report_id:string;due_date:string;
+      event_key:string;company_name:string;managed_phase:Phase|null;
+    }>(`
+        SELECT j.id,j.payload,j.event_key,j.managed_phase,c.name AS company_name,r.title,r.id AS report_id,r.due_date::text
+        FROM delivery_jobs j
         JOIN expense_reports r ON r.company_id=j.company_id AND r.id::text=split_part(j.event_key,':',2)
         JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
         WHERE j.status='cancelled' AND j.last_error=$1 AND j.attempts<5
-          AND (j.managed_phase='prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
+          AND j.provider_id IS NULL AND (j.managed_phase='prepared' OR (j.managed_phase IS NULL AND j.attempts=0))
           AND r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date<=current_date+7
           AND j.event_key LIKE 'report-due:' || r.id::text || ':' || r.due_date::text || ':' || (${reminderDays})::text || ':%'
           AND (
@@ -481,13 +486,25 @@ async function queueDueReminders(max:number) {
             OR (split_part(j.event_key,':',5)!~'^r[1-9][0-9]{0,8}$' AND ${legacyFirstRevisionAt('j.created_at')})
           )
         ORDER BY r.due_date,j.id LIMIT $2 FOR UPDATE OF j SKIP LOCKED
-      )
-      UPDATE delivery_jobs SET status='pending',next_at=now(),last_error=NULL
-      FROM restored WHERE delivery_jobs.id=restored.id
     `,[reminderDateChanged,max]);
+    let queued=0;
+    for(const job of restored.rows){
+      let message:Message;
+      try { message=unseal(job.payload); }
+      catch { continue; }
+      const updated={...message,text:reminderText(job.title,job.due_date,job.report_id)};
+      const prepared=job.managed_phase==='prepared' ? sealRequest(JSON.stringify({
+        to:[updated.to],subject:updated.subject,
+        ...renderEmail({...updated,kind:emailKindForEvent(updated,job.event_key),company:job.company_name}),
+      })) : null;
+      await client.query(`UPDATE delivery_jobs
+        SET status='pending',next_at=now(),last_error=NULL,payload=$2,managed_request=$3
+        WHERE id=$1`,[job.id,seal(updated),prepared]);
+      queued++;
+    }
     const reports=(await client.query(`
       SELECT r.id,r.company_id,r.revision,r.title,r.due_date::text,${reminderDays} AS threshold_days,
-        r.due_date-current_date AS days_until, d.report_revision=0 AS legacy
+        d.report_revision=0 AS legacy
       FROM expense_reports r
       JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
       LEFT JOIN report_due_reminders d ON d.company_id=r.company_id AND d.report_id=r.id
@@ -497,9 +514,8 @@ async function queueDueReminders(max:number) {
           OR (d.report_revision=0 AND EXISTS (SELECT 1 FROM report_revisions rev
             WHERE rev.company_id=r.company_id AND rev.report_id=r.id AND rev.revision=r.revision)))
       ORDER BY r.due_date,r.id LIMIT $1`,[max])).rows;
-    let queued=requeued.rowCount??0;
     for(const report of reports){
-      const days=Number(report.days_until),threshold=Number(report.threshold_days);
+      const threshold=Number(report.threshold_days);
       const prefix=`report-due:${report.id}:${report.due_date}:${threshold}:`;
       const kept=new Set<string>();
       if(report.legacy){
@@ -535,11 +551,10 @@ async function queueDueReminders(max:number) {
         WHERE report_due_reminders.report_revision<EXCLUDED.report_revision RETURNING report_id`,[report.company_id,report.id,report.due_date,threshold,report.revision]);
       if(!inserted.rowCount)continue;
       const recipients=(await client.query(`SELECT DISTINCT m.id,u.email ${reminderRecipients}`,[report.company_id,report.id])).rows;
-      const label=days<0?`${Math.abs(days)} days overdue`:days===0?'due today':`due in ${days} days`;
       for(const recipient of recipients){
         const email=String(recipient.email);
         if(kept.has(email.toLowerCase()))continue;
-        await queueEmail({report:{id:report.id,recipientId:recipient.id},to:email,subject:reminderSubject+report.title,text:`Your Claim report “${report.title}” is ${label}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`${prefix}r${report.revision}:${email}`,client,report.company_id);
+        await queueEmail({report:{id:report.id,recipientId:recipient.id},to:email,subject:reminderSubject+report.title,text:reminderText(report.title,report.due_date,report.id)},`${prefix}r${report.revision}:${email}`,client,report.company_id);
         queued++;
       }
     }

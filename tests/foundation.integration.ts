@@ -1349,14 +1349,14 @@ for(const legacy of [false,true]) {
     const company=await createCompany(cookie,'Restored reminder fixture');
     const owner=(await snapshot(cookie,company)).people[0].id;
     const report=randomUUID();
-    const date=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+    const date=(await query<{day:string}>('SELECT (current_date+4)::text AS day')).rows[0].day;
     await query(`
       INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision,due_date)
       VALUES($1,$2,$3,'Restored reminder','EUR','submitted',1,$4)
     `,[report,company,owner,date]);
     await clearOutbox();
-    const taggedEvent=`report-due:${report}:${date}:0:r1:${email}`;
-    const event=legacy?`report-due:${report}:${date}:0:${email}`:taggedEvent;
+    const taggedEvent=`report-due:${report}:${date}:7:r1:${email}`;
+    const event=legacy?`report-due:${report}:${date}:7:${email}`:taggedEvent;
     if(legacy){
       const {rows:[{user_id}]}=await query<{user_id:string}>('SELECT user_id FROM memberships WHERE id=$1',[owner]);
       await query(`INSERT INTO report_revisions (id,company_id,report_id,revision,snapshot,sha256,created_by)
@@ -1373,12 +1373,17 @@ for(const legacy of [false,true]) {
       if(legacy)await query('UPDATE delivery_jobs SET event_key=$2 WHERE event_key=$1',[taggedEvent,event]);
       const reminder=await state(event);
       assert.equal(reminder.status,'pending');
+      const {payload}=(await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE id=$1',[reminder.id])).rows[0];
+      const message=unseal(payload);
+      assert.ok(message.text.includes(date));
+      await query('UPDATE delivery_jobs SET payload=$2 WHERE id=$1',[reminder.id,seal({...message,
+        text:'Your Claim report “Restored reminder” is due in 7 days.'})]);
       if(legacy){
         await changeDate('2099-01-15');
         await runJobs();
       } else {
         const prepared=sealRequest(JSON.stringify({to:[email],subject:'Restored reminder fixture',
-          text:'Fictional reminder',html:'<p>Fictional reminder</p>'}));
+          text:'Your Claim report is due in 7 days.',html:'<p>Your Claim report is due in 7 days.</p>'}));
         await query("UPDATE delivery_jobs SET attempts=4,managed_phase='prepared',managed_request=$2 WHERE id=$1",
           [reminder.id,prepared]);
         let processing:ReturnType<typeof runJobs>|undefined;
@@ -1401,7 +1406,12 @@ for(const legacy of [false,true]) {
       await runTick();
       await runTick();
       assert.equal((await state(event)).attempts,legacy?1:5);
-      assert.equal(aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id).length,1);
+      const sent=aws.emailRequests.filter(({key})=>key==='claim-'+reminder.id);
+      assert.equal(sent.length,1);
+      const wire=JSON.parse(sent[0].body);
+      assert.ok(wire.text.includes(date));
+      assert.ok(wire.html.includes(date));
+      assert.doesNotMatch(wire.text,/due in 7 days/);
       if(legacy)assert.equal(await state(taggedEvent),undefined);
     });
   });
