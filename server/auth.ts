@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import type { PoolClient } from 'pg';
-import { getPasswordMutationPool, query } from '../db/client';
+import { getPasswordMutationPool, getPasswordSignInPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail, unseal } from './email';
@@ -34,9 +34,8 @@ async function reservePasswordMutation(client:PoolClient,email:string) {
   if(!reservation.locked)throw new HttpError(409,'Your account credentials are already being updated. Try again shortly.');
 }
 
-async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>) {
-  // Hold only the dedicated identity connection while the remote password write finishes.
-  const client=await getPasswordMutationPool().connect();
+async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Promise<T>,pool=getPasswordMutationPool()) {
+  const client=await pool.connect();
   try {
     await client.query('BEGIN');
     await reservePasswordMutation(client,email);
@@ -288,7 +287,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
     const emailQueued=await transaction(async client=>{
-      await lockIdentity(client,email);
+      await lockIdentity(client,email,false);
       if((await profile(email,client))?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       const enrollmentPrefix=lane.prefix;
       const recent=await client.query<{payload:string}>(`
@@ -409,7 +408,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         }
       }
       return openSession(client,p,request);
-    }));
+    },getPasswordSignInPool()));
   }
   if(action==='request-password-reset') {
     redirectPath(body.redirectTo,'/reset-password');

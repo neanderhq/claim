@@ -133,7 +133,14 @@ test('empty-install migrations, real authentication, company administration and 
   assert.ok(token);
   const stored=(await query('SELECT token_hash FROM invitations WHERE email=$1',[employeeEmail])).rows[0].token_hash;
   assert.equal(stored,createHash('sha256').update(token).digest('hex'));assert.notEqual(stored,token);
-  assert.equal((await accept(request('/api/invitations/accept',{token},otherCookie))).status,400); // verified wrong email
+  await transaction(async client=>{
+    await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[companyA]);
+    const wrongEmail=await Promise.race([
+      accept(request('/api/invitations/accept',{token},otherCookie)),
+      delay(1000,undefined,{ref:false}).then(()=>assert.fail('Wrong-email invitation waited for the workspace lock')),
+    ]);
+    assert.equal(wrongEmail.status,400);
+  });
   assert.equal((await accept(request('/api/invitations/accept',{token},employeeCookie))).status,200);
   assert.equal((await me(request('/api/me',undefined,employeeCookie))).status,200);
   assert.equal((await (await auth('get-session',undefined,employeeCookie)).json()).user.emailVerified,true);
@@ -247,11 +254,45 @@ test('a pending mailbox enrollment leaves workspace reads and independent sign-i
     WHERE u.email=$1 AND a.provider_id='neander-identity'`,[email]);
   assert.equal(links.rowCount,1);
 });
+test('a login wait leaves shared reads and password recovery available',async()=>{
+  await query('DELETE FROM request_limits');
+  const logins=['held-login-one@example.test','held-login-two@example.test'];
+  for(const email of logins)await signup(email);
+  const recoveryEmail='recovery-during-login-wait@example.test';
+  const cookie=await signup(recoveryEmail);
+  assert.equal((await auth('request-password-reset',{email:recoveryEmail})).status,200);
+  const reset=new URL((await queued(recoveryEmail,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+  const pending:Promise<Response>[]=[];
+  try {
+    await transaction(async client=>{
+      for(const email of logins)await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity'),hashtext($1))",[email]);
+      pending.push(...logins.map(email=>auth('sign-in/email',{email,password})));
+      let waiting=0;
+      for(let attempt=0;attempt<100&&waiting<2;attempt++){
+        const {rows:[row]}=await client.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
+          WHERE locktype='advisory' AND NOT granted AND classid=hashtext('claim-identity')::oid
+            AND objid IN (hashtext($1)::oid,hashtext($2)::oid)`,logins);
+        waiting=row.waiting;
+        if(waiting<2)await delay(10);
+      }
+      assert.equal(waiting,2);
+      const deadline=delay(1400,undefined,{ref:false}).then(()=>assert.fail('Independent work waited for the login transactions'));
+      const signup=await Promise.race([auth('sign-up/email',{email:logins[0]}),deadline]);
+      assert.equal(signup.status,409);
+      assert.equal((await Promise.race([me(request('/api/me',undefined,cookie)),deadline])).status,200);
+      assert.equal((await Promise.race([auth('reset-password',{token:reset,newPassword:randomUUID()}),deadline])).status,200);
+    });
+  } finally {
+    await Promise.allSettled(pending);
+  }
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[200,200]);
+});
+
 function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie='',interruptBeforeProvider=false) {
   const program=`
     import {readFileSync} from 'node:fs';
     import {POST} from './app/api/auth/[...all]/route.ts';
-    import {getPool,getPasswordMutationPool} from './db/client.ts';
+    import {getPool,getPasswordMutationPool,getPasswordSignInPool} from './db/client.ts';
     import {tenantAuth} from './server/managed-auth.ts';
     const {action,body,cookie,interruptBeforeProvider}=JSON.parse(readFileSync(0,'utf8'));
     if(interruptBeforeProvider)tenantAuth().getUserByEmail=async ()=>{
@@ -263,7 +304,7 @@ function authInSeparateProcess(action:string,body:Record<string,unknown>,cookie=
       method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body),
     }));
     process.stdout.write(String(response.status));
-    await Promise.all([getPool().end(),getPasswordMutationPool().end()]);
+    await Promise.all([getPool().end(),getPasswordMutationPool().end(),getPasswordSignInPool().end()]);
   `;
   return new Promise<number|'interrupted'>((resolve,reject)=>{
     const child=spawn(process.execPath,['--import','tsx','--input-type=module','-e',program],{
