@@ -313,9 +313,30 @@ export async function runTick() {
   return {...delivery,...due,...ocr};
 }
 
+async function classifyLegacyAccountMail() {
+  await transaction(async client => {
+    const {rows} = await client.query<{id:string;event_key:string;payload:string}>(`
+      SELECT id,event_key,payload FROM delivery_jobs
+      WHERE company_id IS NULL AND event_key~'^[0-9a-f]{64}$' AND payload<>''
+        AND created_at>now()-interval '1 hour'
+        AND status IN ('pending','retry','not_configured','disabled')
+      ORDER BY created_at,id LIMIT 250 FOR UPDATE SKIP LOCKED
+    `);
+    for (const job of rows) {
+      let identifier;
+      try { identifier=unseal(job.payload).resetIdentifier; }
+      catch { /* Leave unreadable data for the usual worker failure handling. */ }
+      const key=identifier&&/^[A-Za-z0-9_-]{43}$/.test(identifier) ? 'reset:'+identifier : 'legacy:'+job.event_key;
+      // The gateway uses the job ID, so a replay continues with the same idempotency key and payload.
+      await client.query('UPDATE delivery_jobs SET event_key=$2 WHERE id=$1',[job.id,key]);
+    }
+  });
+}
+
 export async function runManagedTick() {
   // Independent bounded batches fit within the function callback window.
   // Database claims and leases deduplicate work across overlapping invocations.
+  await classifyLegacyAccountMail();
   const [,due,ocr,...delivery]=await Promise.all([
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     runJobs(undefined,2,'account-receipt'),

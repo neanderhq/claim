@@ -380,6 +380,9 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       assert.equal(initialRequest.key,'claim-'+retry.id);
       assert.equal(initialRequest.status,503);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '4 minutes' WHERE id=$1 AND status='retry'",[retry.id]);
+      const { templateOrigin: _templateOrigin, ...legacyMessage } = reset;
+      const legacyKey=createHash('sha256').update(JSON.stringify(legacyMessage)).digest('hex');
+      await query('UPDATE delivery_jobs SET event_key=$2 WHERE id=$1',[retry.id,legacyKey]);
 
       assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
       const expiredReset=await queued(message.to,'Reset');
@@ -415,6 +418,7 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       assert.ok(aws.receiptReads.includes(receiptKey));
       const replay=aws.emailRequests.slice(1).find(({key})=>key===initialRequest.key);
       assert.equal(replay?.body,initialRequest.body);
+      assert.equal((await state('reset:'+reset.resetIdentifier)).id,retry.id);
       assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expiredResetJob.id));
       assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expired.id));
       assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='pending'",[verificationJobs])).rowCount);

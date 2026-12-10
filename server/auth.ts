@@ -89,7 +89,7 @@ async function issueLink(client:PoolClient,p:Profile,kind:'verify-email'|'reset-
   target.searchParams.set('token',token);
   if(kind==='verify-email')target.searchParams.set('callbackURL',callback);
   await client.query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',[randomUUID(),identifier,p.id,expiry]);
-  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},undefined,client);
+  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},'verification:'+identifier,client);
   else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},'reset:'+identifier,client);
 }
 async function resolveLink(client:PoolClient,kind:string,token:unknown):Promise<Profile> {
