@@ -138,7 +138,25 @@ export async function authGet(request:Request) {
   return Response.json(rows.map(r=>({id:r.id,token:r.id,userAgent:r.user_agent,createdAt:r.created_at,expiresAt:r.expires_at})));
 }
 
-export async function authPost(request:Request,action:string,body:Record<string,unknown>) {
+const authPostLimits = {
+  'sign-in/email': 5,
+  'sign-up/email': 5,
+  'request-password-reset': 3,
+  'reset-password': 40,
+  'send-verification-email': 40,
+  'sign-out': 40,
+  'revoke-session': 40,
+  'change-password': 40,
+};
+type AuthPostAction = keyof typeof authPostLimits;
+
+export function resolveAuthPostAction(action: string) {
+  if (!Object.prototype.hasOwnProperty.call(authPostLimits, action)) return;
+  const id = action as AuthPostAction;
+  return { id, limit: authPostLimits[id] };
+}
+
+export async function authPost(request:Request,action:AuthPostAction,body:Record<string,unknown>) {
   if(action==='sign-up/email'||action==='sign-in/email') {
     const email=validEmail(body.email);
     const password=action==='sign-up/email'?validPassword(body.password):typeof body.password==='string'?body.password:'';
@@ -264,5 +282,7 @@ export async function authPost(request:Request,action:string,body:Record<string,
     });
     return Response.json({success:true});
   }
+  // Every registered POST action must return through a handler above.
+  void (action satisfies never);
   throw new HttpError(404,'Unknown account action.');
 }
