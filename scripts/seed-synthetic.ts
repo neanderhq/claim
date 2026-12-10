@@ -6,7 +6,7 @@ import { query, getPool } from '../db/client';
 import { POST as claimsPOST, GET as claimsGET } from '../app/api/claims/route';
 import { POST as receiptPOST } from '../app/api/claims/[reportId]/receipts/route';
 import { POST as exportPOST } from '../app/api/export/route';
-import { POST as authPOST } from '../app/api/auth/[...all]/route';
+import { completeSyntheticSignup } from './synthetic-signup';
 
 const origin='http://127.0.0.1:3000';
 type ActorSeed={id:string;userId:string;cookie:string;company:string;role:string};
@@ -28,7 +28,7 @@ export async function seedSyntheticCompany(){
  for(let i=0;i<roles.length;i++){
   const role=roles[i],memberId=randomUUID(),email=`synthetic-${suffix}-${String(i).padStart(3,'0')}@example.test`,name=`Synthetic Person ${String(i+1).padStart(3,'0')}`;
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const signup=await authPOST(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email,name,password:'Synthetic-claims-password-123'})}));
+  const signup=await completeSyntheticSignup(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email,name,password:'Synthetic-claims-password-123'})}));
   const signupBody=await responseJson(signup),userId=String((signupBody.user as JsonObject).id),cookie=signup.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');if(!cookie)throw new Error('Synthetic signup did not return an authenticated session.');
   await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[memberId,company,userId,role]);
   actors.push({id:memberId,userId,cookie,company,role});

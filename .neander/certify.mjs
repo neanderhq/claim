@@ -58,16 +58,21 @@ async function mailbox(path) {
   return response.json();
 }
 
-async function waitForMail(subject, link, timeout = 180_000) {
+async function waitForEnrollment(timeout = 180_000) {
   const inspected = new Set();
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     for (const listed of (await mailbox('/messages'))['hydra:member']) {
-      if (inspected.has(listed.id) || !subject.test(listed.subject)) continue;
-      const message = await mailbox(`/messages/${encodeURIComponent(listed.id)}`);
-      const content = [message.text, ...(message.html || [])].join('\n');
-      if (message.to.some(item => item.address === inbox) && content.includes(origin.origin + link)) return message.id;
+      if (inspected.has(listed.id) || !/^Verify your email.*Claim$/.test(listed.subject)) continue;
       inspected.add(listed.id);
+      const message = await mailbox(`/messages/${encodeURIComponent(listed.id)}`);
+      if (!message.to.some(item => item.address === inbox)) continue;
+      for (const link of message.text?.match(/https:\/\/[^\s<>]+/g) ?? []) {
+        const target = URL.parse(link);
+        if (target?.origin !== origin.origin || target.pathname !== '/sign-up') continue;
+        const token = target.searchParams.get('token');
+        if (token && /^[A-Za-z0-9_-]{43}$/.test(token)) return { id: message.id, token };
+      }
     }
     await pause(3_000);
   }
@@ -83,22 +88,25 @@ assert.ok(setupKey, 'Require the disposable company setup credential');
 const credentials = { email: inbox, password: `Claim-${randomUUID()}` };
 const name = 'Fictional Claim expense team';
 await app('/api/me', { status: 401 });
-const signup = { method: 'POST', body: { ...credentials, name: 'Fictional expense reviewer' } };
-let signedIn = await app('/api/auth/sign-up/email', { ...signup, status: [200, 404] });
-if (signedIn.status === 404) {
+const signup = { method: 'POST', body: { email: inbox } };
+let acknowledgement = await app('/api/auth/sign-up/email', { ...signup, status: [200, 404] });
+if (acknowledgement.status === 404) {
   await pause(1_000);
-  signedIn = await app('/api/auth/sign-up/email', { ...signup, status: [200, 409] });
-  if (signedIn.status === 409) {
-    // Claim rejects a second signup for the same address. Prove possession
-    // of the generated password before accepting a prior signup.
-    signedIn = await app('/api/auth/sign-in/email', { method: 'POST', body: credentials });
-  }
+  acknowledgement = await app('/api/auth/sign-up/email', signup);
 }
-cookie = session(signedIn);
+assert.equal(acknowledgement.headers.has('set-cookie'), false, 'Signup requires mailbox proof before opening a session');
+await app('/api/me', { status: 401 });
+
+const { id: messageId, token } = await waitForEnrollment();
+cookie = session(await app('/api/auth/complete-sign-up', {
+  method: 'POST', body: { ...credentials, token, name: 'Fictional expense reviewer' },
+}));
 
 let companyId;
-let messageId;
 try {
+  const verified = await (await app('/api/me')).json();
+  assert.equal(verified.user.emailVerified, true);
+  assert.equal(verified.user.email, inbox);
   const company = await (await app('/api/setup', {
     status: 201, method: 'POST', body: { setupKey, name, currency: 'USD', receiptThresholdMinor: '1000' },
   })).json();
@@ -109,15 +117,6 @@ try {
   assert.equal(settings.company.name, name);
   assert.equal(settings.company.currency, 'USD');
 
-  messageId = await waitForMail(/^Verify your email.*Claim$/, '/api/auth/verify-email?');
-  const message = await mailbox(`/messages/${encodeURIComponent(messageId)}`);
-  const found = message.text?.match(/https:\/\/[^\s<>]+/g)?.find(link => {
-    const target = new URL(link);
-    return target.origin === origin.origin && target.pathname === '/api/auth/verify-email';
-  });
-  assert.ok(found, 'Claim sends a verification link on the deployment origin');
-  const verification = await fetch(found, { redirect: 'manual', signal: AbortSignal.timeout(20_000) });
-  assert.equal(verification.status, 302, 'Claim consumes its verification link');
   const loaded = await (await app('/api/me')).json();
   assert.equal(loaded.user.emailVerified, true);
   assert.ok(loaded.companies.some(item => item.company_id === companyId && item.role === 'admin'));
