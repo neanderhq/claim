@@ -236,18 +236,40 @@ async function queueDueReminders(max:number) {
     return {queued};
   });
 }
+async function pruneRequestLimits() {
+  try {
+    await transaction(async client => {
+      await client.query("SET LOCAL statement_timeout = '1s'");
+      // Each minute can admit up to 3,200 new authentication recipient buckets.
+      await client.query(`
+        WITH expired AS (
+          SELECT key FROM request_limits
+          WHERE expires_at < now()
+          LIMIT 4096 FOR UPDATE SKIP LOCKED
+        )
+        DELETE FROM request_limits AS limits USING expired
+        WHERE limits.key = expired.key
+      `);
+    });
+  } catch {
+    console.warn('Could not prune expired request limits.');
+  }
+}
+
 export async function runTick() {
+  const cleanup=pruneRequestLimits();
   const delivery=await runJobs();
   const due=await queueDueReminders(200);
   const ocr=await runOcrJobs();
+  await cleanup;
   return {...delivery,...due,...ocr};
 }
 
 export async function runManagedTick() {
   // Independent bounded batches fit within the function callback window.
   // Database claims and leases deduplicate work across overlapping invocations.
-  const [due,ocr,...delivery]=await Promise.all([
-    queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
+  const [,due,ocr,...delivery]=await Promise.all([
+    pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     ...Array.from({length:4},()=>runJobs(undefined,2)),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
