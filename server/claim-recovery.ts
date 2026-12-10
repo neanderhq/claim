@@ -81,6 +81,9 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
     FROM export_batches WHERE company_id=$1) AS bytes`,tenant);
  const signatureBytes=Buffer.byteLength(',"signature":""}')+64;
  let projectedBytes=Number(projection.rows[0].bytes)+signatureBytes;
+ // PostgreSQL adds separator spaces to its JSON text. Limit each fetched row
+ // independently and apply the download budget to the actual encoded bytes.
+ const rowReadLimit=2*backupBudget;
  const chunks:string[]=[];
  function append(chunk:string){
   projectedBytes+=Buffer.byteLength(chunk);
@@ -90,7 +93,7 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  append('{"format":"claim-company-backup-v1"');
  const {rows:[companyResult]}=await read<{row:RecoveryRow|null}>(`SELECT
    CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $2 THEN to_jsonb(t) END AS row
-   FROM companies t WHERE id=$1`,[a.company_id,backupBudget-projectedBytes]);
+   FROM companies t WHERE id=$1`,[a.company_id,rowReadLimit]);
  if(!companyResult)throw new HttpError(404,'Current company no longer exists.');
  const company=companyResult.row;
  if(company===null)throw backupTooLarge();
@@ -109,12 +112,9 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
   const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';
   append(`${tableIndex?',':''}"${table}":[`);
   const order=table==='receipts'?'ORDER BY t.id ':'';
-  const rowOverhead=table==='export_batches'?1+Buffer.byteLength(csvField+pdfField+'"'):1;
-  // The cursor sends no payload once this table exceeds the remaining metadata budget.
   await read(`DECLARE backup_rows NO SCROLL CURSOR FOR SELECT
-    CASE WHEN sum(octet_length(convert_to(to_jsonb(t)::text,'UTF8'))::bigint + $3)
-      OVER (${order}ROWS UNBOUNDED PRECEDING) <= $2 THEN to_jsonb(t) END AS row
-    FROM (SELECT ${columns} FROM "${table}" WHERE ${where}) t ${order}`,[a.company_id,backupBudget-projectedBytes,rowOverhead]);
+    CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $2 THEN to_jsonb(t) END AS row
+    FROM (SELECT ${columns} FROM "${table}" WHERE ${where}) t ${order}`,[a.company_id,rowReadLimit]);
   let first=true;
   while(true){
    const {rows:[result]}=await read<{row:RecoveryRow|null}>('FETCH FORWARD 1 FROM backup_rows');

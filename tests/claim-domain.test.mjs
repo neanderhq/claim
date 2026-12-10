@@ -83,15 +83,15 @@ test('backup rejects oversized metadata without fetching its payload or binary f
       if (sql.includes('FROM companies')) {
         assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$2 THEN to_jsonb\(t\) END AS row/);
         assert.equal(params[0], recoveryActor.company_id);
-        assert.ok(params[1] > 0 && params[1] < 1024);
+        assert.equal(params[1], 2 * budget);
         return { rows: [{ row: company }] };
       }
       if (sql.startsWith('DECLARE backup_rows')) {
         cursorTable = sql.match(/FROM "([a-z_]+)" WHERE/)[1];
-        assert.match(sql, /CASE WHEN sum\(octet_length\(/);
-        assert.match(sql, /OVER \(.*ROWS UNBOUNDED PRECEDING\) <= \$2 THEN to_jsonb\(t\) END AS row/);
+        assert.match(sql, /CASE WHEN octet_length\(.*\) <= \$2 THEN to_jsonb\(t\) END AS row/);
+        assert.doesNotMatch(sql, /ROWS UNBOUNDED PRECEDING/);
         assert.equal(params[0], recoveryActor.company_id);
-        assert.ok(params[1] > 0 && params[1] < 1024);
+        assert.equal(params[1], 2 * budget);
         return {};
       }
       assert.equal(sql, 'FETCH FORWARD 1 FROM backup_rows');
