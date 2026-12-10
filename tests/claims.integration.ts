@@ -176,6 +176,43 @@ test('another app process shares backup limits and admits an unrelated company',
  }
 });
 
+test('cancelling after a reservation commit releases its slot without the commit acknowledgement',async context=>{
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const controller=new AbortController();
+ const committed=Promise.withResolvers<void>(),acknowledge=Promise.withResolvers<void>();
+ let holdNext=true;
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length||!holdNext)return Reflect.apply(connect,undefined,args);
+  holdNext=false;
+  return connect().then(client=>{
+   const query=client.query.bind(client);
+   context.mock.method(client,'query',async (statement:unknown,...args:unknown[])=>{
+    const response=await Reflect.apply(query,undefined,[statement,...args]);
+    if(statement==='COMMIT'){
+     committed.resolve();
+     await acknowledge.promise;
+    }
+    return response;
+   });
+   return client;
+  });
+ });
+ const cancelled=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+ try{
+  await Promise.race([committed.promise,cancelled.then(()=>assert.fail('Expected the lease COMMIT to remain unacknowledged'))]);
+  controller.abort();
+  await result(await cancelled,408);
+  const next=await backupGET(request('/api/recovery','adminPeer'));
+  assert.equal(next.status,200);
+  await next.body?.cancel();
+ }finally{
+  intercepted.mock.restore();
+  controller.abort();
+  acknowledge.resolve();
+  await Promise.allSettled([cancelled]);
+ }
+});
+
 test('continued reads cannot extend the deadline for a backup download',async context=>{
  const third=randomUUID();
  await query("INSERT INTO companies(id,name,currency) VALUES($1,'Download deadline fixture','EUR')",[third]);

@@ -22,6 +22,7 @@ const backupDownloadMs=120_000;
 const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupLeaseMs=backupStagingMs+backupDownloadMs+backupStatementMs;
+const backupAdmissionLock="SELECT pg_advisory_xact_lock(hashtext('claim-backup-admission'))";
 const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
 const maxReceiptBatchBytes=10_000_000;
@@ -267,7 +268,7 @@ async function reserveBackup(id:string,a:Actor,signal:AbortSignal) {
   // All instances share this transaction lock. The lease survives the staging
   // commit and needs no database connection while the client reads the download.
   await c.query("SET LOCAL statement_timeout = '2s'");
-  await c.query("SELECT pg_advisory_xact_lock(hashtext('claim-backup-admission'))");
+  await c.query(backupAdmissionLock);
   await c.query('DELETE FROM backup_leases WHERE expires_at<=now()');
   const lease=await c.query(`
    INSERT INTO backup_leases (id,company_id,user_id,expires_at)
@@ -279,9 +280,14 @@ async function reserveBackup(id:string,a:Actor,signal:AbortSignal) {
  },signal);
 }
 
-async function releaseBackup(id:string) {
+async function releaseBackup(id:string,uncertainReservation=false) {
  try {
-  await transaction(c=>c.query('DELETE FROM backup_leases WHERE id=$1',[id]),AbortSignal.timeout(2_000));
+  await transaction(async c=>{
+   // A cancelled COMMIT can still have written the lease. Take the same lock
+   // before deleting so cleanup cannot race the reservation that created it.
+   if(uncertainReservation)await c.query(backupAdmissionLock);
+   await c.query('DELETE FROM backup_leases WHERE id=$1',[id]);
+  },AbortSignal.timeout(uncertainReservation?5_000:2_000));
  } catch {
   // An instance crash or database outage is recovered by the lease expiry.
  }
@@ -294,9 +300,11 @@ export async function backupCompany(request:Request){
  const deadline=AbortSignal.timeout(backupStagingMs);
  const stagingSignal=AbortSignal.any([request.signal,deadline]);
  let reserved=false;
+ let reservationSettled=false;
  let cancelledDuringCollection=false;
  try{
   reserved=await reserveBackup(leaseId,a,stagingSignal);
+  reservationSettled=true;
   if(!reserved)throw new HttpError(503,'Company backups are busy. Try again shortly.');
   const chunks=await transaction(c=>stageCompanyBackup(c,a,stagingSignal,()=>{cancelledDuringCollection=true;}),stagingSignal);
   const body=streamCompanyBackup(chunks,request.signal,release);
@@ -305,7 +313,7 @@ export async function backupCompany(request:Request){
   if(cancelledDuringCollection){
    // Let this transaction's statement expire without sending a process-ID cancellation.
    setTimeout(release,backupStatementMs).unref();
-  }else if(reserved)await release();
+  }else if(reserved||!reservationSettled)await releaseBackup(leaseId,!reservationSettled);
   if(request.signal.aborted)throw new HttpError(408,'The backup request was cancelled.');
   if(error instanceof BackupCheckoutUnavailable)throw new HttpError(503,'Company backups are busy. Try again shortly.');
   if(deadline.aborted||(error as {code?:string})?.code==='57014')throw new HttpError(503,'Backup preparation timed out. Try again shortly.');
