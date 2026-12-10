@@ -92,7 +92,34 @@ test('empty expense removal is soft and removed evidence stays stored but out of
  await mutate({action:'remove_line',reportId:id,version:(await view(id)).report.version,lineId:removedLine});
  assert.equal((await downloadReceipt()).status,404);
  assert.equal((await view(id)).lines.length,0);assert.equal((await view(id)).receipts.length,0);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);await result(await uploadBytes(id,removedLine,image,'image/png','removed-after-removal.png'),404);await mutate({action:'submit',reportId:id,version:(await view(id)).report.version},'owner',409);
- const valid=await add(id,{amount:'2.00'});await mutate({action:'submit',reportId:id,version:valid.report.version});const revision=(await query<{snapshot:{lines:Array<{id:string}>}}>('SELECT snapshot FROM report_revisions WHERE report_id=$1',[id])).rows[0].snapshot;assert.equal(revision.lines.length,1);assert.equal(revision.lines[0].id,valid.lines[0].id);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);
+ const valid=await add(id,{amount:'2.00'});
+ const frozenBytes=await sharp(image).resize(134).png().toBuffer();
+ const frozenReceipt=await result(await uploadBytes(id,valid.lines[0].id,frozenBytes,'image/png','frozen.png'),201);
+ await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
+ const frozen=async ()=>(await query<{snapshot:{lines:Array<{id:string}>;receipts:Array<{id:string}>};sha256:string}>(
+  'SELECT snapshot,sha256 FROM report_revisions WHERE report_id=$1',[id],
+ )).rows[0];
+ const before=await frozen();
+ assert.deepEqual(before.snapshot.lines.map(line=>line.id),[valid.lines[0].id]);
+ assert.deepEqual(before.snapshot.receipts.map(evidence=>evidence.id),[frozenReceipt.id]);
+ assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);
+ await query(`
+  INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+  SELECT gen_random_uuid(),$1,$2,'upgrade-fixture.png','image/png',$3,$4,$5,$6
+  FROM generate_series(1,500-(SELECT count(*)::int FROM receipts WHERE company_id=$1 AND uploaded_by=$6))
+ `,[company,removedLine,image.length,receipt.sha256,image,people.owner.userId]);
+ const fresh=await create();
+ const freshLine=(await add(fresh,{amount:'3.00',merchant:'Quota recovery fixture'})).lines[0].id;
+ const denied=await result(await uploadBytes(fresh,freshLine,image,'image/png','at-limit.png'),413);
+ assert.equal(denied.error,'You have reached your receipt storage limit.');
+ const cleanup=await result(await settingsPOST(request('/api/settings','admin',{action:'reclaimDraftReceipts',confirm:true})));
+ assert.equal(cleanup.reclaimed.receipts,499);
+ assert.equal((await query('SELECT id FROM receipts WHERE id=$1',[receipt.id])).rowCount,0);
+ assert.equal((await query('SELECT id FROM receipt_jobs WHERE receipt_id=$1',[receipt.id])).rowCount,0);
+ assert.deepEqual(await frozen(),before);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE id=$1',[frozenReceipt.id])).rows[0].original,frozenBytes);
+ const freshBytes=await sharp(image).resize(141).png().toBuffer();
+ await result(await uploadBytes(fresh,freshLine,freshBytes,'image/png','after-cleanup.png'),201);
 });
 
 test('OCR Use fills only empty fields and records per-field provenance',async()=>{
@@ -148,13 +175,15 @@ test('uploads validate bytes/type/size and preserve exact PostgreSQL originals a
 });
 
 test('duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence',async()=>{
+ const activeReceiptCount=async ()=>(await query<{n:number}>('SELECT count(*)::int n FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.removed_at IS NULL',[company])).rows[0].n;
+ const originalReceiptCount=await activeReceiptCount();
  const id=await create();let v=await add(id,{merchant:'North Star Coffee',amount:'18.40'});const duplicate=v.lines[0].id;
  assert.ok(v.exceptions.some((e:{type:string})=>e.type==='possible_duplicate'));assert.ok(v.exceptions.some((e:{type:string})=>e.type==='missing_receipt'));
  const image=await readFile(new URL('fixtures/coffee.png',import.meta.url));const legitimate=await sharp(image).jpeg().toBuffer();await result(await uploadBytes(id,duplicate,legitimate,'image/jpeg','different.jpg'),201);v=await view(id);assert.ok(v.exceptions.some((e:{type:string})=>e.type==='possible_duplicate'));assert.ok(!v.exceptions.some((e:{severity:string})=>e.severity==='block'));
  await result(await uploadBytes(id,duplicate,image,'image/png','same.png'),201);v=await view(id);const flag=v.exceptions.find((e:{type:string})=>e.type==='identical_receipt');assert.ok(flag);assert.equal(flag.severity,'block');
  const body={action:'override',reportId:id,version:v.report.version,lineId:duplicate,type:flag.type,evidence:flag.evidence,reason:'Admin reviewed the original receipt'};
  await mutate(body,'owner',403);await mutate(body,'admin');await mutate({...body,reason:'   '},'manager',400);const managerReason='Manager confirmed this is a separate allocation';await mutate({...body,reason:managerReason},'manager');v=await view(id);const managerDecision=v.exceptions.find((e:{type:string})=>e.type==='identical_receipt').decision;assert.equal(managerDecision.reason,managerReason);assert.equal((await query('SELECT actor_id FROM expense_exception_decisions WHERE company_id=$1 AND line_id=$2 AND type=$3 ORDER BY created_at DESC LIMIT 1',[company,duplicate,flag.type])).rows[0].actor_id,people.manager.id);
- assert.equal((await view(id)).receipts.length,2);assert.equal((await query('SELECT count(*)::int n FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.removed_at IS NULL',[company])).rows[0].n,4);
+ assert.equal((await view(id)).receipts.length,2);assert.equal(await activeReceiptCount(),originalReceiptCount+2);
  await add(id,{lineId:duplicate,merchant:'North Star Coffee',amount:'18.40',notes:'Changed evidence'});await mutate({...body,version:(await view(id)).report.version},'manager',409);
  const threshold=await create();let thresholdView=await add(threshold,{amount:'10.00'});assert.ok(thresholdView.exceptions.some((e:{type:string})=>e.type==='missing_receipt'));
  thresholdView=await add(threshold,{lineId:thresholdView.lines[0].id,amount:'50.01'});assert.ok(thresholdView.exceptions.some((e:{type:string})=>e.type==='category_threshold'));

@@ -34,8 +34,8 @@ async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId:
     SELECT r.id,r.size FROM receipts r
     JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id
     JOIN expense_reports report ON report.company_id=l.company_id AND report.id=l.report_id
-    WHERE r.company_id=$1 AND report.state='draft'
-      AND (($2::uuid IS NULL AND l.removed_at IS NOT NULL) OR report.id=$2)
+    WHERE r.company_id=$1
+      AND (($2::uuid IS NULL AND l.removed_at IS NOT NULL) OR (report.id=$2 AND report.state='draft'))
       AND ${unfrozenReceipt}
     FOR UPDATE OF r
   `,[member.company_id,reportId]);
