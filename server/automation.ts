@@ -201,7 +201,11 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
-  const reason = message ? await transaction(c=>ineligibleEmailReason(c,job,message)) : null;
+  const reason = message ? await transaction(async c => {
+    // Read eligibility and the cancellation reason from the same due-date snapshot.
+    await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    return ineligibleEmailReason(c,job,message);
+  }) : null;
   if (reason) {
     if (!mayHaveSubmitted) return {status:'cancelled',detail:reason};
     lookup = true;
