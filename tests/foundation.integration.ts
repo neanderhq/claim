@@ -70,7 +70,7 @@ test('auth rate limits use canonical action buckets and prune expired rows', asy
   await query(`
     INSERT INTO request_limits (key, count, expires_at)
     SELECT lpad(to_hex(n), 64, '0'), 1, now() - interval '1 minute'
-    FROM generate_series(1, 1001) AS fixture(n)
+    FROM generate_series(1, 4097) AS fixture(n)
   `);
   await runManagedTick();
   const remaining = await counts();

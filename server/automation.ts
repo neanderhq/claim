@@ -224,11 +224,12 @@ async function pruneRequestLimits() {
   try {
     await transaction(async client => {
       await client.query("SET LOCAL statement_timeout = '1s'");
+      // Each minute can admit up to 3,200 new authentication recipient buckets.
       await client.query(`
         WITH expired AS (
           SELECT key FROM request_limits
           WHERE expires_at < now()
-          LIMIT 1000 FOR UPDATE SKIP LOCKED
+          LIMIT 4096 FOR UPDATE SKIP LOCKED
         )
         DELETE FROM request_limits AS limits USING expired
         WHERE limits.key = expired.key
