@@ -528,8 +528,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     if(!password||password.length>128)throw failedCredentials();
     const existing=await profile(email);
     if(!existing)throw failedCredentials();
-    if(!existing.uid&&(!existing.legacy_password||!await verifyPassword({hash:existing.legacy_password,password})))
-      throw failedCredentials();
+    if(!existing.uid) {
+      if(!existing.legacy_password)throw failedCredentials();
+      await limit(`auth:legacy-password:${existing.id}`,5);
+      if(!await verifyPassword({hash:existing.legacy_password,password}))throw failedCredentials();
+    }
     const signIn=()=>transaction(async client=>{
       await lockIdentity(client,email);
       let p=await profile(email,client);

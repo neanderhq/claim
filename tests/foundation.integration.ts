@@ -319,6 +319,17 @@ test('reset expired/used tokens, password changes and session revocation',async(
     assert.equal((await from(requesterA,'sign-in/email',{email})).status,429);
     assert.equal((await from(requesterB,'sign-in/email',{email})).status,401);
     assert.equal((await from(requesterB,'sign-in/email',{email,password:'Reset-password-12345'})).status,200);
+    const legacyEmail='legacy-account-across-sources@example.test',legacyId=randomUUID();
+    await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,true)',[legacyId,'Legacy sign-in fixture',legacyEmail]);
+    await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+      [randomUUID(),legacyId,await hashPassword(password)]);
+    for(let attempt=0;attempt<5;attempt++){
+      const requester=randomBytes(32).toString('hex');
+      assert.equal((await from(requester,'sign-in/email',{email:legacyEmail,password:'Incorrect fixture password'})).status,401);
+    }
+    const otherRequester=randomBytes(32).toString('hex');
+    assert.equal((await from(otherRequester,'sign-in/email',{email:legacyEmail,password})).status,429);
+    assert.equal((await from(otherRequester,'sign-in/email',{email,password:'Reset-password-12345'})).status,200);
 
     const recoveryCounts=async()=>(await query<{jobs:number;tokens:number}>(`SELECT
       (SELECT count(*)::int FROM delivery_jobs) AS jobs,
