@@ -381,6 +381,34 @@ test('reviewer access follows the current report assignment',async()=>{
  }
 });
 
+test('removed comments and withdrawn reports cancel unsent notices for recipients who still have access', async () => {
+ const withdrawn=await create();
+ const commented=await create();
+ for(const id of [withdrawn,commented]) {
+  const draft=await add(id,{amount:'2.00'});
+  await mutate({action:'submit',reportId:id,version:draft.report.version});
+ }
+ const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+ await mutate({action:'dueDate',reportId:withdrawn,dueDate:due,version:(await view(withdrawn)).report.version},'admin');
+ await runTick();
+ const created=await mutate({action:'comment',reportId:commented,body:'Pending review note'},'manager',201);
+ const targets=[`report-due:${withdrawn}:%`,`report-comment:${created.commentId}:%`];
+ const jobs=()=>query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,targets]);
+ const queued=(await jobs()).rows;
+ assert.equal(queued.length,3);
+ assert.ok(queued.every(({payload,status})=>unseal(payload).report&&status==='pending'));
+
+ await mutate({action:'remove_comment',reportId:commented,commentId:created.commentId,version:(await view(commented)).report.version},'manager');
+ await mutate({action:'withdraw',reportId:withdrawn,version:(await view(withdrawn)).report.version});
+ assert.equal((await view(commented)).report.state,'submitted');
+ assert.equal((await view(withdrawn)).report.state,'draft');
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,targets]);
+ let submissions=0;
+ await runJobs(async () => {submissions++;return Response.json({status:'queued'});},queued.length);
+ assert.equal(submissions,0);
+ assert.deepEqual((await jobs()).rows.map(({status})=>status),['cancelled','cancelled','cancelled']);
+});
+
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
  const id=await create();const added=await add(id,{amount:'5.00'});lineId=added.lines[0].id;let v=await view(id);
  const today=String((await query('SELECT current_date::text AS day')).rows[0].day);

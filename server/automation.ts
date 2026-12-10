@@ -76,6 +76,8 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
     return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
   }
   const reminder = job.event_key.startsWith('report-due:');
+  const reportReminder = job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):(-?\d+):(.+)$/i);
+  const reportComment = job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
   const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
   if (message.report) {
     const {id, recipientId, approvalId, role} = message.report;
@@ -86,11 +88,18 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
       WHERE r.company_id=$1 AND r.id=$2 AND m.active AND lower(u.email)=lower($4)
         AND ${reportVisibility('m.id','m.role')}
         AND ($5::text IS NULL OR m.role=$5)
+        AND (NOT $7::boolean OR (
+          r.state IN ('submitted','manager_review','finance_review','changes_requested') AND r.due_date::text=$9
+        ))
+        AND ($8::uuid IS NULL OR EXISTS (
+          SELECT 1 FROM report_comments comment WHERE comment.company_id=r.company_id
+            AND comment.report_id=r.id AND comment.id=$8 AND comment.removed_at IS NULL
+        ))
         AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
-    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder])).rowCount);
+    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,reportComment?.[1]??null,reportReminder?.[2]??null])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
   if (legacyApproval) {
@@ -115,9 +124,8 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
         AND m.active AND m.role='finance' AND lower(u.email)=lower($5)
     `,[job.company_id,reportId,revision,recipientId,message.to])).rowCount);
   }
-  const legacyReminder = job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):(-?\d+):(.+)$/i);
-  if (legacyReminder) {
-    const [,reportId,dueDate,threshold,email]=legacyReminder;
+  if (reportReminder) {
+    const [,reportId,dueDate,threshold,email]=reportReminder;
     if(email.toLowerCase()!==message.to.toLowerCase())return false;
     return Boolean((await c.query(`
       SELECT 1 FROM expense_reports r
@@ -133,9 +141,8 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message) {
         ))
     `,[job.company_id,reportId,dueDate,threshold,message.to])).rowCount);
   }
-  const legacyComment = job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
-  if (legacyComment) {
-    const [,commentId,email]=legacyComment;
+  if (reportComment) {
+    const [,commentId,email]=reportComment;
     if(email.toLowerCase()!==message.to.toLowerCase())return false;
     return Boolean((await c.query(`
       SELECT 1 FROM report_comments comment
