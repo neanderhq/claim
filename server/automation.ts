@@ -225,7 +225,11 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         ) AND NOT (${overdueInvitationReceipt})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
-          WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%' THEN 0
+          WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
+            AND EXISTS (
+              SELECT 1 FROM auth_verification link
+              WHERE link.identifier=substring(delivery_jobs.event_key from 7) AND link.expires_at>now()
+            ) THEN 0
           WHEN $1::text='account-receipt' AND company_id IS NULL
             AND status IN ('queued','uncertain') THEN 0
           WHEN ${eligibleAccountSend} THEN 1

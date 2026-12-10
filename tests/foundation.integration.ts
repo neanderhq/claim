@@ -381,6 +381,12 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       assert.equal(initialRequest.status,503);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '4 minutes' WHERE id=$1 AND status='retry'",[retry.id]);
 
+      assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
+      const expiredReset=await queued(message.to,'Reset');
+      assert.ok(expiredReset.resetIdentifier && expiredReset.resetIdentifier!==reset.resetIdentifier);
+      const expiredResetJob=await state('reset:'+expiredReset.resetIdentifier);
+      await query("UPDATE auth_verification SET expires_at=now()-interval '1 second' WHERE identifier=$1",[expiredReset.resetIdentifier]);
+      await query("UPDATE delivery_jobs SET next_at=now()-interval '6 minutes' WHERE id=$1",[expiredResetJob.id]);
       const verificationEmail='backlogged-verification@example.test';
       const verificationSession=await signup(verificationEmail);
       for(let index=0;index<8;index++){
@@ -409,6 +415,7 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       assert.ok(aws.receiptReads.includes(receiptKey));
       const replay=aws.emailRequests.slice(1).find(({key})=>key===initialRequest.key);
       assert.equal(replay?.body,initialRequest.body);
+      assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expiredResetJob.id));
       assert.ok(!aws.emailRequests.some(({key})=>key==='claim-'+expired.id));
       assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='pending'",[verificationJobs])).rowCount);
       assert.ok((await query("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='qa_blocked'",[verificationJobs])).rowCount);
