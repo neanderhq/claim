@@ -21,11 +21,18 @@ const digest=(value:string)=>createHash('sha256').update(value).digest('base64ur
 const wireUser=(p:Pick<Profile,'id'|'name'|'email'|'email_verified'>)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
 // Keep public identity requests from queuing for shared database connections.
 const activeIdentityCalls={signIn:0,enrollment:0,priorityEnrollment:0};
-async function withPublicIdentity(lane:keyof typeof activeIdentityCalls,work:()=>Promise<Response>) {
+const pendingSignIns=new Set<string>();
+async function withPublicIdentity(lane:keyof typeof activeIdentityCalls,work:()=>Promise<Response>,mailbox?:string) {
   const limit=lane==='signIn'?4:1;
-  if(activeIdentityCalls[lane]>=limit)throw new HttpError(429,'Too many account requests. Try again shortly.');
+  if(activeIdentityCalls[lane]>=limit||(mailbox&&pendingSignIns.has(mailbox)))
+    throw new HttpError(429,'Too many account requests. Try again shortly.');
   activeIdentityCalls[lane]++;
-  try {return await work();} finally {activeIdentityCalls[lane]--;}
+  if(mailbox)pendingSignIns.add(mailbox);
+  try {return await work();}
+  finally {
+    activeIdentityCalls[lane]--;
+    if(mailbox)pendingSignIns.delete(mailbox);
+  }
 }
 
 // Existing reset links have no version until the account first changes its password.
@@ -586,7 +593,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       };
       const pool=getPasswordSignInPool();
       return existing.uid ? retryIdentityLock(()=>transaction(signIn,pool)) : withPasswordMutation(email,signIn,pool);
-    });
+    },email);
   }
   if(action==='request-password-reset') {
     redirectPath(body.redirectTo,'/reset-password');
@@ -602,19 +609,19 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       WHERE v.identifier=$1 AND v.expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier]);
     if(!owner)throw invalidLink();
     await withPasswordMutation(owner.email,async()=>{
+      const remote=await nativeUser(owner.email);
       const recovery=await transaction(async client=>{
         // Never leave either a recovery or shared connection waiting for a login.
         await lockIdentity(client,owner.email,false);
         const p=await profile(owner.email,client);
         if(p?.id!==owner.id||!await eligibleVersionedAccountLink(client,identifier,p.id))throw invalidLink();
-        const remote=await nativeUser(p.email);
         if(remote&&remote.uid!==(p.uid??p.id))throw new HttpError(409,'Contact your administrator to recover this identity safely.');
         const guard=recoveryIdentifier(p.id);
         const {rows:[previousRecovery]}=await client.query<{value:string}>('SELECT value FROM auth_verification WHERE identifier=$1',[guard]);
         await markRecovery(client,p.id,identifier);
-        return {p,remote,epoch:await advancePasswordVersion(client,p.id),guard,previousRecovery};
+        return {p,epoch:await advancePasswordVersion(client,p.id),guard,previousRecovery};
       });
-      const {p,remote}=recovery;
+      const {p}=recovery;
       const uid=remote?.uid??p.id;
       await finishPasswordUpdate(recovery.epoch,async()=>{
         if(remote) {
