@@ -1,6 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import { queueEmail, sealRequest, unseal, unsealRequest, type Message } from './email';
@@ -12,7 +13,7 @@ import { matchesTick, tickToken } from './scheduling';
 import { assertInvitationCapacity } from './invitation-budget';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Phase = 'prepared' | 'unknown' | 'receipted';
-type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase};
+type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; retryAfterSeconds?:number};
 type Job = {
   id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
@@ -69,10 +70,13 @@ function parseReceipt(receipt: unknown): Delivery | undefined {
   }
 }
 
-async function eligibleEmail(job: Job, message: Message) {
+async function eligibleEmail(job: Job, message: Message): Promise<boolean | 'deferred'> {
   if (message.enrollmentIdentifier) {
-    return transaction(async c => Boolean((await c.query(
-      `SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()
+    return transaction(async c => {
+      if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
+      return Boolean((await c.query(
+      `SELECT v.id FROM auth_verification v WHERE v.identifier=$1 AND v.value=$2 AND v.expires_at>now()
+        AND ${enrollmentVersionMatches}
         AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=$2 AND email_verified)
         AND ($3::uuid IS NULL OR EXISTS (
           SELECT 1 FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by
@@ -80,14 +84,26 @@ async function eligibleEmail(job: Job, message: Message) {
             AND i.expires_at>now() AND m.active AND m.role='admin'
         ))`,
       [message.enrollmentIdentifier,message.to,message.enrollmentInvitationId??null],
-    )).rowCount));
+      )).rowCount);
+    });
   }
-  if (message.accountId) {
+  const { accountId } = message;
+  if (accountId) {
     return transaction(async c => {
-      const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[message.accountId])).rows[0];
+      const user = (await c.query('SELECT email,email_verified FROM auth_user WHERE id=$1',[accountId])).rows[0];
       if (!user || user.email.toLowerCase()!==message.to.toLowerCase() || !message.expiresAt || message.expiresAt<=Date.now() || (message.verification && user.email_verified)) return false;
-      if (!message.resetIdentifier) return true;
-      return Boolean((await c.query('SELECT id FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>now()',[message.resetIdentifier,message.accountId])).rowCount);
+      const identifier=message.resetIdentifier ?? (job.event_key.startsWith('verification:') ? job.event_key.slice('verification:'.length) : undefined);
+      if (!identifier) {
+        if (!message.verification) return true;
+        if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
+        const version=await c.query('SELECT 1 FROM auth_verification WHERE identifier=$1',['password-version:'+accountId]);
+        return !version.rowCount;
+      }
+      const live=await c.query('SELECT 1 FROM auth_verification WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp()',
+        [identifier,accountId]);
+      if (!live.rowCount) return false;
+      if (!await reservePasswordMutation(c,message.to)) return 'deferred' as const;
+      return eligibleVersionedAccountLink(c,identifier,accountId);
     });
   }
   if (job.event_key.startsWith('report-due:')) {
@@ -121,9 +137,15 @@ async function deliver(job: Job, transport: typeof fetch) {
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
   let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
-  if (message && !await eligibleEmail(job,message)) {
-    if (!mayHaveSubmitted) return {status:'cancelled',detail:'The recipient is no longer eligible for this message'};
-    lookup = true;
+  if (message) {
+    const eligibility=await eligibleEmail(job,message);
+    if (eligibility==='deferred') {
+      return {status:'retry',detail:'Password update is in progress',retryAfterSeconds:60};
+    }
+    if (!eligibility) {
+      if (!mayHaveSubmitted) return {status:'cancelled',detail:'The recipient is no longer eligible for this message'};
+      lookup = true;
+    }
   }
   if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
   if (!emailConfigured() || process.env.NODE_ENV!=='production') {
@@ -239,18 +261,20 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
             AND EXISTS (
-              SELECT 1 FROM auth_verification link
-              WHERE link.identifier=substring(delivery_jobs.event_key from 7) AND link.expires_at>now()
+              SELECT 1 FROM auth_verification v
+              WHERE v.identifier=substring(delivery_jobs.event_key from 7) AND v.expires_at>now()
+                AND ${resetVersionMatches}
             ) THEN 0
           WHEN $1::text='account-enrollment' AND (${eligibleAccountSend})
             AND split_part(event_key,':',1) IN ('enrollment-invite','enrollment-setup')
             AND EXISTS (
-              SELECT 1 FROM auth_verification link
-              WHERE link.identifier=split_part(delivery_jobs.event_key,':',2) AND link.expires_at>now()
+              SELECT 1 FROM auth_verification v
+              WHERE v.identifier=split_part(delivery_jobs.event_key,':',2) AND v.expires_at>now()
+                AND ${enrollmentVersionMatches}
                 AND (delivery_jobs.event_key LIKE 'enrollment-setup:%' OR EXISTS (
                   SELECT 1 FROM invitations i
                   JOIN memberships inviter ON inviter.company_id=i.company_id AND inviter.id=i.invited_by
-                  WHERE i.id::text=split_part(delivery_jobs.event_key,':',3) AND i.email=link.value
+                  WHERE i.id::text=split_part(delivery_jobs.event_key,':',3) AND i.email=v.value
                     AND i.expires_at>now() AND i.revoked_at IS NULL AND i.accepted_at IS NULL
                     AND inviter.active AND inviter.role='admin'
                 ))
@@ -275,7 +299,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
     }
     if (!result) continue;
     const delivery = result;
-    const delay = result.status==='queued' ? 60 : result.status==='uncertain' ? 300 : 120*2**job.attempts;
+    const delay = result.retryAfterSeconds ?? (result.status==='queued' ? 60 : result.status==='uncertain' ? 300 : 120*2**job.attempts);
     const finalized = await transaction(async client => {
       const updated=await client.query(`
         UPDATE delivery_jobs SET status=$3,last_error=$4,provider_id=$5,

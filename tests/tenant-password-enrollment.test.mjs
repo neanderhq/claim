@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { scryptSync } from 'node:crypto';
 import test from 'node:test';
-import { importTenantPasswordUser, TenantPasswordEnrollmentError } from '../server/tenant-password-enrollment.ts';
+import { importTenantPasswordUser, TenantPasswordEnrollmentError, TenantPasswordEnrollmentNotStarted } from '../server/tenant-password-enrollment.ts';
 
 const tenant = { projectId: 'fixture-project', tenantId: 'tenant-fixture' };
 const enrollment = {
@@ -43,6 +43,24 @@ test('rejects a provider error in an HTTP 200 without exposing its body or repea
   const send = context.mock.method(globalThis, 'fetch', async () =>
     Response.json({ error: [{ index: 0, message: 'Private provider diagnostic' }] }));
   await assert.rejects(importTenantPasswordUser(tenant, enrollment, async () => 'fixture-access-token'),
-    (error) => error instanceof TenantPasswordEnrollmentError && error.message === 'Managed password enrollment is unavailable.');
+    (error) => error instanceof TenantPasswordEnrollmentError && !(error instanceof TenantPasswordEnrollmentNotStarted) &&
+      error.message === 'Managed password enrollment is unavailable.');
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test('an access-token failure leaves enrollment unstarted', async (context) => {
+  const send = context.mock.method(globalThis, 'fetch', async () => assert.fail('Provider must not receive the request'));
+  await assert.rejects(importTenantPasswordUser(tenant, enrollment, async () => {
+    throw new Error('Fixture access token unavailable');
+  }), TenantPasswordEnrollmentNotStarted);
+  assert.equal(send.mock.callCount(), 0);
+});
+
+test('a lost provider response does not classify enrollment as unstarted', async (context) => {
+  const send = context.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('Fixture provider response lost');
+  });
+  await assert.rejects(importTenantPasswordUser(tenant, enrollment, async () => 'fixture-access-token'),
+    (error) => error instanceof TenantPasswordEnrollmentError && !(error instanceof TenantPasswordEnrollmentNotStarted));
   assert.equal(send.mock.callCount(), 1);
 });
