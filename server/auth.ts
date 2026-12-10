@@ -421,29 +421,34 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     if(validEmail(body.email)!==email)throw new HttpError(400,'This link does not match the email address you entered.');
     const signupKey=process.env.BETTER_AUTH_SECRET;
     if(!signupKey||signupKey.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
-    const existingProfile=async (client:PoolClient)=>{
+    const existingProfile=async (client?:PoolClient)=>{
       const p=await profile(email,client);
       if(user_id&&p?.id!==user_id)throw invalidLink();
       if(p?.email_verified)throw new HttpError(409,'This email already has an account. Sign in or reset your password.');
       return p;
     };
     return withPasswordMutation(email,async()=>{
+      const initial=await existingProfile();
+      const uid=initial?.uid??initial?.id??'claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
+      const remote=await nativeUser(email);
+      if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
       const epoch=await transaction(async client=>{
         await lockIdentity(client,email);
         await readLink(client,identifier);
         const p=await existingProfile(client);
+        if(p?.id!==initial?.id||p?.uid!==initial?.uid)throw invalidLink();
         if(!p)return;
         await prepareRecovery(client,p.id,identifier);
         return advancePasswordVersion(client,p.id);
       });
+      let writeStarted=false;
       return transaction(async client=>{
         await lockIdentity(client,email);
         await consumeLink(client,identifier);
         const p=await existingProfile(client);
+        if(p?.id!==initial?.id||p?.uid!==initial?.uid)throw invalidLink();
         if(p)await requirePreparedRecovery(client,p.id,identifier);
-        const uid=p?.uid??p?.id??'claim-'+createHmac('sha256',signupKey).update(email).digest('hex');
-        const remote=await nativeUser(email);
-        if(remote&&remote.uid!==uid)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
+        writeStarted=true;
         if(remote) {
           await tenantAuth().updateUser(uid,{password,displayName:name});
           await tenantAuth().revokeRefreshTokens(uid);
@@ -459,7 +464,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         await linkProfile(client,id,uid);
         return openSession(client,{id,name,email,uid,email_verified:true,legacy_password:null},request);
       }).catch(async (error:unknown)=>{
-        if(epoch&&error instanceof TenantPasswordEnrollmentNotStarted) {
+        if(epoch&&(!writeStarted||error instanceof TenantPasswordEnrollmentNotStarted)) {
           await transaction(client=>restorePasswordVersion(client,epoch));
         }
         throw error;
@@ -470,13 +475,17 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     const email=validEmail(body.email);
     const password=typeof body.password==='string'?body.password:'';
     if(!password||password.length>128)throw failedCredentials();
+    const existing=await profile(email);
+    if(!existing)throw failedCredentials();
+    if(!existing.uid&&(!existing.legacy_password||!await verifyPassword({hash:existing.legacy_password,password})))
+      throw failedCredentials();
     const signIn=()=>transaction(async client=>{
       await lockIdentity(client,email);
       let p=await profile(email,client);
       if(!p)throw failedCredentials();
       if((await client.query('SELECT id FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(p.id)])).rowCount)throw failedCredentials();
       if(!p.uid) {
-        if(!p.legacy_password||!await verifyPassword({hash:p.legacy_password,password}))throw failedCredentials();
+        if(existing.uid||p.id!==existing.id||p.legacy_password!==existing.legacy_password)throw failedCredentials();
         const remote=await nativeUser(email);
         if(remote&&remote.uid!==p.id)throw new HttpError(409,'Contact your administrator to recover this identity safely.');
         const claims=remote?await passwordSignIn(email,password):
@@ -495,8 +504,6 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       return openSession(client,p,request);
     });
     // Legacy sign-in enrolls a provider password, so it shares the reset reservation.
-    const existing=await profile(email);
-    if(!existing)throw failedCredentials();
     return existing.uid ? signIn() : withPasswordMutation(email,signIn);
   }
   if(action==='request-password-reset') {

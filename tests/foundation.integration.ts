@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import crypto, { createHash, createHmac, randomUUID } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hashPassword } from 'better-auth/crypto';
@@ -413,6 +414,28 @@ test('settings denies a session revoked while provider authentication is pending
   assert.equal((await query('SELECT name FROM companies WHERE id=$1',[company])).rows[0].name,'Original settings fixture');
 });
 
+test('a pending reset link remains usable after an enrollment lookup fails',async context=>{
+  await clearOutbox();
+  const email='enrollment-lookup-retry@example.test';
+  const id=randomUUID();
+  await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,false)',[id,'Pending signup',email]);
+  const reset=await requestReset(email);
+  assert.equal((await auth('sign-up/email',{email})).status,200);
+  const token=await enrollmentToken(email);
+  const lookup=context.mock.method(tenantAuth(),'getUserByEmail',async()=>{
+    throw new Error('Fixture provider lookup unavailable');
+  });
+  try {
+    const pending=await auth('complete-sign-up',{email,token,name:'Pending signup',password});
+    assert.equal(pending.status,503);
+    assert.equal(lookup.mock.callCount(),1);
+  } finally {
+    lookup.mock.restore();
+  }
+  assert.equal(await transaction(client=>eligibleResetLink(client,reset.identifier,id)),true);
+  assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+});
+
 test('a reset link and its pending email survive a deferred enrollment',async t=>{
   await clearOutbox();
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
@@ -456,10 +479,48 @@ test('a reset link and its pending email survive a deferred enrollment',async t=
   await signin(email,newPassword);
 });
 
+test('unverified legacy passwords leave mutation connections available for recovery',async context=>{
+  await clearOutbox();
+  const recoveryEmail='independent-during-legacy-checks@example.test';
+  await signup(recoveryEmail);
+  const reset=await requestReset(recoveryEmail);
+  const hash=await hashPassword(password);
+  const legacyEmails=['legacy-check-one@example.test','legacy-check-two@example.test'];
+  for(const email of legacyEmails){
+    const id=randomUUID();
+    await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,true)',[id,'Legacy password fixture',email]);
+    await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+      [randomUUID(),id,hash]);
+  }
+  const stopped=Promise.withResolvers<void>();
+  const checkPassword='Incorrect fictional legacy password';
+  const callbacks:Array<(error:null,key:Buffer)=>void>=[];
+  const original=crypto.scrypt;
+  const proof=context.mock.method(crypto,'scrypt',(candidate:unknown,...args:unknown[])=>{
+    if(candidate!==checkPassword)return Reflect.apply(original,crypto,[candidate,...args]);
+    callbacks.push(args.at(-1) as (error:null,key:Buffer)=>void);
+    if(callbacks.length===2)stopped.resolve();
+  });
+  syncBuiltinESMExports();
+  const pending=legacyEmails.map(email=>auth('sign-in/email',{email,password:checkPassword}));
+  try {
+    await Promise.race([stopped.promise,Promise.all(pending).then(()=>assert.fail('Expected both pending legacy password checks'))]);
+    assert.equal((await auth('reset-password',{token:reset.token,newPassword:randomUUID()})).status,200);
+  } finally {
+    for(const callback of callbacks)callback(null,Buffer.alloc(64));
+    proof.mock.restore();
+    syncBuiltinESMExports();
+    await Promise.allSettled(pending);
+  }
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[401,401]);
+});
+
 test('requesting a reset waits for a concurrent legacy sign-in before queuing mail',async()=>{
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
   const email='queued-legacy-recovery@example.test',id=randomUUID();
   await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[id,'Queued recovery',email]);
+  await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+    [randomUUID(),id,await hashPassword(password)]);
   const secondEmail='second-queued-recovery@example.test';
   await query('INSERT INTO auth_user (id,name,email,email_verified) VALUES ($1,$2,$3,true)',[randomUUID(),'Second queued recovery',secondEmail]);
   const unrelatedEmail='unrelated-credential-change@example.test';
@@ -497,7 +558,7 @@ test('requesting a reset waits for a concurrent legacy sign-in before queuing ma
     assert.equal(completed,0,'Both held account operations remain pending during the unrelated update');
   });
   const [signIn,recovery,secondRecovery]=await Promise.all(started);
-  assert.equal(signIn.status,401);
+  assert.equal(signIn.status,200);
   assert.equal(recovery.status,200);
   assert.equal(secondRecovery.status,200);
   const unknown=await auth('request-password-reset',{email:'absent-queued-recovery@example.test'});
