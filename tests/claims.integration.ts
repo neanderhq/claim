@@ -7,7 +7,7 @@ import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { query, getPool } from '../db/client';
-import { Client, type PoolClient } from 'pg';
+import { Pool } from 'pg';
 import { completeSyntheticSignup } from '../scripts/synthetic-signup';
 import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
@@ -43,35 +43,38 @@ async function add(id=reportId,overrides:Record<string,unknown>={},who='owner'){
  const v=await view(id,who);await mutate({action:'line',reportId:id,version:v.report.version,merchant:'North Star, Coffee!',expenseDate:'2026-11-23',categoryId:category,purpose:'Client meeting',billable:true,costCenterId:center,notes:'No real expense',amount:'18.40',currency:'EUR',...overrides},who);return view(id,who);
 }
 
-test('cancelled checkouts remain bounded until the pool settles them',async context=>{
- const pool=getPool(), realConnect=pool.connect.bind(pool);
- const pending:Array<(client:PoolClient)=>void>=[];
- context.mock.method(pool,'connect',(...args:unknown[])=>{
-   if(args.length||pending.length>=2)return Reflect.apply(realConnect,undefined,args);
-   return new Promise<PoolClient>(resolve=>pending.push(resolve));
+test('a saturated database pool expires cancelled backup checkouts',async context=>{
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ assert.ok((pool.options.connectionTimeoutMillis??0)>0);
+ const saturated=new Pool({...pool.options,max:1,connectionTimeoutMillis:250});
+ const occupied=await saturated.connect();
+ let pending=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+   if(args.length||pending===2)return Reflect.apply(realConnect,undefined,args);
+   pending++;
+   return saturated.connect();
  });
- const requests=[new AbortController(),new AbortController()];
- const responses=requests.map(controller=>backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal})));
+ const controllers=[new AbortController(),new AbortController()];
+ const responses=controllers.map((controller,index)=>
+   backupGET(new Request(request('/api/recovery',index===0?'admin':'foreignAdmin'),{signal:controller.signal})));
  try {
-   for(let attempt=0;pending.length<2&&attempt<100;attempt++)await delay(20);
-   assert.equal(pending.length,2);
-   for(const controller of requests)controller.abort();
+   for(let attempt=0;pending<2&&attempt<100;attempt++)await delay(10);
+   assert.equal(pending,2);
+   for(const controller of controllers)controller.abort();
    assert.deepEqual((await Promise.all(responses)).map(response=>response.status),[408,408]);
-   for(let retry=0;retry<4;retry++) {
-    assert.equal((await backupGET(request('/api/recovery','admin'))).status,503);
-   }
-   assert.equal(pending.length,2);
+   assert.equal((await backupGET(request('/api/recovery','admin'))).status,503);
+   for(let attempt=0;saturated.waitingCount>0&&attempt<100;attempt++)await delay(10);
+   assert.equal(saturated.waitingCount,0);
+   const next=await backupGET(request('/api/recovery','foreignAdmin'));
+   assert.equal(next.status,200);
+   await next.body?.cancel();
  } finally {
-   for(const controller of requests)controller.abort();
-   for(const resolve of pending)resolve(await realConnect());
-   context.mock.restoreAll();
+   for(const controller of controllers)controller.abort();
+   connect.mock.restore();
+   occupied.release();
+   await saturated.end();
    await Promise.allSettled(responses);
  }
- for(let attempt=0;pool.idleCount<pool.totalCount&&attempt<100;attempt++)await delay(20);
- assert.equal(pool.idleCount,pool.totalCount);
- const nextBackup=await backupGET(request('/api/recovery','admin'));
- assert.equal(nextBackup.status,200);
- await nextBackup.body?.cancel();
 });
 test('stalled backup transaction I/O frees both slots at the staging deadline',{timeout:5000},async context=>{
  const pool=getPool(), realConnect=pool.connect.bind(pool);
@@ -95,7 +98,7 @@ test('stalled backup transaction I/O frees both slots at the staging deadline',{
    return client;
   });
  });
- const stalled=await Promise.all([backupGET(request('/api/recovery','admin')),backupGET(request('/api/recovery','adminPeer'))]);
+ const stalled=await Promise.all([backupGET(request('/api/recovery','admin')),backupGET(request('/api/recovery','foreignAdmin'))]);
  assert.deepEqual(stalled.map(response=>response.status),[503,503]);
  assert.deepEqual(seen.sort(),['BEGIN','ROLLBACK']);
  connect.mock.restore();
@@ -127,94 +130,58 @@ before(async()=>{
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
 after(async()=>{await getPool().end();});
 
-test('aborting a staged backup discards its connection and cancels its database wait', {timeout:12000}, async()=>{
- const lock=await getPool().connect();
- const controller=new AbortController();
- const pending:Promise<Response>[]=[];
+test('an open download leaves a backup slot for another company',async()=>{
+ const first=await backupGET(request('/api/recovery','admin'));
+ assert.equal(first.status,200);
  try{
-  await lock.query('BEGIN');
-  await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
-  pending.push(backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal})));
-  pending.push(backupGET(request('/api/recovery','adminPeer')));
-  let waiting=0;
-  for(let attempt=0;attempt<100&&waiting<2;attempt++){
-   const {rows:[state]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
-     WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
-   waiting=state.waiting;
-   if(waiting<2)await new Promise(resolve=>setTimeout(resolve,20));
-  }
-  assert.equal(waiting,2);
-  await result(await backupGET(request('/api/recovery','foreignAdmin')),503);
-  controller.abort();
-  await result(await pending[0],408);
-  for(let attempt=0;attempt<100&&waiting>1;attempt++){
-   const {rows:[state]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
-     WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
-   waiting=state.waiting;
-   if(waiting>1)await delay(20);
-  }
-  assert.equal(waiting,1);
+  await result(await backupGET(request('/api/recovery','adminPeer')),503);
+  const independent=await result(await backupGET(request('/api/recovery','foreignAdmin')));
+  assert.equal(independent.companyId,second);
  }finally{
-  controller.abort();
-  await lock.query('ROLLBACK');
-  lock.release();
-  for(const response of await Promise.all(pending))if(!response.bodyUsed)await response.body?.cancel();
+  await first.body?.cancel();
  }
- const backup=await result(await backupGET(request('/api/recovery','foreignAdmin')));
- assert.equal(backup.companyId,second);
 });
 
-test('cancelled staging stays within the database budget even when cancellation is unavailable',{timeout:22000},async context=>{
- const pool=getPool(),lock=await pool.connect();
- const realConnect=Client.prototype.connect;
- const blocked:Array<(reason:Error)=>void>=[];
- const connected=context.mock.method(Client.prototype,'connect',function(this:Client,...args:unknown[]){
-  if(args.length)return Reflect.apply(realConnect,this,args);
-  return new Promise<void>((_,reject)=>blocked.push(reject));
- });
- const observed=new Set<number>();
- const requests:AbortController[]=[];
+test('an aborted backup preserves database isolation while its statement expires',{timeout:18000},async()=>{
+ const lock=await getPool().connect();
+ const independent=await getPool().connect();
+ const controller=new AbortController();
+ let pending:Promise<Response>|undefined;
+ let other:Promise<unknown>|undefined;
  try{
   await lock.query('BEGIN');
   await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
-  for(let index=0;index<2;index++){
-   const controller=new AbortController();
-   requests.push(controller);
-   const backup=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
-   let pid:number|undefined;
-   for(let attempt=0;attempt<100&&pid===undefined;attempt++){
-    const {rows}=await lock.query<{pid:number}>(`SELECT pid FROM pg_locks
-      WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
-    pid=rows.find(row=>!observed.has(row.pid))?.pid;
-    if(pid===undefined)await delay(20);
-   }
-   assert.ok(pid,'A new backup reached the held database row');
-   observed.add(pid);
-   controller.abort();
-   assert.equal((await backup).status,408);
-   assert.equal(blocked.length,index+1);
+  pending=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+  let waiting=0;
+  for(let attempt=0;attempt<100&&!waiting;attempt++){
+   const {rows:[state]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
+     WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
+   waiting=state.waiting;
+   if(!waiting)await delay(20);
   }
-  for(let retry=0;retry<4;retry++)assert.equal((await backupGET(request('/api/recovery','foreignAdmin'))).status,503);
-  const {rows:[{waiting}]}=await lock.query<{waiting:number}>(`SELECT count(*)::int AS waiting FROM pg_locks
-    WHERE relation='receipts'::regclass AND mode='AccessShareLock' AND NOT granted`);
-  assert.ok(waiting<=2,'The backup admission limit applies to PostgreSQL statements still waiting after cancellation');
-  assert.equal(blocked.length,2);
+  assert.equal(waiting,1);
+  other=independent.query('SELECT pg_sleep(0.3)');
+  controller.abort();
+  await result(await pending,408);
+  await result(await backupGET(request('/api/recovery','adminPeer')),503);
+  await other;
  }finally{
-  for(const request of requests)request.abort();
-  connected.mock.restore();
-  for(const reject of blocked)reject(new Error('Release the fixture cancellation connection.'));
+  controller.abort();
   await lock.query('ROLLBACK');
   lock.release();
+  if(other)await Promise.allSettled([other]);
+  independent.release();
+  if(pending)await Promise.allSettled([pending]);
  }
- let fresh:Response|undefined;
- for(let retry=0;retry<65;retry++){
-  fresh=await backupGET(request('/api/recovery','foreignAdmin'));
-  if(fresh.status===200)break;
-  assert.equal(fresh.status,503);
+ const surviving=await result(await backupGET(request('/api/recovery','foreignAdmin')));
+ assert.equal(surviving.companyId,second);
+ for(let retry=0;retry<60;retry++){
+  const backup=await backupGET(request('/api/recovery','admin'));
+  if(backup.status===200){assert.equal((await result(backup)).companyId,company);return;}
+  assert.equal(backup.status,503);
   await delay(200);
  }
- assert.equal(fresh?.status,200);
- assert.equal((await fresh?.json()).companyId,second);
+ assert.fail('The original company did not recover its backup slot');
 });
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{

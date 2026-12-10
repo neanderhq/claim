@@ -4,11 +4,12 @@ import { getPool } from '../db/client';
 export const connection = new AsyncLocalStorage<PoolClient>();
 const maxPendingAbortableCheckouts=2;
 let pendingAbortableCheckouts=0;
+export class BackupCheckoutUnavailable extends Error {}
 
 function checkout(signal?:AbortSignal) {
   if(!signal)return getPool().connect();
   signal.throwIfAborted();
-  if(pendingAbortableCheckouts>=maxPendingAbortableCheckouts)throw new Error('Backup database checkouts are still pending.');
+  if(pendingAbortableCheckouts>=maxPendingAbortableCheckouts)throw new BackupCheckoutUnavailable('Backup database checkouts are still pending.');
   pendingAbortableCheckouts++;
   return new Promise<PoolClient>((resolve,reject)=>{
     const abort=()=>reject(signal.reason);
@@ -23,7 +24,7 @@ function checkout(signal?:AbortSignal) {
       else resolve(client);
     },error=>{
       settled();
-      reject(error);
+      reject(new BackupCheckoutUnavailable('Backup database checkout failed.',{cause:error}));
     });
   });
 }
