@@ -172,16 +172,17 @@ test('empty-install migrations, real authentication, company administration and 
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
 });
 test('production sign-in requires an edge signing secret',async()=>{
-  const savedEnvironment=process.env.NODE_ENV, savedSecret=process.env.CLAIM_EDGE_REQUESTER_SECRET;
-  process.env.NODE_ENV='production';
-  delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  const env:Record<string,string|undefined>=process.env;
+  const savedEnvironment=env.NODE_ENV, savedSecret=env.CLAIM_EDGE_REQUESTER_SECRET;
+  env.NODE_ENV='production';
+  delete env.CLAIM_EDGE_REQUESTER_SECRET;
   try {
     await assert.rejects(authPost(request('/api/auth/sign-in/email',{}),'sign-in/email',{}),{status:503});
   } finally {
-    if(savedEnvironment===undefined)delete process.env.NODE_ENV;
-    else process.env.NODE_ENV=savedEnvironment;
-    if(savedSecret===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
-    else process.env.CLAIM_EDGE_REQUESTER_SECRET=savedSecret;
+    if(savedEnvironment===undefined)delete env.NODE_ENV;
+    else env.NODE_ENV=savedEnvironment;
+    if(savedSecret===undefined)delete env.CLAIM_EDGE_REQUESTER_SECRET;
+    else env.CLAIM_EDGE_REQUESTER_SECRET=savedSecret;
   }
 });
 test('a single-use Claim email link verifies the bound profile without changing the identity tenant',async()=>{
