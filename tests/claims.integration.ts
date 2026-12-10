@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
@@ -21,6 +22,7 @@ import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 import { parseCsv } from '../lib/csv';
 import { unseal } from '../server/email';
+import { transaction } from '../server/transaction';
 import { seedSyntheticCompany } from '../scripts/seed-synthetic';
 const origin='http://127.0.0.1:3000';
 process.env.BACKUP_SIGNING_KEY??='test-only-backup-signing-key-32-bytes-minimum';
@@ -225,6 +227,44 @@ test('report revisions freeze evidence, approvals lock against replay, and finan
  const raced=await Promise.all([POST(request('/api/claims','manager',payload)),POST(request('/api/claims','manager',payload))]);assert.deepEqual(raced.map(x=>x.status).sort(),[200,409]);
  v=await view(id);assert.equal(v.report.state,'finance_review');const financeDecision={action:'decide',reportId:id,version:v.report.version,revision:1,stage:'finance',decision:'approved'};await mutate(financeDecision,'finance');
  assert.equal((await view(id)).report.state,'approved');assert.equal((await mutate({...financeDecision,version:(await view(id)).report.version},'finance',409)).error,'Report is not waiting at this approval stage.');
+
+ async function exportState(){
+  const reports=await query('SELECT * FROM expense_reports WHERE company_id=$1 ORDER BY id',[company]);
+  const batches=await query('SELECT * FROM export_batches WHERE company_id=$1 ORDER BY id',[company]);
+  const audit=await query("SELECT * FROM foundation_audit WHERE company_id=$1 AND action='finance.export.created' ORDER BY id",[company]);
+  return {reports:reports.rows,batches:batches.rows,audit:audit.rows};
+ }
+ const beforeExport=await exportState();
+ const memberId=people.financePeer.id;
+ const revocations=[
+  ['company',false,'finance'],['company',true,'employee'],
+  ['membership',false,'finance'],['membership',true,'employee'],
+ ] as const;
+ for(const [lock,active,role] of revocations){
+  let pending:Promise<Response>|undefined;
+  try{
+   await transaction(async client=>{
+    if(lock==='company')await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[company]);
+    const {pid}=(await client.query('SELECT pg_backend_pid() AS pid')).rows[0];
+    await client.query('UPDATE memberships SET active=$1,role=$2 WHERE id=$3',[active,role,memberId]);
+    pending=exportPOST(request('/api/export','financePeer',{}));
+    const deadline=Date.now()+5000;
+    do{
+     const {rows}=await query<{waiting:boolean}>('SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS waiting',[pid]);
+     if(rows[0].waiting)return;
+     await delay(20);
+    }while(Date.now()<deadline);
+    assert.fail(`Finance export did not wait for the ${lock} lock`);
+   });
+   assert.ok(pending);
+   await result(await pending,403);
+   assert.deepEqual(await exportState(),beforeExport);
+  }finally{
+   await pending;
+   await query("UPDATE memberships SET active=true,role='finance' WHERE id=$1",[memberId]);
+  }
+ }
+
  const exportRace=await Promise.all([exportPOST(request('/api/export','finance',{})),exportPOST(request('/api/export','finance',{}))]);assert.deepEqual(exportRace.map(r=>r.status).sort(),[200,409]);const created=await result(exportRace.find(r=>r.status===200)!);assert.equal(created.reportCount,1);assert.equal(created.lineCount,1);assert.equal(created.totalMinor,'500');
  assert.deepEqual((await view(id,'finance')).financeExports,[{id:created.id,version:created.version}]);
  assert.deepEqual((await view(id,'owner')).financeExports,[]);
