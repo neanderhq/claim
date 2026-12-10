@@ -7,6 +7,7 @@ import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calen
 import { inspectReceipt, receiptBody } from './receipts';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
+import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -22,7 +23,7 @@ async function claimActor(request:Request) {
   return a;
 }
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const visibility=`(r.owner_id=$3 OR $4 IN ('admin','finance') OR EXISTS (SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id AND ap.approver_id=$3) OR ($4='manager' AND EXISTS (SELECT 1 FROM team_members mine JOIN team_members theirs ON theirs.company_id=mine.company_id AND theirs.team_id=mine.team_id JOIN teams t ON t.company_id=mine.company_id AND t.id=mine.team_id WHERE mine.company_id=r.company_id AND mine.member_id=$3 AND mine.manager AND theirs.member_id=r.owner_id AND t.active)))`;
+const visibility=reportVisibility('$3','$4');
 async function current(c:PoolClient,a:Actor){const found=await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active',[a.id,a.company_id,a.user_id]);if(!found.rowCount)throw new HttpError(403,'Company access is no longer active.');return {...a,role:found.rows[0].role} as Actor;}
 async function companyLock(c:PoolClient,a:Actor){await c.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[a.company_id]);return current(c,a);}
 export async function scopedReport(c:PoolClient,a:Actor,id:string,edit=false) {
@@ -111,10 +112,10 @@ export async function listReports(request:Request){
     const status=params.get('status')||'',search=params.get('q')?.trim()||'',category=params.get('category')||'',from=params.get('from')||'',to=params.get('to')||'',queue=params.get('queue')||'';
     if(queue&&!['mine'].includes(queue))throw new HttpError(400,'Choose a valid approval queue.');
     if(status&&!['draft','submitted','manager_review','finance_review','changes_requested','approved','exported','archived'].includes(status))throw new HttpError(400,'Choose a valid report status.');
-    const scope=visibility.replaceAll('$3','$2').replaceAll('$4','$3'),base=[member.company_id,member.id,member.role];
+    const scope=reportVisibility('$2','$3'),base=[member.company_id,member.id,member.role];
     const totals=(await c.query(`SELECT r.state,r.currency,count(DISTINCT r.id)::int AS count,COALESCE(sum(l.company_minor),0)::text AS total_minor,COALESCE(bool_or(l.id IS NOT NULL AND l.company_minor IS NULL),false) AS incomplete FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 AND ${scope} GROUP BY r.state,r.currency ORDER BY r.state,r.currency`,base)).rows;
     const filters:string[]=[];const values:unknown[]=[...base];
-    const queueMine=`(EXISTS(SELECT 1 FROM report_approvals ownq WHERE ownq.company_id=r.company_id AND ownq.report_id=r.id AND ownq.revision=r.revision AND ownq.approver_id=$2 AND ownq.decision='pending') OR ($3='finance' AND r.state='finance_review' AND r.owner_id<>$2 AND NOT EXISTS(SELECT 1 FROM report_approvals managerq WHERE managerq.company_id=r.company_id AND managerq.report_id=r.id AND managerq.revision=r.revision AND managerq.stage='manager' AND managerq.approver_id=$2 AND managerq.decision='approved') AND EXISTS(SELECT 1 FROM report_approvals financeq WHERE financeq.company_id=r.company_id AND financeq.report_id=r.id AND financeq.revision=r.revision AND financeq.stage='finance' AND financeq.decision='pending')) OR ($3='admin' AND r.state='finance_review' AND r.owner_id<>$2 AND NOT EXISTS(SELECT 1 FROM report_approvals managerq WHERE managerq.company_id=r.company_id AND managerq.report_id=r.id AND managerq.revision=r.revision AND managerq.stage='manager' AND managerq.approver_id=$2 AND managerq.decision='approved') AND NOT EXISTS(SELECT 1 FROM memberships activeFinance WHERE activeFinance.company_id=r.company_id AND activeFinance.active AND activeFinance.role='finance') AND EXISTS(SELECT 1 FROM report_approvals financeq WHERE financeq.company_id=r.company_id AND financeq.report_id=r.id AND financeq.revision=r.revision AND financeq.stage='finance' AND financeq.decision='pending')))`;
+    const queueMine=`(${reviewerAssignment('$2','$3',true)} OR ($3='finance' AND r.state='finance_review' AND r.owner_id<>$2 AND NOT EXISTS(SELECT 1 FROM report_approvals managerq WHERE managerq.company_id=r.company_id AND managerq.report_id=r.id AND managerq.revision=r.revision AND managerq.stage='manager' AND managerq.approver_id=$2 AND managerq.decision='approved') AND EXISTS(SELECT 1 FROM report_approvals financeq WHERE financeq.company_id=r.company_id AND financeq.report_id=r.id AND financeq.revision=r.revision AND financeq.stage='finance' AND financeq.decision='pending')) OR ($3='admin' AND r.state='finance_review' AND r.owner_id<>$2 AND NOT EXISTS(SELECT 1 FROM report_approvals managerq WHERE managerq.company_id=r.company_id AND managerq.report_id=r.id AND managerq.revision=r.revision AND managerq.stage='manager' AND managerq.approver_id=$2 AND managerq.decision='approved') AND NOT EXISTS(SELECT 1 FROM memberships activeFinance WHERE activeFinance.company_id=r.company_id AND activeFinance.active AND activeFinance.role='finance') AND EXISTS(SELECT 1 FROM report_approvals financeq WHERE financeq.company_id=r.company_id AND financeq.report_id=r.id AND financeq.revision=r.revision AND financeq.stage='finance' AND financeq.decision='pending')))`;
     if(queue==='mine')filters.push(queueMine);
     if(status){values.push(status);filters.push(`r.state=$${values.length}`);}
     if(search){values.push(`%${search.replace(/[\\%_]/g,'\\$&')}%`);filters.push(`(r.title ILIKE $${values.length} ESCAPE '\\' OR EXISTS(SELECT 1 FROM expense_lines q WHERE q.company_id=r.company_id AND q.report_id=r.id AND q.removed_at IS NULL AND q.merchant ILIKE $${values.length} ESCAPE '\\') OR EXISTS(SELECT 1 FROM memberships om JOIN auth_user ou ON ou.id=om.user_id WHERE om.company_id=r.company_id AND om.id=r.owner_id AND ou.name ILIKE $${values.length} ESCAPE '\\'))`);}
@@ -144,8 +145,8 @@ export async function mutateReport(request:Request){
     if(body.action==='comment'){
       const comment=text(body.body,'Comment',4000),commentId=randomUUID();
       await c.query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[commentId,a.company_id,report.id,a.id,comment]);
-      const recipientVisibility=visibility.replaceAll('$3','m.id').replaceAll('$4','m.role');
-      const recipients=(await c.query(`SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4 WHERE m.company_id=$1 AND m.active AND m.id<>$3 AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked')) OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4)) AND ${recipientVisibility}`,[a.company_id,report.owner_id,a.id,report.id,report.revision])).rows;
+      const recipientVisibility=reportVisibility('m.id','m.role');
+      const recipients=(await c.query(`SELECT DISTINCT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$3 WHERE m.company_id=$1 AND m.active AND m.id<>$2 AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role')} OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$3)) AND ${recipientVisibility}`,[a.company_id,a.id,report.id])).rows;
       for(const recipient of recipients)await queueEmail({to:String(recipient.email),subject:`Comment on ${report.title} · Claim`,text:`${a.name} added a comment to the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
       await audit(c,a,'report.comment.created',String(report.id));return Response.json({commentId},{status:201});
     }
@@ -324,7 +325,7 @@ async function correctLocked(c:PoolClient,a:Actor,report:Row){
 }
 async function reassignLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  if(!['admin','finance'].includes(a.role))throw new HttpError(403,'Only finance or an administrator can reassign an inactive approver.');
- const approval=(await c.query('SELECT ap.*,m.active,m.user_id FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.id=$3 FOR UPDATE',[a.company_id,report.id,uuid(body.approvalId)])).rows[0];
+ const approval=(await c.query('SELECT ap.*,m.active,m.user_id FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.id=$3 AND ap.revision=$4 FOR UPDATE',[a.company_id,report.id,uuid(body.approvalId),report.revision])).rows[0];
  if(!approval||approval.decision!=='pending'||approval.active)throw new HttpError(409,'Only a pending approval assigned to an inactive member can be reassigned.');
  const replacement=uuid(body.approverId),member=(await c.query('SELECT id,role,user_id FROM memberships WHERE company_id=$1 AND id=$2 AND active',[a.company_id,replacement])).rows[0];
  if(!member||member.id===report.owner_id||(approval.stage==='manager'&&!['manager','admin'].includes(member.role))||(approval.stage==='finance'&&!['finance','admin'].includes(member.role)))throw new HttpError(400,'Choose an active, eligible reviewer other than the report owner.');
