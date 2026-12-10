@@ -7,6 +7,7 @@ import { amountMinor, calendarDate, convertExpense, exponent, normalizeMerchant,
 import { queueEmail } from './email';
 import { appOrigin } from './config';
 import { assertWritable } from './company-writable';
+import { assertInvitationCapacity } from './invitation-budget';
 
 type ImportType='employees'|'categories'|'expenses';
 type Parsed={row:number;values:Record<string,string>;errors:string[];duplicates:string[]};
@@ -65,6 +66,7 @@ export async function handleImport(request:Request){
     if(!old)await c.query("INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv) VALUES($1,$2,$3,$4,$5,$6,$7)",[batchId,a.company_id,a.id,type,key,fileHash,csv]);
     if(body.action!=='apply'){await c.query('UPDATE csv_import_batches SET result=$1::jsonb WHERE id=$2',[JSON.stringify(preview),batchId]);return Response.json({batchId,...preview});}
     if(errors.length)throw new HttpError(409,'Fix the row errors before applying this CSV import.');
+    if(type==='employees')await assertInvitationCapacity(c,a.company_id,rows.length);
     const applied:string[]=[];
     for(const r of rows){const v=r.values;
       if(type==='categories'){const id=randomUUID();await c.query('INSERT INTO categories(id,company_id,name,threshold_minor) VALUES($1,$2,$3,$4)',[id,a.company_id,v.name.trim(),v.threshold_minor||null]);applied.push(id);}
