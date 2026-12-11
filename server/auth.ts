@@ -468,23 +468,22 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
         ||enrollmentInvitation(row.payload)===invitationId))){
         return true;
       }
-      // A busy public queue can acknowledge a recent request even after its proof became stale.
-      const admittedRecently=enrollmentPrefix==='enrollment:'&&recent.rows.length>0;
+      // A public recipient spends one admission per cooldown window even if its proof changes.
+      if(enrollmentPrefix==='enrollment:'&&recent.rows.length)return true;
       const {rows:[admission]}=await client.query<{locked:boolean}>(
         "SELECT pg_try_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext($1)) AS locked",[enrollmentPrefix],
       );
-      if(!admission.locked)return admittedRecently;
+      if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // Keep a short burst and an hourly budget even when dispatch falls behind.
-        // Finishing enrollment never releases either admission early.
-        const {rows:[count]}=await client.query<{burst:number;hourly:number}>(`SELECT
-          (SELECT count(*)::int FROM (SELECT 1 FROM delivery_jobs
-            WHERE starts_with(event_key,'enrollment:') AND payload<>''
-              AND created_at>now()-interval '5 minutes' LIMIT $1) recent) AS burst,
-          (SELECT count(*)::int FROM (SELECT 1 FROM delivery_jobs
-            WHERE starts_with(event_key,'enrollment:') AND payload<>''
-              AND created_at>now()-interval '1 hour' LIMIT $2) recent) AS hourly`,[lane.pending,48]);
-        if(count.burst>=lane.pending||count.hourly>=48)return admittedRecently;
+        // Bound live mail work independently of the recipient's account or proof.
+        const {rowCount}=await client.query(`
+          SELECT 1 FROM delivery_jobs
+          WHERE starts_with(event_key,'enrollment:') AND payload<>'' AND (
+            (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
+            OR status='processing'
+            OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
+          ) LIMIT $1`,[lane.pending]);
+        if((rowCount??0)>=lane.pending)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
           SELECT j.payload,v.value AS email

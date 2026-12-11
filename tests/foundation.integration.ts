@@ -297,9 +297,9 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   const link=new URL(mail.text.split(' ').at(-1)!);
   assert.equal(link.pathname,'/sign-up');
   assert.equal(link.searchParams.get('next'),destination);
-  const {rows:[{count:reserved}]}=await query<{count:number}>(`SELECT count(*)::int AS count
-    FROM delivery_jobs WHERE starts_with(event_key,'enrollment:') AND payload<>''
-      AND created_at>now()-interval '5 minutes'`);
+  const publicJobs=async()=>Number((await query(`SELECT count(*) FROM delivery_jobs
+    WHERE starts_with(event_key,'enrollment:') AND payload<>''`)).rows[0].count);
+  const reserved=await publicJobs();
   for(let index=reserved;index<16;index++){
     assert.equal((await auth('sign-up/email',{email:`recent-enrollment-${index}@example.test`})).status,200);
   }
@@ -308,8 +308,10 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   assert.equal(beforeDispatch.status,503);
   const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},cookie);
   assert.equal(changed.status,200,await changed.clone().text());
+  const jobsBeforeReadmission=await publicJobs();
   const readmission=await Promise.all([email,stableEmail].map(address=>auth('sign-up/email',{email:address})));
   assert.deepEqual(readmission.map(response=>response.status),[200,200]);
+  assert.equal(await publicJobs(),jobsBeforeReadmission);
   assert.deepEqual(await Promise.all(readmission.map(response=>response.json())),[{success:true},{success:true}]);
   await runJobs();
   const admissions=await query<{email:string;status:string}>(`
@@ -322,8 +324,8 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   assert.equal((await auth('complete-sign-up',enrollment)).status,200);
   assert.equal((await auth('complete-sign-up',enrollment)).status,400);
   const afterDispatch=await auth('sign-up/email',{email:extra});
-  assert.equal(afterDispatch.status,503);
-  assert.deepEqual(await afterDispatch.json(),await beforeDispatch.json());
+  assert.equal(afterDispatch.status,200);
+  assert.deepEqual(await afterDispatch.json(),{success:true});
   await transaction(async client=>{
     await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext('enrollment:'))");
     for(const address of [email,freshEmail]){
@@ -2523,23 +2525,6 @@ test('signup requires a queued email while invitations and password reset record
   const retry=await auth('sign-up/email',{email});
   assert.equal(retry.status,200);
   assert.ok(await enrollmentToken(email));
-});
-
-test('public signup keeps an hourly admission budget across short windows',async context=>{
-  await clearOutbox();
-  await query('DELETE FROM request_limits');
-  context.after(clearOutbox);
-  for(let window=0;window<3;window++){
-    for(let index=0;index<16;index++){
-      const email=`signup-hour-${window}-${index}@example.test`;
-      assert.equal((await auth('sign-up/email',{email})).status,200);
-    }
-    await query("UPDATE delivery_jobs SET created_at=created_at-interval '6 minutes' WHERE starts_with(event_key,'enrollment:')");
-  }
-  const email='next-hourly-signup@example.test';
-  assert.equal((await auth('sign-up/email',{email})).status,503);
-  await query("UPDATE delivery_jobs SET created_at=now()-interval '61 minutes' WHERE starts_with(event_key,'enrollment:') AND created_at<now()-interval '17 minutes'");
-  assert.equal((await auth('sign-up/email',{email})).status,200);
 });
 
 test('deferred enrollment keeps password reset and invitation delivery available',async()=>{
