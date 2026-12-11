@@ -355,7 +355,7 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-type DeliveryPreference = 'account-send' | 'account-reset' | 'account-enrollment' | 'account-receipt' | 'company';
+type DeliveryPreference = 'public-enrollment' | 'account-send' | 'account-reset' | 'account-enrollment' | 'account-receipt' | 'company';
 
 const eligibleAccountSend = `company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
   AND (managed_phase IS NULL OR managed_phase='prepared' OR (status='retry' AND managed_phase='unknown'))`;
@@ -366,7 +366,9 @@ const overdueInvitationReceipt = `COALESCE(managed_phase IN ('unknown','receipte
 )`;
 const expiredReceiptDetail = 'The invitation expired and the automatic receipt lookup window ended without confirmation';
 
-export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
+export async function runJobs(
+  transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send', second:DeliveryPreference='company',
+) {
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
@@ -388,7 +390,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
-    const preference:DeliveryPreference=i===1?'company':first;
+    const preference:DeliveryPreference=i===1?second:first;
     const job = await transaction(async client => (await client.query<Job>(`
       WITH due AS (
         SELECT id,status FROM delivery_jobs
@@ -398,6 +400,8 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         ) AND NOT (${overdueInvitationReceipt})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
+          WHEN $1::text='public-enrollment' AND (${eligibleAccountSend}) AND attempts=0
+            AND starts_with(event_key,'enrollment:') THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
             AND EXISTS (
               SELECT 1 FROM auth_verification v
@@ -621,7 +625,7 @@ export async function runManagedTick() {
     pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
     runJobs(undefined,2,'account-receipt'),
     runJobs(undefined,2,'account-reset'),
-    runJobs(undefined,2,'account-enrollment'),
+    runJobs(undefined,2,'account-enrollment','public-enrollment'),
     runJobs(undefined,2),
   ]);
   return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};

@@ -2560,6 +2560,30 @@ test('unresolved enrollment receipts release admission when their reservation ex
   assert.equal((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='uncertain'")).rows[0].n,16);
 });
 
+test('public enrollment reserves a managed dispatch slot below its sustained admission limit',async context=>{
+  await clearOutbox();
+  await query('DELETE FROM request_limits');
+  context.after(clearOutbox);
+  const admitted:string[]=[];
+  for(const count of [16,12]){
+    for(let index=0;index<count;index++){
+      const email=`reserved-window-${admitted.length}@example.invalid`;
+      assert.equal((await auth('sign-up/email',{email})).status,200);
+      admitted.push(email);
+    }
+    await query("UPDATE delivery_jobs SET created_at=created_at-interval '2 minutes' WHERE starts_with(event_key,'enrollment:')");
+  }
+  const waiting='reserved-window-waiting@example.invalid';
+  assert.equal((await auth('sign-up/email',{email:waiting})).status,503);
+  assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[waiting])).rowCount,0);
+  const aws=await startAwsFixture();
+  try {
+    await mockMail(aws,async()=>{ await runManagedTick(); });
+    assert.ok(aws.emailRequests.some(row=>row.recipients.includes(admitted[0])));
+  } finally { await aws.close(); }
+  assert.equal((await auth('sign-up/email',{email:waiting})).status,503);
+});
+
 test('deferred enrollment keeps password reset and invitation delivery available',async()=>{
   await query('DELETE FROM auth_rate_limit');
   await query('DELETE FROM request_limits');

@@ -475,12 +475,17 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       );
       if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // Reserve public capacity for one minute regardless of the worker's outcome.
-        const {rowCount}=await client.query(`
-          SELECT 1 FROM delivery_jobs
-          WHERE starts_with(event_key,'enrollment:') AND created_at>now()-interval '1 minute'
-          LIMIT $1`,[lane.pending]);
-        if((rowCount??0)>=lane.pending)return false;
+        // The worker reserves one fresh public send per minute. Leave room for delayed ticks.
+        const sustainedLimit=28;
+        const {rows:[reservations]}=await client.query<{burst:number;sustained:number}>(`
+          SELECT count(*) FILTER (WHERE created_at>now()-interval '1 minute')::int AS burst,
+            count(*)::int AS sustained
+          FROM (
+            SELECT created_at FROM delivery_jobs
+            WHERE starts_with(event_key,'enrollment:') AND created_at>now()-interval '30 minutes'
+            LIMIT $1
+          ) reserved`,[sustainedLimit]);
+        if(reservations.burst>=lane.pending||reservations.sustained>=sustainedLimit)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
           SELECT j.payload,v.value AS email
