@@ -2093,9 +2093,13 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       await runManagedTick();
       assert.equal(await markerRevision(accepted),0,'The legacy marker survives when the report is outside the managed batch');
       const earlierIds=earlierReports.map(row=>row.id);
-      await query("DELETE FROM delivery_jobs WHERE company_id=$1 AND split_part(event_key,':',2)=ANY($2::text[])",[company,earlierIds]);
-      await query('DELETE FROM report_due_reminders WHERE company_id=$1 AND report_id=ANY($2::uuid[])',[company,earlierIds]);
-      await query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,earlierIds]);
+      await transaction(async client=>{
+        const jobFilter="company_id=$1 AND split_part(event_key,':',2)=ANY($2::text[])";
+        await client.query(`DELETE FROM delivery_attempts WHERE job_id IN (SELECT id FROM delivery_jobs WHERE ${jobFilter})`,[company,earlierIds]);
+        await client.query(`DELETE FROM delivery_jobs WHERE ${jobFilter}`,[company,earlierIds]);
+        await client.query('DELETE FROM report_due_reminders WHERE company_id=$1 AND report_id=ANY($2::uuid[])',[company,earlierIds]);
+        await client.query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,earlierIds]);
+      });
 
       await runManagedTick();
       assert.equal(await markerRevision(superseded),0,'A report with an in-flight legacy job waits for its outcome');
