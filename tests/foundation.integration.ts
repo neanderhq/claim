@@ -170,6 +170,7 @@ test('empty-install migrations, real authentication, company administration and 
   await tenantAuth().updateUser(native.uid,{emailVerified:false});
   assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,403);
   await tenantAuth().updateUser(native.uid,{emailVerified:true});
+  assert.equal(await sharedSetupCount(),beforeAnonymous);
   const competing=await Promise.all([setup(request('/api/setup',companyForm,adminCookie)),setup(request('/api/setup',companyForm,adminCookie))]);
   assert.deepEqual(competing.map(response=>response.status).sort(),[201,409]);
   const companyA=(await competing.find(response=>response.status===201)!.json()).companyId as string;
