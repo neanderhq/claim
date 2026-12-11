@@ -9,7 +9,7 @@ import { assertWritable } from './company-writable';
 import { publisherEmail } from './publisher';
 import { assertInvitationCapacity } from './invitation-budget';
 import { transaction } from './transaction';
-import { actor, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
+import { actor, assertLimitAvailable, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
 const roles = ['admin','finance','manager','employee'];
 function role(value: unknown) { if (typeof value !== 'string' || !roles.includes(value)) throw new HttpError(400,'Choose a valid role.'); return value; }
 function currency(value: unknown) { const code = text(value,'Currency'); if (!Intl.supportedValuesOf('currency').includes(code)) throw new HttpError(400,'Choose an ISO currency.'); return code; }
@@ -63,11 +63,18 @@ async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId:
 
 export async function bootstrap(request: Request) {
   sameOrigin(request);
-  // Global durable limit does not trust spoofable proxy/IP headers.
-  await limit('company-bootstrap', 5);
-  const session = await identity(request), body = await jsonBody(request);
+  const accountLimit = 5;
+  const sharedLimit = 60;
+  const session = await identity(request, async userId => {
+    // A locally recognized session can spend lookup attempts before remote verification.
+    await assertLimitAvailable(`company-bootstrap:${userId}`,accountLimit);
+    await limit(`company-bootstrap-lookup:${userId}`,accountLimit);
+  });
+  await limit(`company-bootstrap:${session.user.id}`,accountLimit);
+  const body = await jsonBody(request);
   if (!session.user.emailVerified || !session.tenantEmailVerified) throw new HttpError(403,'Verify your email before setting up your company.');
   if (session.user.email.toLowerCase() !== await publisherEmail()) throw new HttpError(403,'Sign in with the email address you published with in Neander.');
+  await limit('company-bootstrap',sharedLimit);
   const name = text(body.name,'Company name'), code = currency(body.currency), receipt = threshold(body.receiptThresholdMinor ?? '0');
   const companyId = randomUUID();
   await transaction(async client => {

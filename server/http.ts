@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { getSession } from './auth';
 import { appOrigin } from './config';
-import { query } from '../db/client';
+import { getPool, query } from '../db/client';
 export class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
 export class IdentityLockBusy extends HttpError {
   constructor(message:string) { super(409,message); }
@@ -10,13 +11,21 @@ export class IdentityLockBusy extends HttpError {
 export function sameOrigin(request: Request) {
   if (request.headers.get('origin') !== appOrigin() || request.headers.get('sec-fetch-site') === 'cross-site') throw new HttpError(403, 'Open Claim from its configured address and try again.');
 }
-export async function limit(key: string, max = 60) {
+export async function takeLimit(key: string, max: number, client?: PoolClient) {
   const hash = createHash('sha256').update(key).digest('hex');
-  const result = await query(`INSERT INTO request_limits (key,count,expires_at) VALUES ($1,1,now()+interval '1 minute') ON CONFLICT (key) DO UPDATE SET count=CASE WHEN request_limits.expires_at < now() THEN 1 ELSE request_limits.count+1 END, expires_at=CASE WHEN request_limits.expires_at < now() THEN now()+interval '1 minute' ELSE request_limits.expires_at END RETURNING count`, [hash]);
-  if (Number(result.rows[0].count) > max) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
+  const result = await (client ?? getPool()).query(`INSERT INTO request_limits (key,count,expires_at) VALUES ($1,1,now()+interval '1 minute') ON CONFLICT (key) DO UPDATE SET count=CASE WHEN request_limits.expires_at < now() THEN 1 ELSE request_limits.count+1 END, expires_at=CASE WHEN request_limits.expires_at < now() THEN now()+interval '1 minute' ELSE request_limits.expires_at END RETURNING count`, [hash]);
+  return Number(result.rows[0].count) <= max;
 }
-export async function identity(request: Request) {
-  const session = await getSession(request);
+export async function limit(key: string, max = 60) {
+  if (!await takeLimit(key, max)) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
+}
+export async function assertLimitAvailable(key: string, max: number) {
+  const hash = createHash('sha256').update(key).digest('hex');
+  const result = await query('SELECT 1 FROM request_limits WHERE key=$1 AND expires_at>=now() AND count>=$2', [hash,max]);
+  if (result.rowCount) throw new HttpError(429, 'Too many attempts. Try again in one minute.');
+}
+export async function identity(request: Request, beforeLookup?: (userId: string) => Promise<void>) {
+  const session = await getSession(request,beforeLookup);
   if (!session) throw new HttpError(401, 'Sign in to Claim to continue.');
   return session;
 }

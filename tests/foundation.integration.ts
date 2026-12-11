@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, before, after } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import crypto, { createHash, createHmac, randomUUID } from 'node:crypto';
+import crypto, { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -21,7 +21,7 @@ import { POST as tick } from '../app/api/jobs/tick/route';
 import { tickToken } from '../server/scheduling';
 import { seal, unseal, queueEmail, sealRequest } from '../server/email';
 import { runJobs, runTick, runManagedTick, authenticateTick, retryDelivery } from '../server/automation';
-import { eligibleVersionedAccountLink } from '../server/auth';
+import { authPost, eligibleVersionedAccountLink } from '../server/auth';
 import { HttpError } from '../server/http';
 import { transaction } from '../server/transaction';
 import { nativeUser, tenantAuth } from '../server/managed-auth';
@@ -30,7 +30,16 @@ import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 import { readEnrollmentLink } from '../scripts/synthetic-signup';
 const origin='http://127.0.0.1:3000', password='Initial-password-12345';
 const preparedTestDelivery = () => sealRequest(JSON.stringify({ to: ['queued@example.test'], subject: 'Queue fixture', text: 'Fictional queue notice' }));
-function request(path:string, body?:unknown, cookie='',company='',extra:Record<string,string>={}) { return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{}),...extra},...(body===undefined?{}:{body:JSON.stringify(body)})}); }
+const fixtureEdgeKey='fictional-loopback-only-edge-requester-fixture';
+function request(path:string, body?:unknown, cookie='', company='', extra:Record<string,string>={}) {
+  const headers:Record<string,string>={Origin:origin,'Content-Type':'application/json',...(cookie?{cookie}:{}),...(company?{'x-claim-company':company}:{})};
+  if(process.env.CLAIM_EDGE_REQUESTER_SECRET===fixtureEdgeKey) {
+    const subject=(body as {email?:string}|undefined)?.email??path;
+    const signal=`${Math.floor(Date.now()/1000)}.${createHash('sha256').update(subject).digest('hex')}`;
+    headers['x-claim-edge-requester']=signal+'.'+createHmac('sha256',fixtureEdgeKey).update(signal).digest('hex');
+  }
+  return new Request(origin+path,{method:body===undefined?'GET':'POST',headers:{...headers,...extra},...(body===undefined?{}:{body:JSON.stringify(body)})});
+}
 function cookies(response:Response) {return response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');}
 async function auth(path:string,body?:unknown,cookie='') {return (body===undefined?authGET:authPOST)(request('/api/auth/'+path,body,cookie));}
 async function signup(email:string) {
@@ -112,8 +121,8 @@ test('auth rate limits use canonical action buckets and prune expired rows', asy
   assert.equal((await auth('sign-in/email?source=test', { email: 'invalid' })).status, 400);
   assert.equal((await auth('request-password-reset', { email: 'invalid' })).status, 400);
 
-  const expiredKeys = [hash(signIn), hash(`${signIn}:invalid`)];
-  const activeKeys = [hash(reset), hash(`${reset}:invalid`)];
+  const expiredKeys = [hash(signIn)];
+  const activeKeys = [hash(reset)];
   const counts = async () => new Map((await query<{key: string; count: number}>(
     'SELECT key, count FROM request_limits',
   )).rows.map(({ key, count }) => [key, count]));
@@ -148,6 +157,11 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await me(request('/api/me'))).status,401);
   const companyForm={name:'Company A',currency:'EUR'};
   assert.equal((await setup(request('/api/setup',{},adminCookie,'',{Origin:'https://attacker.test'}))).status,403);
+  const sharedSetupKey=createHash('sha256').update('company-bootstrap').digest('hex');
+  const sharedSetupCount=async()=>Number((await query('SELECT count FROM request_limits WHERE key=$1',[sharedSetupKey])).rows[0]?.count??0);
+  const beforeAnonymous=await sharedSetupCount();
+  for(let i=0;i<6;i++)assert.equal((await setup(request('/api/setup',{}))).status,401);
+  assert.equal(await sharedSetupCount(),beforeAnonymous);
   assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,409);
   fixturePublisher=adminEmail;
   assert.equal((await setup(request('/api/setup',companyForm,otherCookie))).status,403);
@@ -156,6 +170,7 @@ test('empty-install migrations, real authentication, company administration and 
   await tenantAuth().updateUser(native.uid,{emailVerified:false});
   assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,403);
   await tenantAuth().updateUser(native.uid,{emailVerified:true});
+  assert.equal(await sharedSetupCount(),beforeAnonymous);
   const competing=await Promise.all([setup(request('/api/setup',companyForm,adminCookie)),setup(request('/api/setup',companyForm,adminCookie))]);
   assert.deepEqual(competing.map(response=>response.status).sort(),[201,409]);
   const companyA=(await competing.find(response=>response.status===201)!.json()).companyId as string;
@@ -163,6 +178,15 @@ test('empty-install migrations, real authentication, company administration and 
   await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update('company-bootstrap').digest('hex')]);
   assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,409);
   const companyB=await createCompany(otherCookie,'Company B');
+  // A remote identity check would reject the changed email before returning the quota error.
+  const changedEmail='setup-quota@example.test';
+  await query('UPDATE auth_user SET email=$1 WHERE email=$2',[changedEmail,adminEmail]);
+  try {
+    assert.equal((await me(request('/api/me',undefined,adminCookie))).status,401);
+    assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,429);
+  } finally {
+    await query('UPDATE auth_user SET email=$1 WHERE email=$2',[adminEmail,changedEmail]);
+  }
   const a=await snapshot(adminCookie,companyA),b=await snapshot(otherCookie,companyB);
   assert.equal(a.people.length,1);assert.equal(b.people.length,1);
   assert.equal((await settings(request('/api/settings',undefined,adminCookie,companyB,{'x-claim-role':'admin'}))).status,403);
@@ -268,7 +292,23 @@ test('empty-install migrations, real authentication, company administration and 
   assert.equal((await query("SELECT count(*)::int n FROM memberships WHERE company_id=$1 AND role='admin' AND active",[companyA])).rows[0].n,1);
   assert.ok(Number((await query('SELECT count(*)::int n FROM foundation_audit')).rows[0].n)>=10);
 });
+test('production sign-in requires an edge signing secret',async()=>{
+  const env:Record<string,string|undefined>=process.env;
+  const savedEnvironment=env.NODE_ENV, savedSecret=env.CLAIM_EDGE_REQUESTER_SECRET;
+  env.NODE_ENV='production';
+  delete env.CLAIM_EDGE_REQUESTER_SECRET;
+  try {
+    await assert.rejects(authPost(request('/api/auth/sign-in/email',{}),'sign-in/email',{}),{status:503});
+  } finally {
+    if(savedEnvironment===undefined)delete env.NODE_ENV;
+    else env.NODE_ENV=savedEnvironment;
+    if(savedSecret===undefined)delete env.CLAIM_EDGE_REQUESTER_SECRET;
+    else env.CLAIM_EDGE_REQUESTER_SECRET=savedSecret;
+  }
+});
+
 test('pending public enrollment leaves workspace reads, sign-in, and approved enrollment available',async t=>{
+  await query('DELETE FROM request_limits');
   const email='pending-enrollment@example.test';
   const independent='independent-enrollment@example.test';
   const adminCookie=await signin('admin@example.test');
@@ -548,7 +588,7 @@ test('a verified mailbox reset can wait for an unsuccessful sign-in for the same
   const waiting:Promise<Response>[]=[];
   try{
     await Promise.race([hold.promise,signIn.then(()=>assert.fail('Expected the password check to wait'))]);
-    const bucket=createHash('sha256').update('auth:/api/auth/reset-password:').digest('hex');
+    const bucket=createHash('sha256').update('auth:/api/auth/reset-password').digest('hex');
     const count=async()=>Number((await query('SELECT count FROM request_limits WHERE key=$1',[bucket])).rows[0]?.count??0);
     const before=await count();
     waiting.push(...[0,1].map(()=>auth('reset-password',{token,newPassword})));
@@ -814,8 +854,54 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const unknown=await auth('request-password-reset',{email:'absent@example.test'});const known=await auth('request-password-reset',{email});assert.deepEqual(await unknown.json(),await known.json());
   assert.equal((await auth('request-password-reset',{email,redirectTo:'https://evil.test'})).status,403);
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
-  const attempts=[];for(let i=0;i<7;i++)attempts.push((await auth('sign-in/email',{email,password:'incorrect-password-12345'})).status);
-  assert.ok(attempts.includes(429),'Authentication rate limiting must reject excess attempts');
+  const saved=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  const secret=randomBytes(32).toString('hex');
+  process.env.CLAIM_EDGE_REQUESTER_SECRET=secret;
+  const requesterA=randomBytes(32).toString('hex'),requesterB=randomBytes(32).toString('hex');
+  const from=(requester:string,action:string,body:unknown,{age=0,invalidSignature=false}={})=>{
+    const signal=`${Math.floor(Date.now()/1000)-age}.${requester}`;
+    const signed=createHmac('sha256',secret).update(signal).digest('hex');
+    const signature=invalidSignature?(signed[0]==='0'?'1':'0')+signed.slice(1):signed;
+    return authPOST(request('/api/auth/'+action,body,'','',{'x-claim-edge-requester':`${signal}.${signature}`}));
+  };
+  try {
+    assert.equal((await auth('sign-in/email',{email})).status,403);
+    assert.equal((await from(requesterA,'sign-in/email',{email},{invalidSignature:true})).status,403);
+    assert.equal((await from(requesterA,'sign-in/email',{email},{age:120})).status,403);
+    for(let i=0;i<5;i++)assert.equal((await from(requesterA,'sign-in/email',{email})).status,401);
+    assert.equal((await from(requesterA,'sign-in/email',{email})).status,429);
+    assert.equal((await from(requesterB,'sign-in/email',{email})).status,401);
+    assert.equal((await from(requesterB,'sign-in/email',{email,password:'Reset-password-12345'})).status,200);
+    const legacyEmail='legacy-account-across-sources@example.test',legacyId=randomUUID();
+    await query('INSERT INTO auth_user(id,name,email,email_verified) VALUES($1,$2,$3,true)',[legacyId,'Legacy sign-in fixture',legacyEmail]);
+    await query("INSERT INTO auth_account(id,account_id,provider_id,user_id,password) VALUES($1,$2,'credential',$2,$3)",
+      [randomUUID(),legacyId,await hashPassword(password)]);
+    for(let attempt=0;attempt<5;attempt++){
+      const requester=randomBytes(32).toString('hex');
+      assert.equal((await from(requester,'sign-in/email',{email:legacyEmail,password:'Incorrect fixture password'})).status,401);
+    }
+    const otherRequester=randomBytes(32).toString('hex');
+    assert.equal((await from(otherRequester,'sign-in/email',{email:legacyEmail,password})).status,429);
+    assert.equal((await from(otherRequester,'sign-in/email',{email,password:'Reset-password-12345'})).status,200);
+
+    const recoveryCounts=async()=>(await query<{jobs:number;tokens:number}>(`SELECT
+      (SELECT count(*)::int FROM delivery_jobs) AS jobs,
+      (SELECT count(*)::int FROM auth_verification WHERE value=(SELECT id FROM auth_user WHERE email=$1)) AS tokens`,[email])).rows[0];
+    const beforeRecovery=await recoveryCounts();
+    assert.equal((await from(requesterA,'request-password-reset',{email})).status,200);
+    const firstReset=new URL((await queued(email,'Reset')).text.split(' ').at(-1)!).searchParams.get('token');
+    assert.ok(firstReset);
+    for(let i=0;i<2;i++)assert.equal((await from(requesterA,'request-password-reset',{email})).status,200);
+    const atMailboxCap=await recoveryCounts();
+    assert.deepEqual(atMailboxCap,{jobs:beforeRecovery.jobs+3,tokens:beforeRecovery.tokens+3});
+    assert.equal((await from(requesterA,'request-password-reset',{email})).status,429);
+    assert.equal((await from(requesterB,'request-password-reset',{email})).status,200);
+    assert.deepEqual(await recoveryCounts(),atMailboxCap);
+    assert.equal((await from(requesterB,'reset-password',{token:firstReset,newPassword:'Capped-reset-password-12345'})).status,200);
+  } finally {
+    if(saved===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+    else process.env.CLAIM_EDGE_REQUESTER_SECRET=saved;
+  }
 });
 
 for(const action of ['change-password','reset-password'] as const) {
@@ -1230,12 +1316,12 @@ test('requesting a reset waits for a concurrent legacy sign-in before queuing ma
     for(const address of [email,secondEmail]) {
       started.push(auth('request-password-reset',{email:address}).finally(()=>{completed++;}));
     }
-    const admitted=[email,secondEmail].map(address=>createHash('sha256').update('auth:/api/auth/request-password-reset:'+address).digest('hex'));
-    for(let turn=0;turn<100;turn++) {
-      if((await gate.query('SELECT key FROM request_limits WHERE key=ANY($1)',[admitted])).rowCount===2)break;
+    const budget=createHash('sha256').update('auth:/api/auth/request-password-reset').digest('hex');
+    const admitted=async()=>Number((await gate.query('SELECT count FROM request_limits WHERE key=$1',[budget])).rows[0]?.count??0);
+    for(let turn=0;turn<100&&await admitted()<2;turn++) {
       await new Promise(resolve=>setTimeout(resolve,10));
     }
-    assert.equal((await gate.query('SELECT key FROM request_limits WHERE key=ANY($1)',[admitted])).rowCount,2);
+    assert.equal(await admitted(),2);
     const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},unrelated);
     assert.equal(changed.status,200,JSON.stringify(await changed.clone().json()));
     assert.equal(completed,0,'Both held account operations remain pending during the unrelated update');
@@ -1450,9 +1536,11 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       await query("UPDATE auth_verification SET expires_at=now()-interval '1 second' WHERE identifier=$1",[expiredReset.resetIdentifier]);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '6 minutes' WHERE id=$1",[expiredResetJob.id]);
       const oldVersionJobs:string[]=[];
-      const recipientBudget=createHash('sha256').update('auth:/api/auth/request-password-reset:'+message.to).digest('hex');
+      const requester=createHash('sha256').update(message.to).digest('hex');
+      const budgets=[`auth:requester:request-password-reset:${requester}`,`auth:recovery-mail:${account.id}`]
+        .map(key=>createHash('sha256').update(key).digest('hex'));
       for(let index=0;index<3;index++) {
-        await query('DELETE FROM request_limits WHERE key=$1',[recipientBudget]);
+        await query('DELETE FROM request_limits WHERE key=ANY($1)',[budgets]);
         assert.equal((await auth('request-password-reset',{email:message.to})).status,200);
         const earlier=await queued(message.to,'Reset');
         assert.ok(earlier.resetIdentifier);
@@ -1591,7 +1679,7 @@ const workerRestart=()=>promisify(execFile)(process.execPath,[
   "const a=await import('./server/automation.ts');await a.runJobs();const d=await import('./db/client.ts');await d.getPool().end()",
 ],{cwd:process.cwd(),env:process.env,timeout:30000});
 async function mockMail(aws:Awaited<ReturnType<typeof startAwsFixture>>,testFixture:()=>Promise<void>) {
-  const environment={...aws.environment,NODE_ENV:'production'};
+  const environment={...aws.environment,NODE_ENV:'production',CLAIM_EDGE_REQUESTER_SECRET:fixtureEdgeKey};
   const previous=Object.entries(environment).map(([key])=>[key,process.env[key]] as const);
   Object.assign(process.env,environment);
   try {await testFixture();}
@@ -2475,15 +2563,34 @@ test('deferred enrollment keeps password reset and invitation delivery available
     const operatorEmail='enrollment-operator@example.invalid';
     fixturePublisher=waiting;
     assert.equal((await auth('sign-up/email',{email:operatorEmail,callbackURL:'/setup'})).status,429);
-    const operator=await publisherSignup(operatorEmail);
-    assert.equal(operator.status,200);
-    assert.equal(cookies(operator),'');
+    const previousKey=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+    const requester=randomBytes(32).toString('hex'),signingKey=randomBytes(32).toString('hex');
+    const signedSignup=(body:Record<string,unknown>)=>{
+      const signal=`${Math.floor(Date.now()/1000)}.${requester}`;
+      const signature=createHmac('sha256',signingKey).update(signal).digest('hex');
+      return authPOST(request('/api/auth/sign-up/email',body,'','',{'x-claim-edge-requester':`${signal}.${signature}`}));
+    };
+    process.env.CLAIM_EDGE_REQUESTER_SECRET=signingKey;
+    try {
+      for(let index=0;index<5;index++) {
+        assert.equal((await signedSignup({email:`limited-signup-${index}@example.invalid`})).status,429);
+      }
+      const requesterBudget=createHash('sha256').update(`auth:requester:sign-up/email:${requester}`).digest('hex');
+      assert.equal((await query('SELECT count FROM request_limits WHERE key=$1',[requesterBudget])).rows[0].count,5);
+      fixturePublisher=operatorEmail;
+      const operator=await signedSignup({email:operatorEmail,callbackURL:'/setup'});
+      assert.equal(operator.status,200);
+      assert.equal(cookies(operator),'');
+      const invitee=await signedSignup({email:inviteEmail,callbackURL});
+      assert.equal(invitee.status,200);
+      assert.equal(cookies(invitee),'');
+    } finally {
+      if(previousKey===undefined)delete process.env.CLAIM_EDGE_REQUESTER_SECRET;
+      else process.env.CLAIM_EDGE_REQUESTER_SECRET=previousKey;
+    }
     assert.equal((await query('SELECT id FROM auth_user WHERE email=$1',[operatorEmail])).rowCount,0);
     const operatorToken=await enrollmentToken(operatorEmail);
     assert.ok(operatorToken);
-    const invitee=await auth('sign-up/email',{email:inviteEmail,callbackURL});
-    assert.equal(invitee.status,200);
-    assert.equal(cookies(invitee),'');
     const firstInviteToken=await enrollmentToken(inviteEmail);
     assert.ok(firstInviteToken);
     assert.equal((await auth('sign-up/email',{email:inviteEmail,callbackURL})).status,200);
