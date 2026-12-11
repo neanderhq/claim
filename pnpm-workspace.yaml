@@ -1,7 +1,9 @@
 allowBuilds:
   '@firebase/util': false
+  esbuild: set this to true or false
   protobufjs: false
   re2: false
+  tesseract.js: set this to true or false
 # CI and publishing install without dependency lifecycle scripts.
 overrides:
   "minimatch@>=11.0.6 <11.0.10": "11.0.10"

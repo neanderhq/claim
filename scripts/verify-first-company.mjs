@@ -68,7 +68,7 @@ async function queued(to,prefix){
 async function signup(page,email,name){
  await page.getByLabel('Email address').fill(email);
  await page.getByRole('button',{name:'Create account',exact:true}).click();
- await expect(page.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
+ await expect(page.getByRole('status')).toHaveText('Check your email for instructions to continue with Claim.');
  assert.equal((await page.request.get(origin+'/api/me')).status(),401);
  await page.goto(await queued(email,'Verify your email'));
  const emailField=page.getByLabel('Email address');

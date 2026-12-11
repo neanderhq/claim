@@ -135,7 +135,7 @@ async function main(){
   await enrollmentPage.getByLabel('Email address').fill(invitee);
   const submitSignup=enrollmentPage.getByRole('button',{name:'Create account',exact:true});
   await submitSignup.click();
-  await expect(enrollmentPage.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
+  await expect(enrollmentPage.getByRole('status')).toHaveText('Check your email for instructions to continue with Claim.');
   await expect(enrollmentPage).toHaveURL(signupPageURL.href);
   await json(await enrollmentPage.request.get(origin+'/api/me'),401);
   await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
