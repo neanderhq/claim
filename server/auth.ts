@@ -5,7 +5,7 @@ import type { PoolClient } from 'pg';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPasswordSignInPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
-import { isSyntheticTestRecipient, queueEmail, unseal } from './email';
+import { queueEmail, unseal } from './email';
 import { HttpError, IdentityLockBusy, limit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { TenantPasswordEnrollmentNotStarted } from './tenant-password-enrollment';
@@ -445,7 +445,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       : companySetup
       ? {name:':setup',limit:12,pending:4,prefix:'enrollment-setup:'}
       : {name:'',limit:400,pending:16,prefix:'enrollment:'};
-    if(!lane.name&&isSyntheticTestRecipient(email)&&!['localhost','127.0.0.1','[::1]'].includes(new URL(appOrigin()).hostname)) {
+    if(!lane.name&&/\.(?:test|invalid|localhost|example)$/i.test(email)&&!['localhost','127.0.0.1','[::1]'].includes(new URL(appOrigin()).hostname)) {
       return Response.json({success:true});
     }
     const signupBudget='auth:/api/auth/sign-up/email'+lane.name;
@@ -485,7 +485,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
             count(*)::int AS sustained
           FROM (
             SELECT created_at FROM delivery_jobs
-            WHERE starts_with(event_key,'enrollment:') AND created_at>now()-interval '30 minutes'
+            WHERE starts_with(event_key,'enrollment:') AND payload<>'' AND created_at>now()-interval '30 minutes'
             LIMIT $1
           ) reserved`,[sustainedLimit]);
         if(reservations.burst>=lane.pending||reservations.sustained>=sustainedLimit)return false;

@@ -2575,12 +2575,13 @@ test('hosted signup keeps synthetic addresses out of the public mail reservation
     method:'POST',headers:{Origin:hostedOrigin,'Content-Type':'application/json'},body:JSON.stringify({email}),
   }));
   for(let index=0;index<17;index++){
-    const response=await signupAtHostedOrigin(`blocked-recipient-${index}@example.test`);
+    const reserved=['test','invalid','localhost','example'][index%4];
+    const response=await signupAtHostedOrigin(`blocked-recipient-${index}@mail.${reserved}`);
     assert.equal(response.status,200);
     assert.deepEqual(await response.json(),{success:true});
   }
   assert.equal((await query("SELECT id FROM delivery_jobs WHERE starts_with(event_key,'enrollment:')")).rowCount,0);
-  const delivery='deliverable-on-hosted-signup@example.invalid';
+  const delivery='deliverable-on-hosted-signup@claim.example.org';
   assert.equal((await signupAtHostedOrigin(delivery)).status,200);
   assert.ok(await enrollmentToken(delivery));
 });
@@ -2602,15 +2603,21 @@ test('public enrollment reserves a managed dispatch slot below its sustained adm
   assert.equal((await auth('sign-up/email',{email:waiting})).status,503);
   assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[waiting])).rowCount,0);
   await query("UPDATE auth_verification SET expires_at=now()-interval '1 second' WHERE value=$1",[admitted[0]]);
-  for(let index=0;index<10;index++){
-    await queueEmail({to:`competing-mail-${index}@example.invalid`,subject:'Fictional fixture',text:'Fictional enrollment capacity fixture'},
-      `competing-mail:${index}`);
-  }
-  const aws=await startAwsFixture();
+  const aws=await startAwsFixture({emailResponses:[429]});
   try {
-    await mockMail(aws,async()=>{ await runManagedTick(); });
-    assert.ok(aws.emailRequests.some(row=>row.recipients.includes(admitted[1])));
-    assert.ok(aws.emailRequests.every(row=>!row.recipients.includes(admitted[0])));
+    await mockMail(aws,async()=>{
+      await runJobs(fetch,1,'public-enrollment');
+      const initial=aws.emailRequests.find(row=>row.recipients.includes(admitted[1]));
+      assert.equal(initial?.status,429);
+      await query("UPDATE delivery_jobs SET next_at=now() WHERE status='retry' AND starts_with(event_key,'enrollment:')");
+      for(let index=0;index<10;index++){
+        await queueEmail({to:`competing-mail-${index}@example.invalid`,subject:'Fictional fixture',text:'Fictional enrollment capacity fixture'},
+          `competing-mail:${index}`);
+      }
+      await runManagedTick();
+      assert.ok(aws.emailRequests.some(row=>row.recipients.includes(admitted[1])&&row.key===initial?.key&&row.status===202));
+      assert.ok(aws.emailRequests.every(row=>!row.recipients.includes(admitted[0])));
+    });
   } finally { await aws.close(); }
   assert.equal((await auth('sign-up/email',{email:waiting})).status,503);
 });

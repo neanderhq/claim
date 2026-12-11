@@ -400,7 +400,7 @@ export async function runJobs(
         ) AND NOT (${overdueInvitationReceipt})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
-          WHEN $1::text='public-enrollment' AND (${eligibleAccountSend}) AND attempts=0
+          WHEN $1::text='public-enrollment' AND (${eligibleAccountSend})
             AND starts_with(event_key,'enrollment:') AND EXISTS (
               SELECT 1 FROM auth_verification v
               WHERE v.identifier=split_part(delivery_jobs.event_key,':',2) AND v.expires_at>now()
@@ -431,7 +431,9 @@ export async function runJobs(
             AND status IN ('queued','uncertain') THEN 0
           WHEN ${eligibleAccountSend} THEN 1
           ELSE 2
-        END,(event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        END,
+          CASE WHEN $1::text='public-enrollment' AND starts_with(event_key,'enrollment:') THEN created_at END,
+          (event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
       FROM due WHERE j.id=due.id
