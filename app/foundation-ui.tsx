@@ -29,6 +29,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
   const router=useRouter();
   const pathname=usePathname(),searchParams=useSearchParams();
   const [message,setMessage]=useState(''),[busy,setBusy]=useState(false);
+  const [submitFailed,setSubmitFailed]=useState(false);
   const [invitationSession,setInvitationSession]=useState<boolean|null>(null);
   const heading=useRef<HTMLHeadingElement>(null);
   const form=useRef<HTMLFormElement>(null);
@@ -37,6 +38,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
   const nextPath=safeNextPath(searchParams.get('next'));
   const enrollmentToken=mode==='sign-up' ? searchParams.get('token') : null;
   const enrollmentEmailError=enrollmentToken&&message==='This link does not match the email address you entered.' ? message : '';
+  const claimError=submitFailed&&(mode==='setup'||nextPath==='/setup')&&enrollmentEmailError==='' ? message : '';
   const invitationPath=safeNextPath(`${pathname}${searchParams.size?`?${searchParams}`:''}`);
   const authNext=mode==='invitation' ? safeNextPath(invitationPath) : nextPath;
   const authHref=(path:string)=>authNext ? `${path}?next=${encodeURIComponent(authNext)}` : path;
@@ -45,11 +47,11 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
   },[mode,nextPath,enrollmentToken]);
   useEffect(()=>{
     if(enrollmentEmailError)form.current?.querySelector<HTMLInputElement>('input[name="email"]')?.focus();
-    else if(mode==='setup'&&message)setupError.current?.focus();
-  },[mode,message,enrollmentEmailError]);
+    else if(claimError)setupError.current?.focus();
+  },[enrollmentEmailError,claimError]);
   const titles={ 'sign-in':'Welcome to Claim', 'sign-up':'Create your account', 'forgot-password':'Reset your password', 'reset-password':'Choose a new password', invitation:'Join your company',setup:'Set up your company' };
   async function submit(event:FormEvent<HTMLFormElement>) {
-    const body=fields(event); setBusy(true); setMessage('');
+    const body=fields(event); setBusy(true); setMessage(''); setSubmitFailed(false);
     try {
       const destination=safeNextPath(new URLSearchParams(window.location.search).get('next'))||nextPath;
       if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
@@ -69,7 +71,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
         }
         catch(error) { if(error instanceof ApiError && error.status===401){ router.push('/sign-in?next=%2Fsetup'); return; } throw error; }
       }
-    } catch(error) { setMessage((error as Error).message); } finally { setBusy(false); }
+    } catch(error) { setMessage((error as Error).message); setSubmitFailed(true); } finally { setBusy(false); }
   }
   return <Frame><Card className="claim-auth"><p className="claim-eyebrow">YOUR WORKSPACE, IN ORDER</p><h1 ref={heading} tabIndex={-1}>{titles[mode]}</h1><p className="claim-muted">{mode==='setup' || (mode==='sign-up'&&nextPath==='/setup') ? 'Use the email address you published with in Neander to set up your company.' : mode==='invitation' ? 'Sign in with the invited email and verify it before accepting. Your invitation sets your company and role.' : 'A clear home for your company’s expenses and approvals.'}</p><form ref={form} onSubmit={submit} className="claim-stack">
     {enrollmentToken && <Input name="name" label="Your name" autoComplete="name" maxLength={120}/>}
@@ -82,7 +84,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     {(mode==='sign-in'||mode==='reset-password'||enrollmentToken) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
     {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units (EUR 10.00 = 1000)" defaultValue="0" pattern="[0-9]{1,15}"/></>}
     {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form>
-    {mode==='setup'&&message ? <div className="claim-auth-error" ref={setupError} tabIndex={-1}><Notice message={message}/></div> : <Notice message={enrollmentEmailError?'':message}/>}
+    {claimError ? <div className="claim-auth-error" ref={setupError} tabIndex={-1}><Notice message={claimError}/></div> : <Notice message={enrollmentEmailError?'':message}/>}
     {mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
 }
 export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
