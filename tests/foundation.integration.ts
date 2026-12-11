@@ -2538,7 +2538,8 @@ test('unresolved enrollment receipts release admission when their reservation ex
     const email=`held-receipt-${index}@example.test`;
     assert.equal((await auth('sign-up/email',{email})).status,200);
   }
-  await query("UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown' WHERE starts_with(event_key,'enrollment:')");
+  await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$1
+    WHERE starts_with(event_key,'enrollment:')`,[preparedTestDelivery()]);
   const next='next-after-held-receipts@example.test';
   assert.equal((await auth('sign-up/email',{email:next})).status,200);
   assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[next])).rowCount,0);
