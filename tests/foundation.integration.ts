@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { test, after } from 'node:test';
+import { test, before, after } from 'node:test';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import crypto, { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFile, spawn } from 'node:child_process';
@@ -48,7 +50,26 @@ async function signup(email:string) {
   return cookies(response);
 }
 async function signin(email:string,pass=password) {const response=await auth('sign-in/email',{email,password:pass});assert.equal(response.status,200,JSON.stringify(await response.clone().json()));return cookies(response);}
-async function createCompany(cookie:string,name:string) {const response=await setup(request('/api/setup',{name,currency:'EUR',setupKey:process.env.COMPANY_SETUP_KEY,receiptThresholdMinor:'1000'},cookie));assert.equal(response.status,201,JSON.stringify(await response.clone().json()));return (await response.json()).companyId as string;}
+async function createCompany(cookie:string,name:string) {
+  const session=await (await me(request('/api/me',undefined,cookie))).json();
+  const companyId=randomUUID();
+  await transaction(async client=>{
+    const {rows:[user]}=await client.query('SELECT id FROM auth_user WHERE email=$1',[session.user.email]);
+    await client.query(`INSERT INTO companies (id,name,currency) VALUES ($1,$2,'EUR')`,[companyId,name]);
+    await client.query('INSERT INTO company_policy (company_id,receipt_threshold_minor) VALUES ($1,1000)',[companyId]);
+    await client.query(`INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'admin')`,[randomUUID(),companyId,user.id]);
+  });
+  return companyId;
+}
+let fixturePublisher: string | undefined;
+const publisher = createServer((request,response)=>{
+  if (request.method!=='POST'||request.url!=='/cloud/auth/first-publisher') { response.writeHead(404).end(); return; }
+  response.writeHead(fixturePublisher?200:409,{'Content-Type':'application/json'}).end(JSON.stringify({email:fixturePublisher}));
+});
+const publisherSignup=(email:string)=>{
+  fixturePublisher=email;
+  return auth('sign-up/email',{email,callbackURL:'/setup'});
+};
 async function snapshot(cookie:string,company:string) {const response=await settings(request('/api/settings',undefined,cookie,company));assert.equal(response.status,200);return response.json();}
 async function mutate(cookie:string,company:string,body:unknown,status=200) {const response=await update(request('/api/settings',body,cookie,company));assert.equal(response.status,status,JSON.stringify(await response.clone().json()));return response;}
 async function queued(to:string,subject:string) {const rows=await query("SELECT payload AS encrypted_message FROM delivery_jobs WHERE payload<>'' ORDER BY created_at DESC");for(const row of rows.rows) {const message=unseal(String(row.encrypted_message));if(message.to===to&&message.subject.includes(subject))return message;}throw new Error('Durable email not queued');}
@@ -66,7 +87,14 @@ async function enrollmentToken(email:string) {
   assert.equal(url.pathname,'/sign-up');
   return url.searchParams.get('token');
 }
-after(async()=>{await getPool().end();});
+before(async()=>{
+  publisher.listen(0,'127.0.0.1');
+  await once(publisher,'listening');
+  const address=publisher.address();
+  assert.ok(address && typeof address === 'object');
+  process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=`http://127.0.0.1:${address.port}/cloud/auth/first-publisher`;
+});
+after(async()=>{publisher.close();await getPool().end();});
 test('workspace distinguishes missing account configuration from anonymous access',async()=>{
   for (const key of ['DATABASE_URL','BETTER_AUTH_URL','NEANDER_AUTH_PROJECT_ID','NEANDER_AUTH_TENANT_ID','NEANDER_AUTH_API_KEY'] as const) {
     const saved=process.env[key];
@@ -127,22 +155,34 @@ test('empty-install migrations, real authentication, company administration and 
   const adminEmail='admin@example.test', outsiderEmail='outsider@example.test';
   const adminCookie=await signup(adminEmail),otherCookie=await signup(outsiderEmail);
   assert.equal((await me(request('/api/me'))).status,401);
-  assert.equal((await setup(request('/api/setup',{name:'Wrong',currency:'EUR',setupKey:'wrong'},adminCookie))).status,403);
+  const companyForm={name:'Company A',currency:'EUR'};
   assert.equal((await setup(request('/api/setup',{},adminCookie,'',{Origin:'https://attacker.test'}))).status,403);
   const sharedSetupKey=createHash('sha256').update('company-bootstrap').digest('hex');
   const sharedSetupCount=async()=>Number((await query('SELECT count FROM request_limits WHERE key=$1',[sharedSetupKey])).rows[0]?.count??0);
   const beforeAnonymous=await sharedSetupCount();
-  assert.equal(beforeAnonymous,1);
   for(let i=0;i<6;i++)assert.equal((await setup(request('/api/setup',{}))).status,401);
   assert.equal(await sharedSetupCount(),beforeAnonymous);
-  const companyA=await createCompany(adminCookie,'Company A'),companyB=await createCompany(otherCookie,'Company B');
-  for(let i=0;i<3;i++)assert.equal((await setup(request('/api/setup',{},adminCookie))).status,403);
+  assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,409);
+  fixturePublisher=adminEmail;
+  assert.equal((await setup(request('/api/setup',companyForm,otherCookie))).status,403);
+  const native=await nativeUser(adminEmail);
+  assert.ok(native);
+  await tenantAuth().updateUser(native.uid,{emailVerified:false});
+  assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,403);
+  await tenantAuth().updateUser(native.uid,{emailVerified:true});
+  const competing=await Promise.all([setup(request('/api/setup',companyForm,adminCookie)),setup(request('/api/setup',companyForm,adminCookie))]);
+  assert.deepEqual(competing.map(response=>response.status).sort(),[201,409]);
+  const companyA=(await competing.find(response=>response.status===201)!.json()).companyId as string;
+  assert.equal((await query('SELECT count(*)::int AS n FROM companies')).rows[0].n,1);
+  await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update('company-bootstrap').digest('hex')]);
+  assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,409);
+  const companyB=await createCompany(otherCookie,'Company B');
   // A remote identity check would reject the changed email before returning the quota error.
   const changedEmail='setup-quota@example.test';
   await query('UPDATE auth_user SET email=$1 WHERE email=$2',[changedEmail,adminEmail]);
   try {
     assert.equal((await me(request('/api/me',undefined,adminCookie))).status,401);
-    assert.equal((await setup(request('/api/setup',{},adminCookie))).status,429);
+    assert.equal((await setup(request('/api/setup',companyForm,adminCookie))).status,429);
   } finally {
     await query('UPDATE auth_user SET email=$1 WHERE email=$2',[adminEmail,changedEmail]);
   }
@@ -276,7 +316,9 @@ test('pending public enrollment leaves workspace reads, sign-in, and approved en
     return {email:address,token:await enrollmentToken(address),name:'Enrollment fixture',password};
   };
   const held=await prepare(email),other=await prepare(independent);
-  const operator=await prepare('reserved-setup-enrollment@example.test',{setupKey:process.env.COMPANY_SETUP_KEY});
+  const operatorEmail='reserved-setup-enrollment@example.test';
+  fixturePublisher=operatorEmail;
+  const operator=await prepare(operatorEmail,{callbackURL:'/setup'});
   const company=await createCompany(adminCookie,'Reserved invitation enrollment');
   const invitedEmail='reserved-invitation-enrollment@example.test';
   await mutate(adminCookie,company,{action:'invite',email:invitedEmail,role:'employee'});
@@ -320,7 +362,7 @@ test('approved signup gets the next enrollment slot after public signup',async c
   await query('DELETE FROM request_limits');
   const publicEmail='enrollment-slot-public@example.test',operatorEmail='enrollment-slot-operator@example.test';
   assert.equal((await auth('sign-up/email',{email:publicEmail})).status,200);
-  assert.equal((await auth('sign-up/email',{email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY})).status,200);
+  assert.equal((await publisherSignup(operatorEmail)).status,200);
   const form=async(email:string)=>({email,token:await enrollmentToken(email),name:'Enrollment slot fixture',password});
   const publicForm=await form(publicEmail),operatorForm=await form(operatorEmail);
   const first=Promise.withResolvers<void>(),release=Promise.withResolvers<void>(),operatorLookup=Promise.withResolvers<void>();
@@ -1021,8 +1063,8 @@ test('unrelated password reset completes while two enrollment lookups wait for t
   const emails=['enrollment-delay-one@example.test','enrollment-delay-two@example.test'];
   const forms=[];
   for(const [index,email] of emails.entries()){
-    const setupKey=index===1?process.env.COMPANY_SETUP_KEY:undefined;
-    assert.equal((await auth('sign-up/email',{email,setupKey})).status,200);
+    const requested=index===1?await publisherSignup(email):await auth('sign-up/email',{email});
+    assert.equal(requested.status,200);
     forms.push({email,token:await enrollmentToken(email),name:'Enrollment delay fixture',password});
   }
   const provider=tenantAuth(),find=provider.getUserByEmail.bind(provider);
@@ -1575,7 +1617,7 @@ test('a managed tick sends setup enrollment ahead of revoked invitations and old
       await mutate(admin,companyId,{action:'revokeInvitation',id:formerEnrollment.enrollmentInvitationId});
       const formerJob=await state('enrollment-invite:'+formerEnrollment.enrollmentIdentifier+':'+formerEnrollment.enrollmentInvitationId);
       await query("UPDATE delivery_jobs SET next_at=now()-interval '10 minutes' WHERE id=$1",[formerJob.id]);
-      const response=await auth('sign-up/email',{email:recipient,setupKey:process.env.COMPANY_SETUP_KEY});
+      const response=await publisherSignup(recipient);
       assert.equal(response.status,200);
       const enrollment=await queued(recipient,'Verify');
       assert.ok(enrollment.enrollmentIdentifier);
@@ -2138,9 +2180,13 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       await runManagedTick();
       assert.equal(await markerRevision(accepted),0,'The legacy marker survives when the report is outside the managed batch');
       const earlierIds=earlierReports.map(row=>row.id);
-      await query("DELETE FROM delivery_jobs WHERE company_id=$1 AND split_part(event_key,':',2)=ANY($2::text[])",[company,earlierIds]);
-      await query('DELETE FROM report_due_reminders WHERE company_id=$1 AND report_id=ANY($2::uuid[])',[company,earlierIds]);
-      await query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,earlierIds]);
+      await transaction(async client=>{
+        const jobFilter="company_id=$1 AND split_part(event_key,':',2)=ANY($2::text[])";
+        await client.query(`DELETE FROM delivery_attempts WHERE job_id IN (SELECT id FROM delivery_jobs WHERE ${jobFilter})`,[company,earlierIds]);
+        await client.query(`DELETE FROM delivery_jobs WHERE ${jobFilter}`,[company,earlierIds]);
+        await client.query('DELETE FROM report_due_reminders WHERE company_id=$1 AND report_id=ANY($2::uuid[])',[company,earlierIds]);
+        await client.query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2::uuid[])',[company,earlierIds]);
+      });
 
       await runManagedTick();
       assert.equal(await markerRevision(superseded),0,'A report with an in-flight legacy job waits for its outcome');
@@ -2514,7 +2560,8 @@ test('deferred enrollment keeps password reset and invitation delivery available
     await exhaust(publicBudget,400);
     assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,429);
     const operatorEmail='enrollment-operator@example.invalid';
-    assert.equal((await auth('sign-up/email',{email:operatorEmail,setupKey:'incorrect-setup-key'})).status,429);
+    fixturePublisher=waiting;
+    assert.equal((await auth('sign-up/email',{email:operatorEmail,callbackURL:'/setup'})).status,429);
     const previousKey=process.env.CLAIM_EDGE_REQUESTER_SECRET;
     const requester=randomBytes(32).toString('hex'),signingKey=randomBytes(32).toString('hex');
     const signedSignup=(body:Record<string,unknown>)=>{
@@ -2529,7 +2576,8 @@ test('deferred enrollment keeps password reset and invitation delivery available
       }
       const requesterBudget=createHash('sha256').update(`auth:requester:sign-up/email:${requester}`).digest('hex');
       assert.equal((await query('SELECT count FROM request_limits WHERE key=$1',[requesterBudget])).rows[0].count,5);
-      const operator=await signedSignup({email:operatorEmail,setupKey:process.env.COMPANY_SETUP_KEY});
+      fixturePublisher=operatorEmail;
+      const operator=await signedSignup({email:operatorEmail,callbackURL:'/setup'});
       assert.equal(operator.status,200);
       assert.equal(cookies(operator),'');
       const invitee=await signedSignup({email:inviteEmail,callbackURL});
@@ -2584,7 +2632,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
       assert.ok(obsolete.every(request=>JSON.parse(request.body).subject!=='Verify your email · Claim'));
       const operatorMail=aws.emailRequests.find(request=>request.recipients.includes(operatorEmail));
       assert.ok(operatorMail,'The managed tick sends company setup mail while public enrollment is full');
-      assert.ok(!operatorMail.body.includes(process.env.COMPANY_SETUP_KEY!));
+      assert.ok(operatorMail.body.includes('/sign-up?'));
     });
     const confirmed=await auth('complete-sign-up',{email:operatorEmail,token:operatorToken,name:'Company Operator',password});
     assert.equal(confirmed.status,200);
