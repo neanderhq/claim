@@ -473,19 +473,14 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const {rows:[admission]}=await client.query<{locked:boolean}>(
         "SELECT pg_try_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext($1)) AS locked",[enrollmentPrefix],
       );
-      if(!admission.locked)return enrollmentPrefix==='enrollment:';
+      if(!admission.locked)return false;
       if(enrollmentPrefix==='enrollment:'){
-        // Bound live mail work independently of the recipient's account or proof.
+        // Reserve public capacity for one minute regardless of the worker's outcome.
         const {rowCount}=await client.query(`
           SELECT 1 FROM delivery_jobs
-          WHERE starts_with(event_key,'enrollment:') AND payload<>''
-            AND created_at>now()-interval '1 hour' AND (
-            (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
-            OR status='processing'
-            OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
-          ) LIMIT $1`,[lane.pending]);
-        // Keep the public acknowledgment independent of worker cancellation and delivery.
-        if((rowCount??0)>=lane.pending)return true;
+          WHERE starts_with(event_key,'enrollment:') AND created_at>now()-interval '1 minute'
+          LIMIT $1`,[lane.pending]);
+        if((rowCount??0)>=lane.pending)return false;
       } else {
         const {rows:pending}=await client.query<{payload:string;email:string}>(`
           SELECT j.payload,v.value AS email

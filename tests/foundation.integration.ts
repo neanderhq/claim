@@ -305,8 +305,8 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   }
   const extra='extra-recent-enrollment@example.test';
   const beforeDispatch=await auth('sign-up/email',{email:extra});
-  assert.equal(beforeDispatch.status,200);
-  assert.deepEqual(await beforeDispatch.json(),{success:true});
+  assert.equal(beforeDispatch.status,503);
+  const retryResponse=await beforeDispatch.json();
   assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[extra])).rowCount,0);
   const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},cookie);
   assert.equal(changed.status,200,await changed.clone().text());
@@ -326,8 +326,8 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   assert.equal((await auth('complete-sign-up',enrollment)).status,200);
   assert.equal((await auth('complete-sign-up',enrollment)).status,400);
   const afterDispatch=await auth('sign-up/email',{email:extra});
-  assert.equal(afterDispatch.status,200);
-  assert.deepEqual(await afterDispatch.json(),{success:true});
+  assert.equal(afterDispatch.status,503);
+  assert.deepEqual(await afterDispatch.json(),retryResponse);
   await transaction(async client=>{
     await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext('enrollment:'))");
     for(const address of [email,freshEmail]){
@@ -338,16 +338,27 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   });
   await query("UPDATE delivery_jobs SET created_at=now()-interval '2 minutes' WHERE event_key LIKE 'enrollment:%'");
   await query("UPDATE request_limits SET expires_at=now()-interval '1 second'");
-  assert.equal((await auth('sign-up/email',{email:extra})).status,200);
   const stillLive=await query(`SELECT v.identifier FROM auth_verification v
     JOIN delivery_jobs j ON (j.event_key='enrollment:'||v.identifier OR j.event_key LIKE 'enrollment:'||v.identifier||':%')
     WHERE v.expires_at>now() AND v.value=ANY($1::text[])`,[[email,freshEmail]]);
   assert.equal(stillLive.rowCount,1);
+  const admissionLock=await getPool().connect();
+  try {
+    await admissionLock.query('BEGIN');
+    await admissionLock.query("SELECT pg_advisory_xact_lock(hashtext('claim-enrollment-mail'),hashtext('enrollment:'))");
+    const blocked=await auth('sign-up/email',{email:extra});
+    assert.equal(blocked.status,503);
+    assert.deepEqual(await blocked.json(),retryResponse);
+  } finally {
+    await admissionLock.query('ROLLBACK');
+    admissionLock.release();
+  }
   for(const address of [email,freshEmail,extra]){
     const resumed=await auth('sign-up/email',{email:address});
     assert.equal(resumed.status,200);
     assert.deepEqual(await resumed.json(),{success:true});
   }
+  assert.ok(await enrollmentToken(extra));
   const pending=(await query<{payload:string}>("SELECT payload FROM delivery_jobs WHERE payload<>'' AND event_key LIKE 'reset:%'")).rows;
   assert.ok(pending.every(({payload})=>unseal(payload).to!==email));
   for(let attempt=0;attempt<3;attempt++){
@@ -2541,7 +2552,7 @@ test('unresolved enrollment receipts release admission when their reservation ex
   await query(`UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$1
     WHERE starts_with(event_key,'enrollment:')`,[preparedTestDelivery()]);
   const next='next-after-held-receipts@example.test';
-  assert.equal((await auth('sign-up/email',{email:next})).status,200);
+  assert.equal((await auth('sign-up/email',{email:next})).status,503);
   assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[next])).rowCount,0);
   await query("UPDATE delivery_jobs SET created_at=now()-interval '61 minutes' WHERE starts_with(event_key,'enrollment:')");
   assert.equal((await auth('sign-up/email',{email:next})).status,200);
@@ -2565,8 +2576,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
 
     const waiting='waiting-enrollment@example.invalid';
     const deferred=await auth('sign-up/email',{email:waiting});
-    assert.equal(deferred.status,200);
-    assert.deepEqual(await deferred.json(),{success:true});
+    assert.equal(deferred.status,503);
     assert.equal(cookies(deferred),'');
     assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[waiting])).rowCount,0);
 
@@ -2574,7 +2584,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
     await mutate(owner,company,{action:'invite',email:inviteEmail,role:'employee'});
     const invitation=await queued(inviteEmail,'Your invitation');
     const callbackURL=invitation.text.split(' ').at(-1)!;
-    assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,200);
+    assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,503);
     const publicBudget='auth:/api/auth/sign-up/email';
     async function exhaust(key:string,count:number) {
       const hash=createHash('sha256').update(key).digest('hex');
