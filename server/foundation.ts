@@ -6,7 +6,7 @@ import { query } from '../db/client';
 import { appOrigin } from './config';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
-import { configuredCompanySetupKey, matchesCompanySetupKey } from './setup-key';
+import { publisherEmail } from './publisher';
 import { assertInvitationCapacity } from './invitation-budget';
 import { transaction } from './transaction';
 import { actor, identity, HttpError, jsonBody, limit, sameOrigin, text, uuid, type Actor } from './http';
@@ -66,12 +66,17 @@ export async function bootstrap(request: Request) {
   // Global durable limit does not trust spoofable proxy/IP headers.
   await limit('company-bootstrap', 5);
   const session = await identity(request), body = await jsonBody(request);
-  const expected = configuredCompanySetupKey();
-  if (!expected) throw new HttpError(503,'Company setup has not been configured.');
-  if (!matchesCompanySetupKey(expected,body.setupKey)) throw new HttpError(403,'Invalid company setup key.');
+  if (!session.user.emailVerified || !session.tenantEmailVerified) throw new HttpError(403,'Verify your email before setting up your company.');
+  if (session.user.email.toLowerCase() !== await publisherEmail()) throw new HttpError(403,'Sign in with the email address you published with in Neander.');
   const name = text(body.name,'Company name'), code = currency(body.currency), receipt = threshold(body.receiptThresholdMinor ?? '0');
   const companyId = randomUUID();
   await transaction(async client => {
+    await client.query('LOCK TABLE companies IN SHARE ROW EXCLUSIVE MODE');
+    const existing = await client.query(`SELECT 1 FROM companies c WHERE NOT EXISTS (
+      SELECT 1 FROM foundation_audit a WHERE a.company_id=c.id AND a.action='template.initialized' AND a.target='claim-template-v1'
+    ) LIMIT 1`);
+    if (existing.rowCount) throw new HttpError(409,'A company has already been set up. Ask an administrator for an invitation.');
+    await requireVerifiedSession(client,session);
     await client.query('INSERT INTO companies (id,name,currency) VALUES ($1,$2,$3)',[companyId,name,code]);
     await client.query('INSERT INTO company_policy (company_id,receipt_threshold_minor) VALUES ($1,$2)',[companyId,receipt]);
     await client.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'admin')",[randomUUID(),companyId,session.user.id]);
