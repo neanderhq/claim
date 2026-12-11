@@ -10,7 +10,7 @@ import { HttpError, IdentityLockBusy, limit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { TenantPasswordEnrollmentNotStarted } from './tenant-password-enrollment';
 import { transaction } from './transaction';
-import { configuredCompanySetupKey, matchesCompanySetupKey } from './setup-key';
+import { publisherEmail } from './publisher';
 
 const identityProvider='neander-identity';
 const sessionCookie='claim-session';
@@ -247,10 +247,12 @@ export async function getSession(request:Request) {
     WHERE s.token=$1 AND s.expires_at>now()`,[digest(raw),identityProvider])).rows[0];
   if(!record?.uid)return null;
   if((await query('SELECT 1 FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(record.id)])).rowCount)return null;
+  let tenantEmailVerified: boolean;
   try {
     const remote=await tenantAuth().getUser(record.uid);
     if(remote.disabled||remote.email?.toLowerCase()!==record.email.toLowerCase()||
       Date.parse(remote.tokensValidAfterTime??'')>record.started_at.getTime())return null;
+    tenantEmailVerified=remote.emailVerified;
   } catch(error) {
     if((error as {code?:string}).code==='auth/user-not-found')return null;
     throw error;
@@ -260,7 +262,7 @@ export async function getSession(request:Request) {
       AND NOT EXISTS (SELECT 1 FROM auth_verification WHERE identifier=$4)`,
   [record.session_id,record.id,record.started_exact,recoveryIdentifier(record.id)]);
   if(!active)return null;
-  return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid,startedExact:record.started_exact};
+  return {user:wireUser(record),session:{id:record.session_id,token:record.session_id},uid:record.uid,startedExact:record.started_exact,tenantEmailVerified};
 }
 
 async function writeAccountLink(client:PoolClient,identifier:string,value:string,expiresAt:Date,accountId?:string,priority='') {
@@ -434,9 +436,8 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
   if(action==='sign-up/email') {
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
-    const setupKey=configuredCompanySetupKey();
-    const companySetup=Boolean(setupKey&&matchesCompanySetupKey(setupKey,body.setupKey));
     const invitationId=await activeEnrollmentInvitation(email,next);
+    const companySetup = next === '/setup' && email === await publisherEmail();
     const lane=invitationId
       ? {name:':invited',limit:40,pending:4,prefix:'enrollment-invite:'}
       : companySetup

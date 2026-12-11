@@ -83,12 +83,10 @@ const ready = await app('/ready');
 assert.equal(await ready.text(), '');
 assert.equal(ready.headers.has('set-cookie'), false);
 
-const setupKey = process.env.NEANDER_CERTIFICATION_COMPANY_SETUP_KEY;
-assert.ok(setupKey, 'Require the disposable company setup credential');
 const credentials = { email: inbox, password: `Claim-${randomUUID()}` };
 const name = 'Fictional Claim expense team';
 await app('/api/me', { status: 401 });
-const signup = { method: 'POST', body: { email: inbox } };
+const signup = { method: 'POST', body: { email: inbox, callbackURL: '/setup' } };
 let acknowledgement = await app('/api/auth/sign-up/email', { ...signup, status: [200, 404] });
 if (acknowledgement.status === 404) {
   await pause(1_000);
@@ -108,7 +106,7 @@ try {
   assert.equal(verified.user.emailVerified, true);
   assert.equal(verified.user.email, inbox);
   const company = await (await app('/api/setup', {
-    status: 201, method: 'POST', body: { setupKey, name, currency: 'USD', receiptThresholdMinor: '1000' },
+    status: 201, method: 'POST', body: { name, currency: 'USD', receiptThresholdMinor: '1000' },
   })).json();
   companyId = company.companyId;
   assert.ok(companyId);
