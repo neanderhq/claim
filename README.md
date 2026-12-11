@@ -6,7 +6,7 @@ Claim is an open-source expense-management app: collect receipts, record exact c
 
 ## Use with Neander
 
-Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Choose a private setup key of at least 32 characters in the masked Publish prompt. Open Claim from its home page, create your account, enter the setup key, set your expense policy and invite a colleague. If public signup is busy, use the private setup key under **Setting up a company?** on the signup page and continue through the email link. Use separate teammates for manager and finance approvals.
+Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Open Claim and choose **Create account**, then **Set up a company**. Verify the same email address you published with in Neander. Continue to company setup, set your expense policy and invite colleagues. If you already have a verified Claim account with that address, sign in and open **Set up a company**. Use separate teammates for manager and finance approvals.
 
 Public source includes the app, publishing recipe, migrations, fixtures and read-only CI. Neander's verifier/publisher stays private: it builds and checks committed source, scans the actual image, stores images in Artifact Registry and release metadata/gallery assets in Cloud Storage, then registers the completed release. Source stays on GitHub; no source archive or shared running app is published.
 
@@ -22,7 +22,7 @@ docker compose -f .neander/compose.local.yaml up -d postgres
 cp .env.example .env.local
 ```
 
-Set `DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/claim_local` in `.env.local`, and independently generate `BETTER_AUTH_SECRET`, `EMAIL_OUTBOX_KEY`, `BACKUP_SIGNING_KEY`, `JOB_TICK_SECRET`, `COMPANY_SETUP_KEY` and `DEMO_PASSWORD` with at least 32 random characters each. Set `BETTER_AUTH_URL=http://127.0.0.1:3000`. Keep these values stable and out of Git; changing encryption/signing keys breaks access to prior encrypted mail or signed backups.
+Set `DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/claim_local` in `.env.local`, and independently generate `BETTER_AUTH_SECRET`, `EMAIL_OUTBOX_KEY`, `BACKUP_SIGNING_KEY`, `JOB_TICK_SECRET` and `DEMO_PASSWORD` with at least 32 random characters each. Set `BETTER_AUTH_URL=http://127.0.0.1:3000`. Keep these values stable and out of Git; changing encryption/signing keys breaks access to prior encrypted mail or signed backups.
 
 ```sh
 DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/claim_local mise exec -- pnpm db:migrate
@@ -32,16 +32,10 @@ mise exec -- pnpm dev
 
 Open [localhost:3000](http://127.0.0.1:3000) with the disposable Firebase emulation settings returned by `scripts/test-native-auth.mjs` or use the configured test runner. The fictional Juniper Studio workspace has `admin@claim.test`, `manager@claim.test`, `finance@claim.test`, `sam@claim.test`, `alex@claim.test` and `noor@claim.test`; sign in with your generated `DEMO_PASSWORD`. The fixture includes six expense reports and fictional JPEG, PNG and PDF receipts. Repeating the seed preserves edits and linked account identities.
 
-To start empty, omit seeding and submit your development email at `/sign-up`.
-Read its one-time verification link from the local mail outbox:
-
-```sh
-mise exec -- pnpm local:signup-link admin@example.test
-```
-
-Open the link on your configured local Claim origin, choose your credentials, and
-create your company at `/setup` using your private setup key. Keep the one-time
-link in your local terminal. The separate `seed:synthetic` performance fixture
+To exercise an empty company from first sign-in through the first saved expense,
+use `scripts/verify-first-company.mjs` with a migrated disposable database. It
+starts the existing managed service fixtures and supplies a fictional publisher
+through the local test endpoint. The separate `seed:synthetic` performance fixture
 creates a large disposable dataset.
 
 ## Stack and checks
