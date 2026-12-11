@@ -305,7 +305,9 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   }
   const extra='extra-recent-enrollment@example.test';
   const beforeDispatch=await auth('sign-up/email',{email:extra});
-  assert.equal(beforeDispatch.status,503);
+  assert.equal(beforeDispatch.status,200);
+  assert.deepEqual(await beforeDispatch.json(),{success:true});
+  assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[extra])).rowCount,0);
   const changed=await auth('change-password',{currentPassword:password,newPassword:randomUUID()},cookie);
   assert.equal(changed.status,200,await changed.clone().text());
   const jobsBeforeReadmission=await publicJobs();
@@ -336,8 +338,7 @@ test('signup admits fresh and existing addresses uniformly without dispatching p
   });
   await query("UPDATE delivery_jobs SET created_at=now()-interval '2 minutes' WHERE event_key LIKE 'enrollment:%'");
   await query("UPDATE request_limits SET expires_at=now()-interval '1 second'");
-  assert.equal((await auth('sign-up/email',{email:extra})).status,503);
-  await query("UPDATE delivery_jobs SET created_at=now()-interval '6 minutes' WHERE event_key LIKE 'enrollment:%'");
+  assert.equal((await auth('sign-up/email',{email:extra})).status,200);
   const stillLive=await query(`SELECT v.identifier FROM auth_verification v
     JOIN delivery_jobs j ON (j.event_key='enrollment:'||v.identifier OR j.event_key LIKE 'enrollment:'||v.identifier||':%')
     WHERE v.expires_at>now() AND v.value=ANY($1::text[])`,[[email,freshEmail]]);
@@ -2417,6 +2418,8 @@ test('verification and enrollment require a link issued for the current password
   } finally {await aws.close();}
   const verified=await authGET(new Request(fresh));
   assert.equal(verified.status,302);
+  assert.ok(staleEnrollment);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '2 minutes' WHERE event_key=$1",[enrollmentJob(staleEnrollment)]);
   assert.equal((await auth('sign-up/email',{email})).status,200);
   const token=await enrollmentToken(email);
   assert.ok(staleEnrollment&&token&&staleEnrollment!==token);
@@ -2527,6 +2530,24 @@ test('signup requires a queued email while invitations and password reset record
   assert.ok(await enrollmentToken(email));
 });
 
+test('unresolved enrollment receipts release admission when their reservation expires',async context=>{
+  await clearOutbox();
+  await query('DELETE FROM request_limits');
+  context.after(clearOutbox);
+  for(let index=0;index<16;index++){
+    const email=`held-receipt-${index}@example.test`;
+    assert.equal((await auth('sign-up/email',{email})).status,200);
+  }
+  await query("UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown' WHERE starts_with(event_key,'enrollment:')");
+  const next='next-after-held-receipts@example.test';
+  assert.equal((await auth('sign-up/email',{email:next})).status,200);
+  assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[next])).rowCount,0);
+  await query("UPDATE delivery_jobs SET created_at=now()-interval '61 minutes' WHERE starts_with(event_key,'enrollment:')");
+  assert.equal((await auth('sign-up/email',{email:next})).status,200);
+  assert.ok(await enrollmentToken(next));
+  assert.equal((await query("SELECT count(*)::int n FROM delivery_jobs WHERE status='uncertain'")).rows[0].n,16);
+});
+
 test('deferred enrollment keeps password reset and invitation delivery available',async()=>{
   await query('DELETE FROM auth_rate_limit');
   await query('DELETE FROM request_limits');
@@ -2543,7 +2564,8 @@ test('deferred enrollment keeps password reset and invitation delivery available
 
     const waiting='waiting-enrollment@example.invalid';
     const deferred=await auth('sign-up/email',{email:waiting});
-    assert.equal(deferred.status,503);
+    assert.equal(deferred.status,200);
+    assert.deepEqual(await deferred.json(),{success:true});
     assert.equal(cookies(deferred),'');
     assert.equal((await query('SELECT id FROM auth_verification WHERE value=$1',[waiting])).rowCount,0);
 
@@ -2551,7 +2573,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
     await mutate(owner,company,{action:'invite',email:inviteEmail,role:'employee'});
     const invitation=await queued(inviteEmail,'Your invitation');
     const callbackURL=invitation.text.split(' ').at(-1)!;
-    assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,503);
+    assert.equal((await auth('sign-up/email',{email:waiting,callbackURL})).status,200);
     const publicBudget='auth:/api/auth/sign-up/email';
     async function exhaust(key:string,count:number) {
       const hash=createHash('sha256').update(key).digest('hex');
