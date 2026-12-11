@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
 import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
-import { queueEmail, seal, sealRequest, unseal, unsealRequest, type Message } from './email';
+import { isSyntheticTestRecipient, queueEmail, seal, sealRequest, unseal, unsealRequest, type Message } from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
@@ -254,7 +254,7 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
     if (!mayHaveSubmitted) return {status:'cancelled',detail:reason};
     lookup = true;
   }
-  if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
+  if (message && isSyntheticTestRecipient(message.to)) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
   if (!emailConfigured() || process.env.NODE_ENV!=='production') {
     if (lookup) return {status:job.prior_status==='queued'?'queued':'uncertain',detail:'Managed receipt lookup is unavailable'};
     if (mayHaveSubmitted) return {status:'retry',detail:'Managed receipt service is unavailable'};
@@ -401,7 +401,12 @@ export async function runJobs(
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
           WHEN $1::text='public-enrollment' AND (${eligibleAccountSend}) AND attempts=0
-            AND starts_with(event_key,'enrollment:') THEN 0
+            AND starts_with(event_key,'enrollment:') AND EXISTS (
+              SELECT 1 FROM auth_verification v
+              WHERE v.identifier=split_part(delivery_jobs.event_key,':',2) AND v.expires_at>now()
+                AND ${enrollmentVersionMatches} AND lower(v.value) NOT LIKE '%.test'
+                AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=v.value AND email_verified)
+            ) THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
             AND EXISTS (
               SELECT 1 FROM auth_verification v

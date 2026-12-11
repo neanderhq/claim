@@ -5,7 +5,7 @@ import type { PoolClient } from 'pg';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPasswordSignInPool, query } from '../db/client';
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
-import { queueEmail, unseal } from './email';
+import { isSyntheticTestRecipient, queueEmail, unseal } from './email';
 import { HttpError, IdentityLockBusy, limit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { TenantPasswordEnrollmentNotStarted } from './tenant-password-enrollment';
@@ -445,6 +445,9 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       : companySetup
       ? {name:':setup',limit:12,pending:4,prefix:'enrollment-setup:'}
       : {name:'',limit:400,pending:16,prefix:'enrollment:'};
+    if(!lane.name&&isSyntheticTestRecipient(email)&&!['localhost','127.0.0.1','[::1]'].includes(new URL(appOrigin()).hostname)) {
+      return Response.json({success:true});
+    }
     const signupBudget='auth:/api/auth/sign-up/email'+lane.name;
     await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
