@@ -19,6 +19,77 @@ import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort } from './test-server.mjs';
 const exec=promisify(execFile);
 async function json(response,status=200){assert.equal(response.status(),status,await response.text());return status>=400?undefined:response.json();}
+
+async function verifyOpenReport(browser,origin,storageState,report){
+ const context=await browser.newContext({ignoreHTTPSErrors:true,storageState});
+ try{
+  const page=await context.newPage();
+  const url=origin+'/claims?id='+report.id;
+  let detailFailure;
+  await page.route(origin+'/api/claims?id='+report.id,route=>{
+   if(detailFailure==='offline')return route.abort('internetdisconnected');
+   if(detailFailure)return route.fulfill({status:detailFailure,body:'Request failed'});
+   return route.continue();
+  });
+  await page.goto(url);
+  await expect(page.getByRole('heading',{name:report.title,exact:true})).toBeVisible();
+  const title=page.getByRole('textbox',{name:'Report title',exact:true});
+  const rename=page.getByRole('button',{name:'Rename report',exact:true});
+  const savedTitle='Client workshop expenses';
+  const saved=page.getByRole('status').getByText('Saved.',{exact:true});
+  const heading=page.getByRole('heading',{name:savedTitle,exact:true});
+  await title.fill(savedTitle);
+  await rename.click();
+  await expect(heading).toBeVisible();
+  await expect(saved).toBeVisible();
+
+  const notes=page.locator('article.claim-card').first().getByRole('textbox',{name:'Notes',exact:true});
+  await notes.fill('Unsaved receipt note');
+  detailFailure='offline';
+  const offline=page.getByRole('status').getByText('Could not reach Claim. Check your connection and try again.',{exact:true});
+  const retry=page.getByRole('button',{name:'Retry report refresh',exact:true});
+  await expect(offline).toBeVisible({timeout:15000});
+  await expect(saved).toBeVisible();
+  await expect(heading).toBeVisible();
+  await expect(notes).toHaveValue('Unsaved receipt note');
+
+  detailFailure=undefined;
+  await retry.click();
+  await expect(offline).toBeHidden();
+  await expect(retry).toBeHidden();
+  await expect(saved).toBeVisible();
+  await expect(notes).toHaveValue('Unsaved receipt note');
+  await expect(page).toHaveURL(url);
+
+  await title.fill(' ');
+  await rename.click();
+  const validation=page.getByRole('status').getByText('Report title is required (maximum 160 characters).',{exact:true});
+  await expect(validation).toBeVisible();
+  // Poll with the failure active, then exercise a successful in-place retry.
+  detailFailure='offline';
+  await expect(offline).toBeVisible({timeout:15000});
+  detailFailure=undefined;
+  await retry.click();
+  await expect(offline).toBeHidden();
+  await expect(validation).toBeVisible();
+  await expect(title).toHaveValue(' ');
+
+  for(const [status,message] of [
+   [401,'Your session has expired. Sign in to open this report.'],
+   [403,'You do not have access to this report.'],
+   [404,'Report not found or you do not have access to it.'],
+  ]){
+   detailFailure=status;
+   await expect(page.getByRole('status').getByText(message,{exact:true})).toBeVisible({timeout:15000});
+   await expect(heading).toBeHidden();
+   await expect(retry).toBeHidden();
+   await expect(offline).toBeHidden();
+   await expect(page).toHaveURL(url);
+   if(status===401)await expect(page.getByRole('link',{name:'Sign in again'})).toHaveAttribute('href','/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id}));
+  }
+ }finally{await context.close();}
+}
+
 async function main(){
  const image=process.env.NEANDER_TEMPLATE_IMAGE,database=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL,password=process.env.DEMO_PASSWORD;
  const capture=process.env.CLAIM_CAPTURE_DIRECTORY,localCapture=Boolean(capture&&process.env.CLAIM_CAPTURE_STANDALONE==='1');
@@ -122,6 +193,7 @@ async function main(){
   const edited=await json(await employee.get(`/api/claims?id=${reports[0].id}`));assert.ok(edited.comments.some(comment=>comment.body==='Verified persistent template edit'));assert.deepEqual((await db.query('SELECT id,user_id,provider_id,account_id,password FROM auth_account ORDER BY id')).rows,migrated);
 
   browser=await chromium.launch();
+  await verifyOpenReport(browser,origin,await employee.storageState(),reports[0]);
   const enrollmentPage=await browser.newPage({ignoreHTTPSErrors:true});
   const invitationURL=new URL(invited.text.match(/https?:\/\/\S+/)[0]);
   assert.equal(invitationURL.origin,origin);
