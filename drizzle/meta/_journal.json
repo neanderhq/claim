@@ -92,6 +92,20 @@
       "when": 1796223600000,
       "tag": "0011_managed_email_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1796913074616,
+      "tag": "0013_claim_reminder_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796932282799,
+      "tag": "0014_backup_leases",
+      "breakpoints": true
     }
   ]
 }

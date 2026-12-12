@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { chromium, expect } from '@playwright/test';
 import { getPool } from '../db/client.ts';
@@ -16,7 +17,7 @@ assert.ok(['127.0.0.1','localhost'].includes(database.hostname) && /^\/claim_tes
 assert.ok(process.env.CLAIM_CAPTURE_DIRECTORY,'Set CLAIM_CAPTURE_DIRECTORY for the browser evidence');
 const region=await freePort();
 const origin='http://127.0.0.1:'+region;
-let server,browser,authFixture,aws,admin,member;
+let server,browser,authFixture,aws,admin,member,publisher;
 async function start(environment){server=spawn(process.execPath,['.next/standalone/server.js'],{env:environment,stdio:'inherit'});await waitReady(origin,()=>server.exitCode!==null);}
 async function stop(){if(server?.exitCode===null){const exited=once(server,'exit');server.kill('SIGTERM');await exited;}}
 const out=process.env.CLAIM_CAPTURE_DIRECTORY;
@@ -30,7 +31,17 @@ try {
 assert.deepEqual((await getPool().query('SELECT (SELECT count(*)::int FROM companies) AS companies,(SELECT count(*)::int FROM auth_user) AS users')).rows[0],{companies:0,users:0});
 authFixture=await startAuthEmulator();
 aws=await startAwsFixture();
-const environment={...process.env,...authFixture.environment,...aws.environment,BETTER_AUTH_URL:origin,NODE_ENV:'production',PORT:String(region),HOSTNAME:'127.0.0.1'};
+const id=randomBytes(3).toString('hex');
+const publisherEmail='lena-'+id+'@cedar.example.invalid';
+let currentPublisher=publisherEmail;
+publisher=createServer((request,response)=>{
+  if(request.method!=='POST'||request.url!=='/cloud/auth/first-publisher') { response.writeHead(404).end(); return; }
+  response.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({email:currentPublisher}));
+});
+publisher.listen(0,'127.0.0.1');
+await once(publisher,'listening');
+const publisherUrl=`http://127.0.0.1:${publisher.address().port}/cloud/auth/first-publisher`;
+const environment={...process.env,...authFixture.environment,...aws.environment,BETTER_AUTH_URL:origin,NEANDER_AUTH_FIRST_PUBLISHER_URL:publisherUrl,NODE_ENV:'production',PORT:String(region),HOSTNAME:'127.0.0.1'};
 await start(environment);
 const schedules=[...aws.schedules];
 const schedule=schedules.find(([path])=>path.startsWith('/schedules/claim-jobs-'))?.[1];
@@ -46,7 +57,6 @@ const ocrEvent=JSON.parse(ocrSchedule.Target.Input);
 await assert.rejects(()=>handler({...event,token:'0'.repeat(64)}),/401/);
 await assert.rejects(()=>ocrHandler(event),/401/);
 await assert.rejects(()=>handler(ocrEvent),/401/);
-const id=randomBytes(3).toString('hex');
 const password='Claim fixture '+randomBytes(18).toString('hex');
 await mkdir(out,{recursive:true});
 browser=await chromium.launch();
@@ -102,19 +112,19 @@ async function signup(page,email,name){
  await member.goto(origin);await member.getByRole('link',{name:'Create account',exact:true}).waitFor();
  await capture(member,'candidate-entry-phone');
  await admin.getByRole('link',{name:'Create account',exact:true}).click();
- await signup(admin,'lena-'+id+'@cedar.example.invalid','Lena Sol');
  await admin.getByRole('link',{name:'Set up a company',exact:true}).click();
+ await signup(admin,publisherEmail,'Lena Sol');
  await admin.getByLabel('Company name').fill(company);
  await admin.getByLabel(/Receipt threshold/).fill('1000');
- await admin.getByLabel('Company setup key').fill('Invalid setup key');
+ currentPublisher='different@cedar.example.invalid';
  await admin.getByRole('button',{name:'Create company',exact:true}).focus();
  await admin.keyboard.press('Enter');
- await admin.getByText('Invalid company setup key.',{exact:true}).waitFor();
+ await admin.getByText('Sign in with the email address you published with in Neander.',{exact:true}).waitFor();
  assert.equal(await admin.getByLabel('Company name').inputValue(),company);
  await admin.setViewportSize({width:375,height:812});
  await capture(admin,'candidate-setup-error-phone');
  await admin.setViewportSize({width:1440,height:960});
- await admin.getByLabel('Company setup key').fill(process.env.COMPANY_SETUP_KEY);
+ currentPublisher=publisherEmail;
  await admin.getByRole('button',{name:'Create company',exact:true}).click();
  await admin.getByRole('heading',{name:'Company policy',exact:true}).waitFor();
  const settings=admin.getByRole('heading',{name:'Categories',exact:true}).locator('..');
@@ -202,4 +212,4 @@ async function signup(page,email,name){
  console.log('Recording',await admin.video().path(),await member.video().path());
  console.log('PASS empty setup and policy, signed native Scheduler and managed email API protocol, Firebase tenant, invited employee, OCR, receipt bytes, keyboard review decision and restart');
 }catch(error){if(admin)await capture(admin,'candidate-debug-admin').catch(()=>{});if(member)await capture(member,'candidate-debug-member').catch(()=>{});throw error;}
-finally{await browser?.close();await stop();await aws?.close();await authFixture?.close();await getPool().end();}
+finally{await browser?.close();await stop();await aws?.close();await authFixture?.close();publisher?.close();await getPool().end();}

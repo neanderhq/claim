@@ -79,10 +79,10 @@ x-neander:
     provider: null
     generator: opaque-random
   - service: web
-    name: COMPANY_SETUP_KEY
-    required: true
-    source: user
-    provider: null
+    name: NEANDER_AUTH_FIRST_PUBLISHER_URL
+    required: false
+    source: provisioned
+    provider: IdentityPlatform
   - service: web
     name: CLAIM_TICK_FUNCTION_ARN
     required: true
@@ -110,6 +110,11 @@ x-neander:
     generator: opaque-random
   - service: web
     name: CLAIM_SAMPLE_DATA
+    required: false
+    source: user
+    provider: null
+  - service: web
+    name: CLAIM_RECEIPT_CAPACITY_MULTIPLIER
     required: false
     source: user
     provider: null
