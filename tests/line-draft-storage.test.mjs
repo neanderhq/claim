@@ -20,3 +20,22 @@ test('line draft remains and refills fields after a 401, then clears after a suc
   assert.equal(failed,false);assert.deepEqual(readLineDraft(storage,key),draft);restoreDraft(failedForm.elements,readLineDraft(storage,key));assert.deepEqual(failedForm.fields,{merchant:{type:'text',value:'Rail ticket'},expenseDate:{type:'date',value:'2026-11-20'},amount:{type:'text',value:'12.50'},currency:{type:'select-one',value:'EUR'},billable:{type:'checkbox',checked:true}});
   const saved=await saveThenClear(async values=>{assert.deepEqual(values,draft);return true;},storage,key);assert.equal(saved,true);assert.equal(readLineDraft(storage,key),null);
 });
+
+test('a successful save preserves edits made while it was pending',async()=>{
+  const storage=new SessionStorageFixture();
+  const key='claim-line:company:report:expense';
+  const submitted={notes:'Submitted note'};
+  const edited={notes:'Edited while saving'};
+  const {promise,resolve}=Promise.withResolvers();
+  writeLineDraft(storage,key,submitted);
+
+  const saving=saveThenClear(values=>{
+    assert.deepEqual(values,submitted);
+    return promise;
+  },storage,key);
+  writeLineDraft(storage,key,edited);
+  resolve(true);
+
+  assert.equal(await saving,true);
+  assert.deepEqual(readLineDraft(storage,key),edited);
+});

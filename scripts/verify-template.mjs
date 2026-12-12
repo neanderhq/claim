@@ -141,6 +141,35 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(validation).toBeHidden();
   await openReport(newerTitle);
 
+  const saveExpense=page.getByRole('button',{name:'Save expense',exact:true});
+  const submittedNote='Submitted expense note';
+  const newerNote='Edited while the expense save was pending';
+  const expenseSave=Promise.withResolvers();
+  await page.route(origin+'/api/claims',async route=>{
+   const response=await route.fetch();
+   await expenseSave.promise;
+   await route.fulfill({response});
+  },{times:1});
+  try{
+   await notes.fill(submittedNote);
+   await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),saveExpense.dispatchEvent('click')]);
+   await expect(saveExpense).toBeDisabled();
+   await notes.fill(newerNote);
+   detailFailure='offline';
+  }finally{
+   expenseSave.resolve();
+  }
+  await expect(offline).toBeVisible();
+  await expect(saved).toBeVisible();
+  await expect(saveExpense).toBeEnabled();
+  const savedDetail=await json(await page.request.get(detailUrl,{headers}));
+  assert.equal(savedDetail.lines[0].notes,submittedNote);
+  await retryReport();
+  await expect(retry).toBeHidden();
+  await expect(saved).toBeVisible();
+  await expect(notes).toHaveValue(newerNote);
+  await expect(page).toHaveURL(url);
+
   for(const [status,message] of [
    [401,'Your session has expired. Sign in to open this report.'],
    [403,'You do not have access to this report.'],
