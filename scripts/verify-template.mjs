@@ -25,8 +25,13 @@ async function verifyOpenReport(browser,origin,storageState,report){
  try{
   const page=await context.newPage();
   const url=origin+'/claims?id='+report.id;
+  const detailUrl=origin+'/api/claims?id='+report.id;
+  const now=Date.now();
+  await page.clock.install({time:new Date(now)});
+  await page.clock.pauseAt(new Date(now+60000));
   let detailFailure;
-  await page.route(origin+'/api/claims?id='+report.id,route=>{
+  await page.route(detailUrl,route=>{
+   if(detailFailure==='stalled')return;
    if(detailFailure==='offline')return route.abort('internetdisconnected');
    if(detailFailure)return route.fulfill({status:detailFailure,body:'Request failed'});
    return route.continue();
@@ -39,40 +44,102 @@ async function verifyOpenReport(browser,origin,storageState,report){
   const saved=page.getByRole('status').getByText('Saved.',{exact:true});
   const heading=page.getByRole('heading',{name:savedTitle,exact:true});
   await title.fill(savedTitle);
-  await rename.click();
+  await rename.dispatchEvent('click');
   await expect(heading).toBeVisible();
   await expect(saved).toBeVisible();
+  await expect(rename).toBeEnabled();
 
   const notes=page.locator('article.claim-card').first().getByRole('textbox',{name:'Notes',exact:true});
   await notes.fill('Unsaved receipt note');
   detailFailure='offline';
   const offline=page.getByRole('status').getByText('Could not reach Claim. Check your connection and try again.',{exact:true});
   const retry=page.getByRole('button',{name:'Retry report refresh',exact:true});
+  await page.clock.runFor(5000);
   await expect(offline).toBeVisible({timeout:15000});
   await expect(saved).toBeVisible();
   await expect(heading).toBeVisible();
   await expect(notes).toHaveValue('Unsaved receipt note');
 
-  detailFailure=undefined;
-  await retry.click();
+  async function retryReport(){
+   detailFailure=undefined;
+   // The browser clock is paused, so only the button can start this request.
+   await Promise.all([page.waitForRequest(detailUrl,{timeout:5000}),retry.dispatchEvent('click')]);
+  }
+  await retryReport();
   await expect(offline).toBeHidden();
   await expect(retry).toBeHidden();
   await expect(saved).toBeVisible();
   await expect(notes).toHaveValue('Unsaved receipt note');
   await expect(page).toHaveURL(url);
 
+  async function openReport(reportTitle){
+   const button=page.getByRole('button',{name:reportTitle,exact:true});
+   if(!await button.isVisible())await page.getByText('Reports and filters',{exact:true}).dispatchEvent('click');
+   await expect(button).toBeVisible();
+   await button.dispatchEvent('click');
+   await expect(page.getByRole('heading',{name:reportTitle,exact:true})).toBeVisible();
+  }
+  const otherReport=reports[2];
+  await openReport(otherReport.title);
+  await expect(saved).toBeHidden();
+  await openReport(savedTitle);
+
   await title.fill(' ');
-  await rename.click();
+  await rename.dispatchEvent('click');
   const validation=page.getByRole('status').getByText('Report title is required (maximum 160 characters).',{exact:true});
   await expect(validation).toBeVisible();
-  // Poll with the failure active, then exercise a successful in-place retry.
-  detailFailure='offline';
-  await expect(offline).toBeVisible({timeout:15000});
-  detailFailure=undefined;
-  await retry.click();
-  await expect(offline).toBeHidden();
+  await expect(title).toHaveValue(' ');
+
+  detailFailure='stalled';
+  await Promise.all([page.waitForRequest(detailUrl,{timeout:5000}),page.clock.runFor(5000)]);
+  await page.clock.runFor(10000);
+  const timedOut=page.getByRole('status').getByText('Claim took too long to respond. Try again.',{exact:true});
+  await expect(timedOut).toBeVisible();
+  await expect(heading).toBeVisible();
   await expect(validation).toBeVisible();
   await expect(title).toHaveValue(' ');
+  await expect(notes).toHaveValue('Unsaved receipt note');
+
+  const headers={'x-claim-company':companyId,origin};
+  const serverDetail=await json(await page.request.get(detailUrl,{headers}));
+  const newerTitle='Client workshop updated elsewhere';
+  await json(await page.request.post(origin+'/api/claims',{headers,data:{
+   action:'title',reportId:report.id,version:serverDetail.report.version,title:newerTitle,
+  }}));
+  await retryReport();
+  const newerHeading=page.getByRole('heading',{name:newerTitle,exact:true});
+  await expect(newerHeading).toBeVisible();
+  await expect(timedOut).toBeHidden();
+  await expect(retry).toBeHidden();
+  await expect(validation).toBeVisible();
+  await expect(title).toHaveValue(' ');
+  await expect(notes).toHaveValue('Unsaved receipt note');
+  await expect(page).toHaveURL(url);
+
+  await openReport(otherReport.title);
+  await expect(validation).toBeHidden();
+  await openReport(newerTitle);
+
+  // Let a validation response finish after the user opens a different report.
+  let releaseSave;
+  const pendingSave=new Promise(resolve=>{releaseSave=resolve;});
+  await page.route(origin+'/api/claims',async route=>{
+   const response=await route.fetch();
+   await pendingSave;
+   await route.fulfill({response});
+  },{times:1});
+  const create=page.getByRole('button',{name:'Create draft',exact:true});
+  try{
+   await title.fill(' ');
+   await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),rename.dispatchEvent('click')]);
+   await openReport(otherReport.title);
+   await expect(create).toBeDisabled();
+  }finally{
+   releaseSave();
+  }
+  await expect(create).toBeEnabled();
+  await expect(validation).toBeHidden();
+  await openReport(newerTitle);
 
   for(const [status,message] of [
    [401,'Your session has expired. Sign in to open this report.'],
@@ -80,13 +147,22 @@ async function verifyOpenReport(browser,origin,storageState,report){
    [404,'Report not found or you do not have access to it.'],
   ]){
    detailFailure=status;
+   await page.clock.runFor(5000);
    await expect(page.getByRole('status').getByText(message,{exact:true})).toBeVisible({timeout:15000});
-   await expect(heading).toBeHidden();
+   await expect(newerHeading).toBeHidden();
    await expect(retry).toBeHidden();
    await expect(offline).toBeHidden();
    await expect(page).toHaveURL(url);
    if(status===401)await expect(page.getByRole('link',{name:'Sign in again'})).toHaveAttribute('href','/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id}));
   }
+
+  const newTitle=page.getByRole('textbox',{name:'New report title',exact:true});
+  if(!await newTitle.isVisible())await page.getByText('Reports and filters',{exact:true}).dispatchEvent('click');
+  await newTitle.fill('Open-report recovery fixture');
+  await create.dispatchEvent('click');
+  await expect(page.getByRole('heading',{name:'Open-report recovery fixture',exact:true})).toBeVisible();
+  await expect(saved).toBeVisible();
+  await expect(validation).toBeHidden();
  }finally{await context.close();}
 }
 
