@@ -617,12 +617,12 @@ export async function runManagedTick() {
   // Independent bounded batches fit within the function callback window.
   // Database claims and leases deduplicate work across overlapping invocations.
   await classifyLegacyAccountMail();
-  const [,due,ocr,...delivery]=await Promise.all([
-    pruneRequestLimits(),queueDueReminders(20),runOcrJobs(1,{budgetMs:19000}),
+  const [,due,...delivery]=await Promise.all([
+    pruneRequestLimits(),queueDueReminders(20),
     runJobs(undefined,2,'account-receipt'),
     runJobs(undefined,2,'account-reset'),
     runJobs(undefined,2,'account-enrollment'),
     runJobs(undefined,2),
   ]);
-  return {...due,...ocr,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
+  return {...due,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};
 }
