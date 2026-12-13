@@ -170,6 +170,12 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(notes).toHaveValue(newerNote);
   await expect(page).toHaveURL(url);
 
+  const comment=page.getByRole('textbox',{name:'Add a comment',exact:true});
+  await title.fill('Unsaved report title');
+  await comment.fill('Unsaved report comment');
+  await expect(title).toHaveValue('Unsaved report title');
+  await expect(comment).toHaveValue('Unsaved report comment');
+
   for(const [status,message] of [
    [401,'Your session has expired. Sign in to open this report.'],
    [403,'You do not have access to this report.'],
@@ -182,7 +188,11 @@ async function verifyOpenReport(browser,origin,storageState,report){
    await expect(retry).toBeHidden();
    await expect(offline).toBeHidden();
    await expect(page).toHaveURL(url);
-   if(status===401)await expect(page.getByRole('link',{name:'Sign in again'})).toHaveAttribute('href','/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id}));
+   if(status===401){
+    await expect(title).toHaveCount(0);
+    await expect(comment).toHaveCount(0);
+    await expect(page.getByRole('link',{name:'Sign in again'})).toHaveAttribute('href','/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id}));
+   }
   }
 
   const newTitle=page.getByRole('textbox',{name:'New report title',exact:true});
