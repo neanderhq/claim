@@ -14,8 +14,11 @@ export function restoreDraft(elements:DraftElements,values:Record<string,unknown
   for(const [name,value]of Object.entries(values)){const field=elements.namedItem(name);if(!field)continue;if(field.type==='checkbox')field.checked=value===true;else if('value'in field)field.value=String(value??'');}
 }
 
-export async function saveThenClear(save:(values:Record<string,unknown>)=>Promise<boolean>,storage:DraftStorage,key:string){
-  const values=readLineDraft(storage,key);if(!values)return false;
+export async function saveThenClear(save:(values:Record<string,unknown>)=>Promise<boolean>,storage:DraftStorage,key:string,values=readLineDraft(storage,key)){
+  if(!values)return false;
   if(!await save(values))return false;
-  try{clearLineDraft(storage,key);}catch{/* A saved report stays saved if storage cleanup is unavailable. */}return true;
+  try{
+    if(storage.getItem(key)===JSON.stringify(values))clearLineDraft(storage,key);
+  }catch{/* A saved report stays saved if storage cleanup is unavailable. */}
+  return true;
 }

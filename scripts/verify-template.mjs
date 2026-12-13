@@ -19,6 +19,190 @@ import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort } from './test-server.mjs';
 const exec=promisify(execFile);
 async function json(response,status=200){assert.equal(response.status(),status,await response.text());return status>=400?undefined:response.json();}
+async function verifyOpenReport(browser,origin,storageState,reportId,otherCompany,otherTitle){
+ const context=await browser.newContext({ignoreHTTPSErrors:true,storageState});
+ try{
+  const page=await context.newPage();
+  const reportPath='/claims?id='+reportId;
+  const isReport=url=>url.pathname==='/api/claims'&&url.searchParams.get('id')===reportId;
+  let detailFailure,listingFailure=false,heldRead,heldSave,timeoutRoute,holdRead=false,holdSave,actionFailure;
+  await page.route(url=>url.pathname==='/api/claims',async route=>{
+   const request=route.request(),url=new URL(request.url());
+   if(request.method()==='POST'){
+    if(actionFailure)return route.fulfill({status:actionFailure,json:{error:'This action is unavailable.'}});
+    if(holdSave===request.postDataJSON().action){
+     holdSave=undefined;
+     heldSave={route,response:await route.fetch()};
+     return;
+    }
+   }else if(isReport(url)){
+    if(holdRead){holdRead=false;heldRead=route;return;}
+    if(detailFailure==='offline')return route.abort('internetdisconnected');
+    if(detailFailure==='timeout'){timeoutRoute=route;return;}
+    if(detailFailure)return route.fulfill({status:detailFailure,json:{error:'Report unavailable.'}});
+   }else if(!url.searchParams.has('id')&&listingFailure){
+    return route.fulfill({status:503,json:{error:'Reports list unavailable.'}});
+   }
+   await route.continue();
+  });
+  const status=text=>page.getByRole('status').filter({hasText:text});
+  const retry=page.getByRole('button',{name:'Retry report refresh'});
+  const title=page.getByRole('textbox',{name:'Report title',exact:true});
+  const comment=page.getByRole('textbox',{name:'Add a comment'});
+  const add=page.getByRole('button',{name:'Add expense',exact:true});
+  const addForm=add.locator('..');
+  const merchant=addForm.getByLabel('Merchant');
+  const heading=page.getByRole('heading',{name:'Report recovery renamed',exact:true});
+  const signIn=page.getByRole('link',{name:'Sign in to reopen this report'});
+  const waitForHold=callback=>expect.poll(callback,{timeout:12_000}).toBe(true);
+  async function openReport(name){
+   const button=page.getByRole('button',{name,exact:true,includeHidden:true});
+   await expect(button).toHaveCount(1,{timeout:12_000});
+   if(!await button.isVisible())await page.getByText('Reports and filters',{exact:true}).click();
+   await button.click();
+   await expect(page.getByRole('heading',{name,exact:true})).toBeVisible();
+  }
+  async function assertDenial(code){
+   const recovery={401:'Your session has expired.',403:'You do not have access to this report.',404:'Report not found or you do not have access to it.'};
+   await expect(status(recovery[code])).toBeVisible({timeout:12_000});
+   await expect(heading).toHaveCount(0);
+   await expect(title).toHaveCount(0);
+   await expect(comment).toHaveCount(0);
+   await expect(add).toHaveCount(0);
+   await expect(retry).toHaveCount(0);
+   await expect(page.getByRole('button',{name:'Report recovery renamed',exact:true,includeHidden:true})).toHaveCount(0);
+   if(code===401)await expect(signIn).toHaveAttribute('href','/sign-in?'+new URLSearchParams({next:reportPath}));
+   else await expect(signIn).toHaveCount(0);
+  }
+
+  await page.goto(origin+reportPath);
+  await title.fill('Report recovery renamed');
+  await page.getByRole('button',{name:'Rename report'}).click();
+  await expect(heading).toBeVisible();
+  await expect(status('Saved.')).toBeVisible();
+  await title.fill('');
+  await page.getByRole('button',{name:'Rename report'}).click();
+  await expect(status('Report title is required')).toBeVisible();
+
+  await title.fill('Unsaved title');
+  await comment.fill('Unsaved comment');
+  await merchant.fill('Transit vendor');
+  await addForm.getByLabel('Expense date').fill('2026-11-19');
+  await addForm.getByLabel('Original amount').fill('12.50');
+  detailFailure='offline';
+  await expect(retry).toBeVisible({timeout:12_000});
+  await expect(heading).toBeVisible();
+  await expect(status('Report title is required')).toBeVisible();
+  detailFailure='timeout';
+  await retry.click();
+  await expect(status('Claim took too long to respond.')).toBeVisible({timeout:15_000});
+  await expect(heading).toBeVisible();
+  detailFailure=undefined;
+  await timeoutRoute.abort().catch(()=>{});
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect(title).toHaveValue('Unsaved title');
+  await expect(comment).toHaveValue('Unsaved comment');
+  await expect(merchant).toHaveValue('Transit vendor');
+  await expect(status('Report title is required')).toBeVisible();
+
+  holdSave='comment';
+  await page.getByRole('button',{name:'Post comment',exact:true}).click();
+  await waitForHold(()=>Boolean(heldSave));
+  await comment.fill('Newer comment while saving');
+  await heldSave.route.fulfill({response:heldSave.response});
+  heldSave=undefined;
+  await expect(status('Saved.')).toBeVisible();
+  await expect(comment).toHaveValue('Newer comment while saving');
+
+  holdSave='line';
+  await page.getByRole('button',{name:'Add expense',exact:true}).click();
+  await waitForHold(()=>Boolean(heldSave));
+  assert.ok(heldSave.response.ok());
+  await openReport(reports[2].title);
+  await openReport('Report recovery renamed');
+  await expect(page.getByRole('heading',{name:/Expense \d+ · Transit vendor/})).toHaveCount(1);
+  await expect(merchant).toHaveValue('Transit vendor');
+  await heldSave.route.fulfill({response:heldSave.response});
+  heldSave=undefined;
+  await expect(merchant).toHaveValue('');
+
+  for(const switchReport of [
+   async()=>{
+    await openReport(reports[2].title);
+    await openReport('Report recovery renamed');
+   },
+   async()=>{
+    await page.getByLabel('Active company').selectOption(otherCompany);
+    await page.waitForURL(url=>!url.searchParams.has('id'));
+    await openReport(otherTitle);
+   },
+  ]){
+   holdRead=true;
+   await waitForHold(()=>Boolean(heldRead));
+   await switchReport();
+   const response=page.waitForResponse(result=>isReport(new URL(result.url()))&&result.status()===404);
+   await heldRead.fulfill({status:404,json:{error:'Report unavailable.'}});
+   heldRead=undefined;
+   await (await response).finished();
+   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+   await expect(status('Report not found or you do not have access')).toHaveCount(0);
+   if(await page.getByLabel('Active company').inputValue()===otherCompany){
+    await expect(page.getByRole('heading',{name:otherTitle,exact:true})).toBeVisible();
+    await page.getByLabel('Active company').selectOption(companyId);
+    await page.waitForURL(url=>!url.searchParams.has('id'));
+    await openReport('Report recovery renamed');
+   }else{
+    await expect(heading).toBeVisible();
+   }
+  }
+
+  actionFailure=404;
+  await title.fill('Action-specific failure');
+  await page.getByRole('button',{name:'Rename report'}).click();
+  await expect(status('This action is unavailable.')).toBeVisible();
+  await expect(heading).toBeVisible();
+  actionFailure=401;
+  await page.getByRole('button',{name:'Rename report'}).click();
+  await assertDenial(401);
+  actionFailure=undefined;
+  for(const code of [401,403,404]){
+   detailFailure=undefined;
+   listingFailure=false;
+   await page.goto(origin+reportPath);
+   await expect(heading).toBeVisible();
+   await title.fill('Open title edit');
+   await comment.fill('Open comment edit');
+   if(code===401){
+    holdSave='comment';
+    await page.getByRole('button',{name:'Post comment',exact:true}).click();
+    await waitForHold(()=>Boolean(heldSave));
+    assert.ok(heldSave.response.ok());
+   }
+   if(code===404){
+    listingFailure=true;
+    detailFailure='offline';
+    await expect(retry).toBeVisible({timeout:12_000});
+    holdRead=true;
+    await retry.click();
+    await waitForHold(()=>Boolean(heldRead));
+    const failed=page.waitForEvent('requestfailed',{predicate:request=>isReport(new URL(request.url()))});
+    await retry.click();
+    await failed;
+    await heldRead.fulfill({status:404,json:{error:'Report unavailable.'}});
+   }else detailFailure=code;
+   await assertDenial(code);
+   if(heldSave){
+    const response=page.waitForResponse(result=>result.request().method()==='POST'&&new URL(result.url()).pathname==='/api/claims');
+    await heldSave.route.fulfill({response:heldSave.response});
+    heldSave=undefined;
+    await (await response).finished();
+    await expect(signIn).toBeVisible();
+    await expect(comment).toHaveCount(0);
+   }
+  }
+ }finally{await context.close();}
+}
 async function main(){
  const image=process.env.NEANDER_TEMPLATE_IMAGE,database=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL,password=process.env.DEMO_PASSWORD;
  const capture=process.env.CLAIM_CAPTURE_DIRECTORY,localCapture=Boolean(capture&&process.env.CLAIM_CAPTURE_STANDALONE==='1');
@@ -96,7 +280,15 @@ async function main(){
   await page.goto(origin+'/claims?id='+reports[0].id);await page.getByRole('heading',{name:reports[0].title,exact:true}).waitFor();await page.getByRole('button',{name:'Download original',exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:reports[0].title,exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
   await page.goto(origin+'/claims?id='+reports[3].id);await page.getByRole('heading',{name:reports[3].title,exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:reports[3].title,exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','review.png'),animations:'disabled'});}
   await page.goto(origin+'/settings');await page.getByRole('heading',{name:'People & permissions',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:'People & permissions',exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
-  await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();await browser.close();browser=undefined;
+  await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();
+  const recoveryReport=await json(await employee.post('/api/claims',{data:{action:'create',title:'Report recovery fixture'}}),201);
+  const otherCompany=randomUUID(),otherMembership=randomUUID(),otherTitle='Report in the second company';
+  await db.query("INSERT INTO companies(id,name,currency) VALUES($1,'Recovery probe company','EUR')",[otherCompany]);
+  await db.query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,5000)',[otherCompany]);
+  await db.query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'employee')",[otherMembership,otherCompany,people[reports[0].owner].id]);
+  await db.query("INSERT INTO expense_reports(id,company_id,owner_id,title,currency) VALUES($1,$2,$3,$4,'EUR')",[randomUUID(),otherCompany,otherMembership,otherTitle]);
+  await verifyOpenReport(browser,origin,await employee.storageState(),recoveryReport.id,otherCompany,otherTitle);
+  await browser.close();browser=undefined;
   const batch=await json(await finance.post('/api/export',{data:{}}));assert.equal(batch.reportCount,1);for(const format of ['csv','pdf']){const exported=await finance.get(`/api/export?id=${batch.id}&format=${format}`);assert.equal(exported.status(),200);assert.ok((await exported.body()).length>100);}
   const financeBrowser=await chromium.launch();
   try {
