@@ -200,6 +200,8 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(page).toHaveURL(url);
 
   const expired='Your session has expired. Sign in to open this report.';
+  const forbidden='You do not have access to this report.';
+  const missing='Report not found or you do not have access to it.';
   const signIn=page.getByRole('link',{name:'Sign in again'});
   const signInHref='/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id});
   async function fillReportEditors(){
@@ -219,26 +221,115 @@ async function verifyOpenReport(browser,origin,storageState,report){
    await expect(page).toHaveURL(url);
   }
 
-  await fillReportEditors();
-  const deniedSave=Promise.withResolvers();
-  await page.route(origin+'/api/claims',async route=>{
-   await deniedSave.promise;
-   await route.fulfill({status:401,body:'Sign in to Claim to continue.'});
-  },{times:1});
-  try{
-   await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),rename.dispatchEvent('click')]);
-   await expect(rename).toBeDisabled();
-   detailFailure='offline';
-  }finally{
-   deniedSave.resolve();
+  async function pollDetail(){
+   await Promise.all([page.waitForRequest(detailUrl,{timeout:5000}),page.clock.runFor(5000)]);
   }
+  async function confirmOfflinePoll(){
+   await Promise.all([
+    page.waitForEvent('requestfailed',{predicate:request=>request.url()===detailUrl,timeout:5000}),
+    pollDetail(),
+   ]);
+  }
+  async function restoreDetail(){
+   detailFailure=undefined;
+   await openReport(otherReport.title);
+   await openReport(newerTitle);
+  }
+
+  for(const [response,message] of [
+   [{status:401,body:'Sign in to Claim to continue.'},expired],
+   [{status:403,json:{error:'Company access is no longer active.',code:'company_access_lost'}},forbidden],
+   [{status:404,json:{error:'Report not found.',code:'report_not_found'}},missing],
+  ]){
+   await fillReportEditors();
+   const deniedSave=Promise.withResolvers();
+   await page.route(origin+'/api/claims',async route=>{
+    await deniedSave.promise;
+    await route.fulfill(response);
+   },{times:1});
+   try{
+    await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),rename.dispatchEvent('click')]);
+    await expect(rename).toBeDisabled();
+    detailFailure='offline';
+   }finally{
+    deniedSave.resolve();
+   }
+   await expectReportDenied(message);
+   if(response.status===401)await expect(signIn).toHaveAttribute('href',signInHref);
+   await confirmOfflinePoll();
+   await expectReportDenied(message);
+   await restoreDetail();
+  }
+
+  const receiptFile=page.getByLabel('Choose a receipt (JPEG, PNG or PDF; max 10 MB)',{exact:true}).first();
+  await fillReportEditors();
+  await receiptFile.setInputFiles({name:'receipt.png',mimeType:'image/png',buffer:Buffer.from('receipt fixture')});
+  const uploadUrl=origin+'/api/claims/'+report.id+'/receipts?lineId=*';
+  await page.route(uploadUrl,route=>route.fulfill({status:401,body:'Sign in to Claim to continue.'}),{times:1});
+  detailFailure='offline';
+  await page.getByRole('button',{name:'Upload receipt',exact:true}).first().dispatchEvent('click');
   await expectReportDenied(expired);
   await expect(signIn).toHaveAttribute('href',signInHref);
+  await confirmOfflinePoll();
+  await expectReportDenied(expired);
+  await restoreDetail();
+
+  await fillReportEditors();
+  await page.route(origin+'/api/claims',route=>route.fulfill({status:404,json:{error:'Line not found.'}}),{times:1});
+  await saveExpense.dispatchEvent('click');
+  await expect(page.getByRole('status').getByText('Line not found.',{exact:true})).toBeVisible();
+  await expect(newerHeading).toBeVisible();
+  await expect(title).toHaveValue('Unsaved report title');
+  await expect(comment).toHaveValue('Unsaved report comment');
+
+  // Hold a detail denial while a successful save queues its own refresh.
+  const deniedDetail=Promise.withResolvers();
+  await page.route(detailUrl,async route=>{
+   await deniedDetail.promise;
+   await route.fulfill({status:403,body:'Request failed'});
+  },{times:1});
+  try{
+   await pollDetail();
+   detailFailure='offline';
+   await postComment.dispatchEvent('click');
+   await expect(saved).toBeVisible();
+   const queuedFailure=page.waitForEvent('requestfailed',{predicate:request=>request.url()===detailUrl,timeout:10000});
+   deniedDetail.resolve();
+   await queuedFailure;
+  }finally{
+   deniedDetail.resolve();
+  }
+  await expectReportDenied(forbidden);
+  // Create stays disabled until the save's queued offline refresh settles.
+  await expect(create).toBeEnabled();
+  await expectReportDenied(forbidden);
+  await restoreDetail();
+
+  // Returning to the original report still invalidates its previous request.
+  const previousDetail=Promise.withResolvers();
+  await page.route(detailUrl,async route=>{
+   await previousDetail.promise;
+   await route.fulfill({status:401,body:'Request failed'});
+  },{times:1});
+  try{
+   await pollDetail();
+   await openReport(otherReport.title);
+   await openReport(newerTitle);
+   const staleDenial=page.waitForResponse(response=>response.url()===detailUrl&&response.status()===401,{timeout:5000});
+   previousDetail.resolve();
+   await staleDenial;
+  }finally{
+   previousDetail.resolve();
+  }
+  await expect(signIn).toHaveCount(0);
+  await expect(newerHeading).toBeVisible();
+  await expect(title).toBeVisible();
+  await expect(comment).toBeVisible();
 
   for(const [status,message] of [
    [401,expired],
-   [403,'You do not have access to this report.'],
-   [404,'Report not found or you do not have access to it.'],
+   [403,forbidden],
+   [404,missing],
   ]){
    detailFailure=undefined;
    await openReport(otherReport.title);

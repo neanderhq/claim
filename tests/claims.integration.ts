@@ -416,12 +416,18 @@ test('routes and downloads enforce own/team/company access, same origin, active 
  for(const who of ['owner','manager','finance','admin'])assert.equal((await view(reportId,who)).report.id,reportId);
  for(const who of ['peer','unassigned'])assert.equal((await GET(request('/api/claims?id='+reportId,who))).status,404);
  assert.equal((await GET(request('/api/claims?id='+reportId,'foreign',undefined,{'x-claim-company':company}))).status,403);
- await mutate({action:'title',reportId,version:(await view()).report.version,title:'not mine'},'manager',403);
+ const title={action:'title',reportId,version:(await view()).report.version,title:'not mine'};
+ assert.equal((await mutate(title,'manager',403)).code,undefined);
+ assert.equal((await mutate(title,'peer',404)).code,'report_not_found');
  assert.equal((await POST(request('/api/claims','owner',{action:'create',title:'cross-site'},{Origin:'https://evil.test'}))).status,403);
  assert.equal((await GET(request('/api/claims','owner',undefined,{Origin:'https://evil.test'}))).status,403);
  assert.equal((await GET(request('/api/claims','owner',undefined,{cookie:''}))).status,401);
  await query('UPDATE teams SET active=false WHERE id=$1',[team]);assert.equal((await GET(request('/api/claims?id='+reportId,'manager'))).status,404);await query('UPDATE teams SET active=true WHERE id=$1',[team]);
- await query('UPDATE memberships SET active=false WHERE id=$1',[people.owner.id]);assert.equal((await GET(request('/api/claims'))).status,403);await query('UPDATE memberships SET active=true WHERE id=$1',[people.owner.id]);
+ await query('UPDATE memberships SET active=false WHERE id=$1',[people.owner.id]);
+ try{
+  assert.equal((await GET(request('/api/claims'))).status,403);
+  assert.equal((await mutate(title,'owner',403)).code,'company_access_lost');
+ }finally{await query('UPDATE memberships SET active=true WHERE id=$1',[people.owner.id]);}
  const hash=createHash('sha256').update('claim-read:'+people.owner.id).digest('hex');await query("INSERT INTO request_limits(key,count,expires_at) VALUES($1,120,now()+interval '1 minute') ON CONFLICT(key) DO UPDATE SET count=120,expires_at=now()+interval '1 minute'",[hash]);assert.equal((await GET(request('/api/claims'))).status,429);
 });
 
