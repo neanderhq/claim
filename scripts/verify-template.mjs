@@ -171,28 +171,83 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(page).toHaveURL(url);
 
   const comment=page.getByRole('textbox',{name:'Add a comment',exact:true});
-  await title.fill('Unsaved report title');
-  await comment.fill('Unsaved report comment');
-  await expect(title).toHaveValue('Unsaved report title');
-  await expect(comment).toHaveValue('Unsaved report comment');
+  const postComment=page.getByRole('button',{name:'Post comment',exact:true});
+  const submittedComment='Submitted report comment';
+  const newerComment='Edited while the comment save was pending';
+  const commentSave=Promise.withResolvers();
+  await page.route(origin+'/api/claims',async route=>{
+   const response=await route.fetch();
+   await commentSave.promise;
+   await route.fulfill({response});
+  },{times:1});
+  try{
+   await comment.fill(submittedComment);
+   await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),postComment.dispatchEvent('click')]);
+   await expect(postComment).toBeDisabled();
+   await comment.fill(newerComment);
+   detailFailure='offline';
+  }finally{
+   commentSave.resolve();
+  }
+  await expect(offline).toBeVisible();
+  await expect(saved).toBeVisible();
+  await expect(postComment).toBeEnabled();
+  await expect(comment).toHaveValue(newerComment);
+  await retryReport();
+  await expect(retry).toBeHidden();
+  await expect(page.getByText(submittedComment)).toBeVisible();
+  await expect(comment).toHaveValue(newerComment);
+  await expect(page).toHaveURL(url);
 
-  for(const [status,message] of [
-   [401,'Your session has expired. Sign in to open this report.'],
-   [403,'You do not have access to this report.'],
-   [404,'Report not found or you do not have access to it.'],
-  ]){
-   detailFailure=status;
-   await page.clock.runFor(5000);
+  const expired='Your session has expired. Sign in to open this report.';
+  const signIn=page.getByRole('link',{name:'Sign in again'});
+  const signInHref='/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id});
+  async function fillReportEditors(){
+   await expect(newerHeading).toBeVisible();
+   await title.fill('Unsaved report title');
+   await comment.fill('Unsaved report comment');
+   await expect(title).toHaveValue('Unsaved report title');
+   await expect(comment).toHaveValue('Unsaved report comment');
+  }
+  async function expectReportDenied(message){
    await expect(page.getByRole('status').getByText(message,{exact:true})).toBeVisible({timeout:15000});
-   await expect(newerHeading).toBeHidden();
+   await expect(newerHeading).toHaveCount(0);
+   await expect(title).toHaveCount(0);
+   await expect(comment).toHaveCount(0);
    await expect(retry).toBeHidden();
    await expect(offline).toBeHidden();
    await expect(page).toHaveURL(url);
-   if(status===401){
-    await expect(title).toHaveCount(0);
-    await expect(comment).toHaveCount(0);
-    await expect(page.getByRole('link',{name:'Sign in again'})).toHaveAttribute('href','/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id}));
-   }
+  }
+
+  await fillReportEditors();
+  const deniedSave=Promise.withResolvers();
+  await page.route(origin+'/api/claims',async route=>{
+   await deniedSave.promise;
+   await route.fulfill({status:401,body:'Sign in to Claim to continue.'});
+  },{times:1});
+  try{
+   await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),rename.dispatchEvent('click')]);
+   await expect(rename).toBeDisabled();
+   detailFailure='offline';
+  }finally{
+   deniedSave.resolve();
+  }
+  await expectReportDenied(expired);
+  await expect(signIn).toHaveAttribute('href',signInHref);
+
+  for(const [status,message] of [
+   [401,expired],
+   [403,'You do not have access to this report.'],
+   [404,'Report not found or you do not have access to it.'],
+  ]){
+   detailFailure=undefined;
+   await openReport(otherReport.title);
+   await openReport(newerTitle);
+   await fillReportEditors();
+   detailFailure=status;
+   await page.clock.runFor(5000);
+   await expectReportDenied(message);
+   if(status===401)await expect(signIn).toHaveAttribute('href',signInHref);
   }
 
   const newTitle=page.getByRole('textbox',{name:'New report title',exact:true});
