@@ -31,7 +31,7 @@ function reportState(state:string){return reportStateLabel[state]??state.replace
 class ClaimsRequestError extends Error {
  constructor(message:string, readonly status?:number, readonly code?:string) { super(message); }
 }
-type ReportScope={company:string;report:string;revision:number;pending?:Promise<void>};
+type ReportScope={company:string;report:string;revision:number;pending?:Promise<void>;listingDenied?:boolean};
 type DenialStatus=401|403|404;
 
 async function requestError(response:Response){
@@ -113,14 +113,17 @@ export function ClaimsScreen(){
  const detail=openDetail?.company===company&&openDetail.view.report.id===selected?openDetail.view:null;
  const latestRefresh=useRef<(() => Promise<void>) | null>(null);
  const activeReport=useRef<ReportScope|null>(null);
+ const deniedReports=useRef(new Set<string>());
  const [createdExports,setCreatedExports]=useState<{companyId:string;batches:FinanceExport[]}>();
+ const [exportNotice,setExportNotice]=useState<{company:string;message:string}>();
  const [refreshProblem,setRefreshProblem]=useState<{company:string;report:string;message:string;status?:number;retry:boolean}|null>(null);
  const problem=refreshProblem?.company===state.selected&&refreshProblem.report===selected?refreshProblem:null;
  const [actionNotices,setActionNotices]=useState(()=>new Map<string,string>());
  const reportKey=state.selected+':'+selected;
- const message=actionNotices.get(reportKey)??'';
+ const message=exportNotice?.company===company?exportNotice.message:actionNotices.get(reportKey)??'';
  function setMessage(message:string,report=selected){
   const key=state.selected+':'+report;
+  setExportNotice(previous=>previous?.company===company?undefined:previous);
   setActionNotices(previous=>{
    const next=new Map(previous);
    if(message)next.set(key,message);
@@ -138,7 +141,13 @@ export function ClaimsScreen(){
   // A refresh already underway may have read data before this denial.
   scope.revision++;
   setDetail(null);
-  if(clearListing||error.code==='company_access_lost')setListing(null);
+  if(status===401||clearListing||error.code==='company_access_lost'){
+   scope.listingDenied=true;
+   setListing(null);
+  }else if(scope.report){
+   deniedReports.current.add(scope.company+':'+scope.report);
+   setListing(list=>list&&{...list,reports:list.reports.filter(row=>row.id!==scope.report)});
+  }
   let message=error.message;
   if(status===401)message=scope.report?reportSessionExpired:'Your session has expired. Sign in to view reports.';
   if(status===403&&scope.report)message='You do not have access to this report.';
@@ -149,6 +158,8 @@ export function ClaimsScreen(){
   const {company,report,revision}=scope;
   const canApply=()=>activeReport.current===scope&&scope.revision===revision&&isCurrentQuery();
   let loadingDetail=false;
+  let list:Listing|undefined;
+  const visibleListing=(listing:Listing)=>({...listing,reports:listing.reports.filter(row=>!deniedReports.current.has(company+':'+row.id))});
   try{
    const query=new URLSearchParams({page:String(page),size:'25'});
    if(statusFilter)query.set('status',statusFilter);
@@ -158,12 +169,16 @@ export function ClaimsScreen(){
    if(dateTo)query.set('to',dateTo);
    const role=state.companies.find(c=>c.company_id===company)?.role;
    if(queueMine??(['manager','finance'].includes(String(role))))query.set('queue','mine');
-   const list=await api(company,`?${query}`);
+   list=await api(company,`?${query}`) as Listing;
    if(!canApply())return;
-   setListing(list);
+   // A listing read alone cannot reopen a report after a session or company denial.
+   if(!scope.listingDenied)setListing(visibleListing(list));
    loadingDetail=Boolean(report);
    const view=report?await api(company,'?id='+encodeURIComponent(report)):null;
    if(!canApply())return;
+   const reportWasDenied=view&&deniedReports.current.delete(company+':'+report);
+   if(scope.listingDenied||reportWasDenied)setListing(visibleListing(list));
+   scope.listingDenied=false;
    setDetail(view?{company,view}:null);
    setRefreshProblem(null);
   }catch(error){
@@ -171,7 +186,12 @@ export function ClaimsScreen(){
    if(error instanceof ClaimsRequestError){
     const status=error.status;
     if(status===401||status===403||(loadingDetail&&status===404)){
+     const restoreListing=scope.listingDenied&&isCurrentQuery()&&loadingDetail&&status!==401&&error.code!=='company_access_lost';
      denyAccess(scope,status,error,!loadingDetail);
+     if(restoreListing&&list){
+      scope.listingDenied=false;
+      setListing(visibleListing(list));
+     }
      return;
     }
    }
@@ -205,7 +225,7 @@ export function ClaimsScreen(){
   void Promise.resolve().then(poll);
   return()=>{latestRefresh.current=null;active=false;clearTimeout(timer);};
  },[refresh,reportKey]);
- function reportActionError(scope:ReportScope,revision:number,error:unknown,notice?:string){
+ function reportActionError(scope:ReportScope,revision:number,error:unknown){
   if(activeReport.current!==scope)return;
   if(scope.report&&error instanceof ClaimsRequestError){
    const {status,code}=error;
@@ -214,7 +234,7 @@ export function ClaimsScreen(){
     return;
    }
   }
-  if(scope.revision===revision)setMessage(notice??(error instanceof Error?error.message:'Claim could not complete this request.'));
+  if(scope.revision===revision)setMessage(error instanceof Error?error.message:'Claim could not complete this request.');
  }
  async function save(body:Record<string,unknown>):Promise<boolean>{
   const scope=activeReport.current;
@@ -224,7 +244,8 @@ export function ClaimsScreen(){
   setMessage('');
   try{
    const result=await api(scope.company,'',{reportId:detail?.report.id,version:detail?.report.version,...body});
-   if(activeReport.current!==scope||scope.revision!==revision)return false;
+   // The server saved the submission even if its original screen has changed.
+   if(activeReport.current!==scope||scope.revision!==revision)return true;
    if(body.action==='create'){
     setMessage('Saved.',result.id);
     setLocalSelected(result.id);
@@ -233,7 +254,7 @@ export function ClaimsScreen(){
     setMessage('Saved.');
     await latestRefresh.current?.();
    }
-   return activeReport.current===scope&&scope.revision===revision;
+   return true;
   }catch(e){
    reportActionError(scope,revision,e);
    return false;
@@ -268,38 +289,29 @@ export function ClaimsScreen(){
   finally{setBusy(false);}
  }
  async function downloadBatch(batch:{id:string;version:number},format:'csv'|'pdf'){
-  const scope=activeReport.current;
-  if(!scope)return;
-  const revision=scope.revision;
-  try{
-   const response=await fetch(`/api/export?id=${batch.id}&format=${format}`,{headers:{'x-claim-company':scope.company}});
-   if(!response.ok)throw await requestError(response);
-   const file=await response.blob();
-   if(activeReport.current!==scope||scope.revision!==revision)return;
-   const url=URL.createObjectURL(file),a=document.createElement('a');
-   a.href=url;a.download=`claim-batch-${batch.version}.${format}`;a.click();
-   setTimeout(()=>URL.revokeObjectURL(url),1000);
-  }catch(error){reportActionError(scope,revision,error,'Finance batch saved, but a download failed.');}
+  const response=await fetch(`/api/export?id=${batch.id}&format=${format}`,{headers:{'x-claim-company':company}});
+  if(!response.ok){setExportNotice({company,message:'Finance batch saved, but a download failed.'});return;}
+  const url=URL.createObjectURL(await response.blob()),a=document.createElement('a');
+  a.href=url;a.download=`claim-batch-${batch.version}.${format}`;a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
  }
  async function createFinanceBatch(){
-  const scope=activeReport.current;
-  if(!scope)return;
-  const revision=scope.revision;
+  if(!company)return;
   setBusy(true);
   try{
    const batches:{id:string;version:number;totalMinor:string;currency:string}[]=[];
    while(true){
-    const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','x-claim-company':scope.company},body:'{}'});
+    const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','x-claim-company':company},body:'{}'});
+    const result=await response.json();
     if(!response.ok){
      if(batches.length&&response.status===409)break;
-     throw await requestError(response);
+     throw new Error(result.error);
     }
-    batches.push(await response.json());
+    batches.push(result);
    }
-   if(activeReport.current!==scope||scope.revision!==revision)return;
-   setCreatedExports({companyId:scope.company,batches});
-   setMessage(`${batches.length} finance batch${batches.length===1?'':'es'} saved; export does not mean paid.`);
-  }catch(error){reportActionError(scope,revision,error);}
+   setCreatedExports({companyId:company,batches});
+   setExportNotice({company,message:`${batches.length} finance batch${batches.length===1?'':'es'} saved; export does not mean paid.`});
+  }catch(error){setExportNotice({company,message:(error as Error).message});}
   finally{setBusy(false);}
  }
  async function applyOcr(lineId:string,receiptId:string,field:string){await save({action:'apply_ocr',lineId,receiptId,fields:[field]});}

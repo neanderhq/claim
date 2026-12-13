@@ -18,11 +18,13 @@ import { startAuthEmulator } from './test-native-auth.mjs';
 import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort } from './test-server.mjs';
 const exec=promisify(execFile);
+const secondCompanyReportTitle='Report in the second company';
 async function json(response,status=200){assert.equal(response.status(),status,await response.text());return status>=400?undefined:response.json();}
 
-async function verifyOpenReport(browser,origin,storageState,report){
+async function verifyOpenReport(browser,origin,storageState,report,otherCompany){
  const context=await browser.newContext({ignoreHTTPSErrors:true,storageState});
  try{
+  await context.addInitScript(company=>localStorage.setItem('claim-company',company),companyId);
   const page=await context.newPage();
   const url=origin+'/claims?id='+report.id;
   const detailUrl=origin+'/api/claims?id='+report.id;
@@ -49,7 +51,8 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(saved).toBeVisible();
   await expect(rename).toBeEnabled();
 
-  const notes=page.locator('article.claim-card').first().getByRole('textbox',{name:'Notes',exact:true});
+  const originalExpense=page.locator('article.claim-card').filter({has:page.getByRole('heading',{name:new RegExp(' · '+report.merchant+'$')})});
+  const notes=originalExpense.getByRole('textbox',{name:'Notes',exact:true});
   await notes.fill('Unsaved receipt note');
   detailFailure='offline';
   const offline=page.getByRole('status').getByText('Could not reach Claim. Check your connection and try again.',{exact:true});
@@ -141,7 +144,39 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(validation).toBeHidden();
   await openReport(newerTitle);
 
-  const saveExpense=page.getByRole('button',{name:'Save expense',exact:true});
+  const addForm=page.getByRole('heading',{name:'Add an expense',exact:true}).locator('..');
+  const addExpense=addForm.getByRole('button',{name:'Add expense',exact:true});
+  const merchant=addForm.getByRole('textbox',{name:'Merchant',exact:true});
+  const addNotes=addForm.getByRole('textbox',{name:'Notes',exact:true});
+  const submittedMerchant='Saved while changing reports';
+  for(const newerDraft of ['', 'Next expense in progress']){
+   await merchant.fill(submittedMerchant+(newerDraft?' again':''));
+   const submitted=await merchant.inputValue();
+   await addForm.getByLabel('Expense date',{exact:true}).fill('2026-11-24');
+   await addForm.getByRole('textbox',{name:'Original amount (decimal, no separators)',exact:true}).fill('12.30');
+   const addResponse=Promise.withResolvers();
+   await page.route(origin+'/api/claims',async route=>{
+    const response=await route.fetch();
+    await addResponse.promise;
+    await route.fulfill({response});
+   },{times:1});
+   try{
+    await Promise.all([page.waitForRequest(origin+'/api/claims',{timeout:5000}),addExpense.dispatchEvent('click')]);
+    await expect(addExpense).toBeDisabled();
+    if(newerDraft)await addNotes.fill(newerDraft);
+    await openReport(otherReport.title);
+    await expect(create).toBeDisabled();
+   }finally{
+    addResponse.resolve();
+   }
+   await expect(create).toBeEnabled();
+   await openReport(newerTitle);
+   await expect(page.getByRole('heading',{name:new RegExp('^Expense [0-9]+ · '+submitted+'$')})).toHaveCount(1);
+   await expect(merchant).toHaveValue(newerDraft?submitted:'');
+   await expect(addNotes).toHaveValue(newerDraft);
+  }
+
+  const saveExpense=originalExpense.getByRole('button',{name:'Save expense',exact:true});
   const submittedNote='Submitted expense note';
   const newerNote='Edited while the expense save was pending';
   const expenseSave=Promise.withResolvers();
@@ -163,7 +198,7 @@ async function verifyOpenReport(browser,origin,storageState,report){
   await expect(saved).toBeVisible();
   await expect(saveExpense).toBeEnabled();
   const savedDetail=await json(await page.request.get(detailUrl,{headers}));
-  assert.equal(savedDetail.lines[0].notes,submittedNote);
+  assert.equal(savedDetail.lines.find(line=>line.id===report.lineId).notes,submittedNote);
   await retryReport();
   await expect(retry).toBeHidden();
   await expect(saved).toBeVisible();
@@ -204,6 +239,8 @@ async function verifyOpenReport(browser,origin,storageState,report){
   const missing='Report not found or you do not have access to it.';
   const signIn=page.getByRole('link',{name:'Sign in again'});
   const signInHref='/sign-in?'+new URLSearchParams({next:'/claims?id='+report.id});
+  const reportRow=page.getByRole('button',{name:newerTitle,exact:true});
+  const otherReportRow=page.getByRole('button',{name:otherReport.title,exact:true});
   async function fillReportEditors(){
    await expect(newerHeading).toBeVisible();
    await title.fill('Unsaved report title');
@@ -232,10 +269,18 @@ async function verifyOpenReport(browser,origin,storageState,report){
   }
   async function restoreDetail(){
    detailFailure=undefined;
-   await openReport(otherReport.title);
-   await openReport(newerTitle);
+   await pollDetail();
+   await expect(newerHeading).toBeVisible();
+   await expect(reportRow).toBeVisible();
+  }
+  async function expectListingDenied(wholeListing){
+   await expect(reportRow).toHaveCount(0);
+   if(wholeListing)await expect(otherReportRow).toHaveCount(0);
+   else await expect(otherReportRow).toBeVisible();
   }
 
+  if(!await reportRow.isVisible())await page.getByText('Reports and filters',{exact:true}).dispatchEvent('click');
+  await expect(reportRow).toBeVisible();
   for(const [response,message] of [
    [{status:401,body:'Sign in to Claim to continue.'},expired],
    [{status:403,json:{error:'Company access is no longer active.',code:'company_access_lost'}},forbidden],
@@ -255,19 +300,21 @@ async function verifyOpenReport(browser,origin,storageState,report){
     deniedSave.resolve();
    }
    await expectReportDenied(message);
+   await expectListingDenied(response.status!==404);
    if(response.status===401)await expect(signIn).toHaveAttribute('href',signInHref);
    await confirmOfflinePoll();
    await expectReportDenied(message);
+   await expectListingDenied(response.status!==404);
    await restoreDetail();
   }
 
-  const receiptFile=page.getByLabel('Choose a receipt (JPEG, PNG or PDF; max 10 MB)',{exact:true}).first();
+  const receiptFile=originalExpense.getByLabel('Choose a receipt (JPEG, PNG or PDF; max 10 MB)',{exact:true});
   await fillReportEditors();
   await receiptFile.setInputFiles({name:'receipt.png',mimeType:'image/png',buffer:Buffer.from('receipt fixture')});
   const uploadUrl=origin+'/api/claims/'+report.id+'/receipts?lineId=*';
   await page.route(uploadUrl,route=>route.fulfill({status:401,body:'Sign in to Claim to continue.'}),{times:1});
   detailFailure='offline';
-  await page.getByRole('button',{name:'Upload receipt',exact:true}).first().dispatchEvent('click');
+  await originalExpense.getByRole('button',{name:'Upload receipt',exact:true}).dispatchEvent('click');
   await expectReportDenied(expired);
   await expect(signIn).toHaveAttribute('href',signInHref);
   await confirmOfflinePoll();
@@ -303,42 +350,98 @@ async function verifyOpenReport(browser,origin,storageState,report){
   // Create stays disabled until the save's queued offline refresh settles.
   await expect(create).toBeEnabled();
   await expectReportDenied(forbidden);
+  await expectListingDenied(false);
   await restoreDetail();
 
+  await page.evaluate(()=>{
+   const fetch=window.fetch;
+   window.fetch=async (...args)=>{
+    const response=await fetch(...args);
+    const marker=response.headers.get('x-claim-probe');
+    if(marker){
+     const json=response.json.bind(response);
+     response.json=()=>json().finally(()=>{
+      // This task runs after the request's error-handling microtasks.
+      const channel=new MessageChannel();
+      channel.port1.onmessage=()=>{
+       performance.mark(marker);
+       channel.port1.close();
+       channel.port2.close();
+      };
+      channel.port2.postMessage(null);
+     });
+    }
+    return response;
+   };
+  });
+  async function releaseDenialAfter(switchReport){
+   const held=Promise.withResolvers();
+   const marker=randomUUID();
+   await page.route(detailUrl,async route=>{
+    await held.promise;
+    await route.fulfill({status:401,json:{error:'Request failed'},headers:{'x-claim-probe':marker}});
+   },{times:1});
+   try{
+    await pollDetail();
+    await switchReport();
+   }finally{
+    held.resolve();
+   }
+   await expect.poll(()=>page.evaluate(name=>performance.getEntriesByName(name).length,marker)).toBe(1);
+   await page.clock.runFor(100);
+  }
   // Returning to the original report still invalidates its previous request.
-  const previousDetail=Promise.withResolvers();
-  await page.route(detailUrl,async route=>{
-   await previousDetail.promise;
-   await route.fulfill({status:401,body:'Request failed'});
-  },{times:1});
-  try{
-   await pollDetail();
+  await releaseDenialAfter(async()=>{
    await openReport(otherReport.title);
    await openReport(newerTitle);
-   const staleDenial=page.waitForResponse(response=>response.url()===detailUrl&&response.status()===401,{timeout:5000});
-   previousDetail.resolve();
-   await staleDenial;
-  }finally{
-   previousDetail.resolve();
-  }
+  });
   await expect(signIn).toHaveCount(0);
   await expect(newerHeading).toBeVisible();
   await expect(title).toBeVisible();
   await expect(comment).toBeVisible();
+
+  const companyPicker=page.getByLabel('Active company',{exact:true});
+  const renamedSecondHeading=page.getByRole('heading',{name:'New title in the second company',exact:true});
+  await releaseDenialAfter(async()=>{
+   await companyPicker.selectOption(otherCompany);
+   await expect(page).toHaveURL(origin+'/claims');
+   await openReport(secondCompanyReportTitle);
+   await title.fill('New title in the second company');
+   await rename.dispatchEvent('click');
+   await expect(renamedSecondHeading).toBeVisible();
+   await expect(saved).toBeVisible();
+   await title.fill('Unsaved title in the second company');
+   await comment.fill('Unsaved comment in the second company');
+  });
+  await expect(companyPicker).toHaveValue(otherCompany);
+  await expect(renamedSecondHeading).toBeVisible();
+  await expect(title).toHaveValue('Unsaved title in the second company');
+  await expect(comment).toHaveValue('Unsaved comment in the second company');
+  await expect(saved).toBeVisible();
+  await expect(signIn).toHaveCount(0);
+  await expect(newerHeading).toHaveCount(0);
+  await companyPicker.selectOption(companyId);
+  await expect(page).toHaveURL(origin+'/claims');
+  await openReport(newerTitle);
+  if(!await reportRow.isVisible())await page.getByText('Reports and filters',{exact:true}).dispatchEvent('click');
+  await expect(reportRow).toBeVisible();
 
   for(const [status,message] of [
    [401,expired],
    [403,forbidden],
    [404,missing],
   ]){
-   detailFailure=undefined;
-   await openReport(otherReport.title);
-   await openReport(newerTitle);
    await fillReportEditors();
    detailFailure=status;
    await page.clock.runFor(5000);
    await expectReportDenied(message);
+   await expectListingDenied(status===401);
    if(status===401)await expect(signIn).toHaveAttribute('href',signInHref);
+   detailFailure='offline';
+   await confirmOfflinePoll();
+   await expectReportDenied(message);
+   await expectListingDenied(status===401);
+   await restoreDetail();
   }
 
   const newTitle=page.getByRole('textbox',{name:'New report title',exact:true});
@@ -454,7 +557,12 @@ async function main(){
   const edited=await json(await employee.get(`/api/claims?id=${reports[0].id}`));assert.ok(edited.comments.some(comment=>comment.body==='Verified persistent template edit'));assert.deepEqual((await db.query('SELECT id,user_id,provider_id,account_id,password FROM auth_account ORDER BY id')).rows,migrated);
 
   browser=await chromium.launch();
-  await verifyOpenReport(browser,origin,await employee.storageState(),reports[0]);
+  const otherCompany=randomUUID(),otherMembership=randomUUID();
+  await db.query("INSERT INTO companies(id,name,currency) VALUES($1,'Recovery probe company','EUR')",[otherCompany]);
+  await db.query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,5000)',[otherCompany]);
+  await db.query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'employee')",[otherMembership,otherCompany,people[reports[0].owner].id]);
+  await db.query("INSERT INTO expense_reports(id,company_id,owner_id,title,currency) VALUES($1,$2,$3,$4,'EUR')",[randomUUID(),otherCompany,otherMembership,secondCompanyReportTitle]);
+  await verifyOpenReport(browser,origin,await employee.storageState(),reports[0],otherCompany);
   const enrollmentPage=await browser.newPage({ignoreHTTPSErrors:true});
   const invitationURL=new URL(invited.text.match(/https?:\/\/\S+/)[0]);
   assert.equal(invitationURL.origin,origin);
