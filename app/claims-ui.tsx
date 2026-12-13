@@ -29,6 +29,7 @@ type ReportScope={
  request:number;
  pending:boolean;
  lastDetailSuccess:number;
+ discardListingsThrough:number;
  denied?:Denial;
  companyDenied?:boolean;
 };
@@ -133,7 +134,10 @@ export function ClaimsScreen(){
  const listing=companyListing?.company===company?companyListing.value:null;
  const [openDetail,setDetail]=useState<{company:string;value:Detail}|null>(null);
  const detail=openDetail?.company===company&&openDetail.value.report.id===selected?openDetail.value:null;
- const [message,setGeneralMessage]=useState(''),[busy,setBusy]=useState(false),[page,setPage]=useState(0),[statusFilter,setStatusFilter]=useState(''),[categoryFilter,setCategoryFilter]=useState(''),[search,setSearch]=useState(''),[searchInput,setSearchInput]=useState(''),[importType,setImportType]=useState('expenses'),[importCsv,setImportCsv]=useState(''),[importKey,setImportKey]=useState(''),[importPreview,setImportPreview]=useState<ImportPreview|null>(null),[queueMine,setQueueMine]=useState<boolean|null>(null),[dateFrom,setDateFrom]=useState(''),[dateTo,setDateTo]=useState('');
+ const [message,setGeneralMessage]=useState(''),[page,setPage]=useState(0),[statusFilter,setStatusFilter]=useState(''),[categoryFilter,setCategoryFilter]=useState(''),[search,setSearch]=useState(''),[searchInput,setSearchInput]=useState(''),[importType,setImportType]=useState('expenses'),[importCsv,setImportCsv]=useState(''),[importKey,setImportKey]=useState(''),[importPreview,setImportPreview]=useState<ImportPreview|null>(null),[queueMine,setQueueMine]=useState<boolean|null>(null),[dateFrom,setDateFrom]=useState(''),[dateTo,setDateTo]=useState('');
+ const [writing,setBusy]=useState(false);
+ const [awaitingDetail,setAwaitingDetail]=useState<{company:string;report:string}|null>(null);
+ const busy=writing||(awaitingDetail?.company===company&&awaitingDetail.report===selected);
  const [createdExports,setCreatedExports]=useState<{companyId:string;batches:FinanceExport[]}>();
  const [actionNotice,setActionNotice]=useState<RefreshProblem|null>(null);
  const [reportProblem,setReportProblem]=useState<RefreshProblem|null>(null);
@@ -148,7 +152,7 @@ export function ClaimsScreen(){
  const feedback=matches(actionNotice)?actionNotice?.message:undefined;
  useEffect(()=>{if(state.loaded&&!state.user&&reportId)router.replace(signInPath(reportId));},[state.loaded,state.user,reportId,router]);
  useLayoutEffect(()=>{
-  active.current={company,report:selected,request:0,pending:false,lastDetailSuccess:0};
+  active.current={company,report:selected,request:0,pending:false,lastDetailSuccess:0,discardListingsThrough:0};
   return ()=>{active.current=null;};
  },[company,selected]);
 
@@ -157,13 +161,13 @@ export function ClaimsScreen(){
   const {company,report}=scope;
   scope.denied=status;
   scope.companyDenied=status!==404;
+  // An in-flight listing may still include the report in its totals.
+  scope.discardListingsThrough=scope.request;
   deniedReports.current.add(`${company}:${report}`);
   setDetail(null);
   setActionNotice(null);
-  if(scope.companyDenied)setListing(null);
-  else setListing(previous=>previous?.company===company?{
-   company,value:{...previous.value,reports:previous.value.reports.filter(row=>row.id!==report)}
-  }:previous);
+  setListing(null);
+  setAwaitingDetail(null);
   const message=status===401?'Your session has expired. Sign in to open this report.':
    status===403?'You do not have access to this report.':'Report not found or you do not have access to it.';
   setReportProblem({company,report,message,denial:status});
@@ -185,9 +189,9 @@ export function ClaimsScreen(){
   const sameScope=()=>active.current===scope;
   const latest=()=>sameScope()&&scope.request===request;
   const listRead=api<Listing>(company,listQuery).then(value=>{
-   if(!latest()||scope.companyDenied||latestListQuery.current!==listQuery)return;
-   const reports=value.reports.filter(row=>!deniedReports.current.has(`${company}:${row.id}`));
-   setListing({company,value:{...value,reports}});
+   if(!latest()||scope.companyDenied||request<=scope.discardListingsThrough||latestListQuery.current!==listQuery)return;
+   if(value.reports.some(row=>deniedReports.current.has(`${company}:${row.id}`)))return;
+   setListing({company,value});
    setListProblem(null);
   }).catch((error:Error)=>{
    if(!sameScope())return;
@@ -201,6 +205,7 @@ export function ClaimsScreen(){
    deniedReports.current.delete(`${company}:${selected}`);
    setDetail({company,value});
    setReportProblem(null);
+   setAwaitingDetail(previous=>previous?.company===company&&previous.report===selected?null:previous);
   }).catch((error:Error)=>{
    if(!sameScope()||scope.denied)return;
    if(error instanceof ClaimResponseError&&(error.status===401||error.status===403||error.status===404)){
@@ -232,9 +237,14 @@ export function ClaimsScreen(){
   }
   reportActionMessage(scope,(error as Error).message);
  }
+ function refreshAfterWrite(scope:ReportScope){
+  if(active.current!==scope||scope.denied)return;
+  setAwaitingDetail({company:scope.company,report:scope.report});
+  void latestRefresh.current?.(true);
+ }
  async function save(body:Record<string,unknown>):Promise<boolean>{
   const scope=active.current,create=body.action==='create';
-  if(!scope?.company||scope.companyDenied||(!create&&!detail))return false;
+  if(busy||!scope?.company||scope.companyDenied||(!create&&(!detail||scope.denied)))return false;
   setBusy(true);
   reportActionMessage(scope,'');
   try{
@@ -246,7 +256,7 @@ export function ClaimsScreen(){
      router.replace(reportPath(result.id));
     }else if(!scope.denied){
      reportActionMessage(scope,'Saved.');
-     void latestRefresh.current?.(true);
+     refreshAfterWrite(scope);
     }
    }
    return true;
@@ -256,7 +266,7 @@ export function ClaimsScreen(){
  async function upload(event:FormEvent<HTMLFormElement>,lineId:string){
   event.preventDefault();
   const scope=active.current;
-  if(!detail||!scope||scope.denied)return;
+  if(busy||!detail||!scope||scope.denied)return;
   const form=new FormData(event.currentTarget),file=form.get('file') as File;
   if(!file?.size){reportActionMessage(scope,'Choose a receipt first.');return;}
   if(file.size>10000000){reportActionMessage(scope,'Receipt exceeds 10 MB.');return;}
@@ -265,7 +275,7 @@ export function ClaimsScreen(){
    const response=await fetch(`/api/claims/${detail.report.id}/receipts?lineId=${lineId}`,{method:'POST',headers:{'x-claim-company':scope.company,'x-claim-version':String(detail.report.version),'x-claim-filename':encodeURIComponent(file.name),'x-claim-locale':String(form.get('locale')),'Content-Type':file.type},body:file});
    await requireSuccess(response);
    reportActionMessage(scope,'Original receipt saved. Local extraction is queued; you can enter or correct fields now.');
-   if(active.current===scope)void latestRefresh.current?.(true);
+   refreshAfterWrite(scope);
   }catch(error){reportActionError(scope,error);}
   finally{setBusy(false);}
  }

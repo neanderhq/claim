@@ -26,10 +26,11 @@ async function verifyOpenReport(browser,origin,storageState,reportId,otherCompan
   const reportPath='/claims?id='+reportId;
   const isReport=url=>url.pathname==='/api/claims'&&url.searchParams.get('id')===reportId;
   let detailFailure,listingFailure=false,heldRead,heldSave,timeoutRoute,holdRead=false,holdSave,actionFailure;
+  let holdListing=false,heldListing;
   await page.route(url=>url.pathname==='/api/claims',async route=>{
    const request=route.request(),url=new URL(request.url());
    if(request.method()==='POST'){
-    if(actionFailure)return route.fulfill({status:actionFailure,json:{error:'This action is unavailable.'}});
+    if(actionFailure)return route.fulfill(actionFailure);
     if(holdSave===request.postDataJSON().action){
      holdSave=undefined;
      heldSave={route,response:await route.fetch()};
@@ -40,13 +41,16 @@ async function verifyOpenReport(browser,origin,storageState,reportId,otherCompan
     if(detailFailure==='offline')return route.abort('internetdisconnected');
     if(detailFailure==='timeout'){timeoutRoute=route;return;}
     if(detailFailure)return route.fulfill({status:detailFailure,json:{error:'Report unavailable.'}});
-   }else if(!url.searchParams.has('id')&&listingFailure){
-    return route.fulfill({status:503,json:{error:'Reports list unavailable.'}});
+   }else if(!url.searchParams.has('id')){
+    if(holdListing){holdListing=false;heldListing={route,response:await route.fetch()};return;}
+    if(listingFailure)return route.fulfill({status:503,json:{error:'Reports list unavailable.'}});
    }
    await route.continue();
   });
   const status=text=>page.getByRole('status').filter({hasText:text});
   const retry=page.getByRole('button',{name:'Retry report refresh'});
+  const rename=page.getByRole('button',{name:'Rename report'});
+  const create=page.getByRole('button',{name:'Create draft',includeHidden:true});
   const title=page.getByRole('textbox',{name:'Report title',exact:true});
   const comment=page.getByRole('textbox',{name:'Add a comment'});
   const add=page.getByRole('button',{name:'Add expense',exact:true});
@@ -76,8 +80,32 @@ async function verifyOpenReport(browser,origin,storageState,reportId,otherCompan
   }
 
   await page.goto(origin+reportPath);
+  await title.fill('Report recovery first save');
+  holdSave='title';
+  await rename.click();
+  await waitForHold(()=>Boolean(heldSave));
+  assert.ok(heldSave.response.ok());
+  const originalVersion=heldSave.route.request().postDataJSON().version;
+  holdRead=true;
+  await heldSave.route.fulfill({response:heldSave.response});
+  heldSave=undefined;
+  await waitForHold(()=>Boolean(heldRead));
+  const refreshed=await heldRead.fetch();
+  assert.ok(refreshed.ok());
+  const refreshedVersion=(await refreshed.json()).report.version;
+  assert.equal(refreshedVersion,originalVersion+1);
+  await expect(status('Saved.')).toBeVisible();
   await title.fill('Report recovery renamed');
-  await page.getByRole('button',{name:'Rename report'}).click();
+  await expect(rename).toBeDisabled();
+  await expect(add).toBeDisabled();
+  await heldRead.fulfill({response:refreshed});
+  heldRead=undefined;
+  await expect(rename).toBeEnabled();
+  const followUp=page.waitForResponse(response=>response.request().method()==='POST'&&new URL(response.url()).pathname==='/api/claims');
+  await rename.click();
+  const saved=await followUp;
+  assert.equal(saved.request().postDataJSON().version,refreshedVersion);
+  assert.ok(saved.ok());
   await expect(heading).toBeVisible();
   await expect(status('Saved.')).toBeVisible();
   await title.fill('');
@@ -157,15 +185,25 @@ async function verifyOpenReport(browser,origin,storageState,reportId,otherCompan
    }
   }
 
-  actionFailure=404;
   await title.fill('Action-specific failure');
-  await page.getByRole('button',{name:'Rename report'}).click();
-  await expect(status('This action is unavailable.')).toBeVisible();
-  await expect(heading).toBeVisible();
-  actionFailure=401;
-  await page.getByRole('button',{name:'Rename report'}).click();
-  await assertDenial(401);
-  actionFailure=undefined;
+  for(const code of [403,404]){
+   const error=`This action is unavailable (${code}).`;
+   actionFailure={status:code,json:{error}};
+   await rename.click();
+   await expect(status(error)).toBeVisible();
+   await expect(heading).toBeVisible();
+   await expect(title).toBeVisible();
+   await expect(comment).toBeVisible();
+   await expect(add).toBeVisible();
+  }
+  for(const [code,access] of [[401,undefined],[403,'company'],[404,'report']]){
+   actionFailure={status:code,json:{error:'This action is unavailable.',access}};
+   await rename.click();
+   await assertDenial(code);
+   actionFailure=undefined;
+   await page.goto(origin+reportPath);
+   await expect(heading).toBeVisible();
+  }
   for(const code of [401,403,404]){
    detailFailure=undefined;
    listingFailure=false;
@@ -178,8 +216,17 @@ async function verifyOpenReport(browser,origin,storageState,reportId,otherCompan
     await page.getByRole('button',{name:'Post comment',exact:true}).click();
     await waitForHold(()=>Boolean(heldSave));
     assert.ok(heldSave.response.ok());
+    await expect(create).toBeDisabled();
    }
    if(code===404){
+    // Status totals include all visible reports even when the current page filters one out.
+    await page.getByText('Reports and filters',{exact:true}).click();
+    await page.getByRole('textbox',{name:'Search reports'}).fill(reports[2].title);
+    await page.getByRole('button',{name:'Search',exact:true}).click();
+    const totals=page.getByText(/^Permitted status totals:/);
+    const count=page.getByText(/^\d+ matching reports$/);
+    await expect(count).toHaveText('1 matching reports');
+    await expect(totals).toHaveText(/Permitted status totals: .*draft \d+ · [\d.]+ [A-Z]{3}/);
     listingFailure=true;
     detailFailure='offline';
     await expect(retry).toBeVisible({timeout:12_000});
@@ -187,18 +234,35 @@ async function verifyOpenReport(browser,origin,storageState,reportId,otherCompan
     await retry.click();
     await waitForHold(()=>Boolean(heldRead));
     const failed=page.waitForEvent('requestfailed',{predicate:request=>isReport(new URL(request.url()))});
+    holdListing=true;
     await retry.click();
     await failed;
+    await waitForHold(()=>Boolean(heldListing));
+    assert.ok(heldListing.response.ok());
+    const staleListing=await heldListing.response.json();
+    assert.equal(staleListing.count,1);
+    assert.ok(staleListing.reports.every(report=>report.id!==reportId));
     await heldRead.fulfill({status:404,json:{error:'Report unavailable.'}});
-   }else detailFailure=code;
-   await assertDenial(code);
+    heldRead=undefined;
+    await assertDenial(code);
+    await expect(totals).toHaveText('Permitted status totals:');
+    await expect(count).toHaveText('0 matching reports');
+    const listingResponse=page.waitForResponse(response=>response.url()===heldListing.route.request().url()&&response.ok());
+    await heldListing.route.fulfill({response:heldListing.response});
+    await (await listingResponse).finished();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    await expect(totals).toHaveText('Permitted status totals:');
+    await expect(count).toHaveText('0 matching reports');
+   }else{
+    detailFailure=code;
+    await assertDenial(code);
+   }
    if(heldSave){
-    const response=page.waitForResponse(result=>result.request().method()==='POST'&&new URL(result.url()).pathname==='/api/claims');
     await heldSave.route.fulfill({response:heldSave.response});
     heldSave=undefined;
-    await (await response).finished();
-    await expect(signIn).toBeVisible();
-    await expect(comment).toHaveCount(0);
+    await expect(create).toBeEnabled();
+    await assertDenial(401);
+    await expect(status('Saved.')).toHaveCount(0);
    }
   }
  }finally{await context.close();}
