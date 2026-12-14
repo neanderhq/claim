@@ -1,4 +1,5 @@
 import { GoogleAuth } from 'google-auth-library';
+import { readFile } from 'node:fs/promises';
 import { HttpError } from './http';
 
 const google = new GoogleAuth();
@@ -14,7 +15,15 @@ export async function publisherEmail() {
     || url.username || url.password || url.search || url.hash) throw unavailable();
   let response: Response;
   try {
-    const token = local ? undefined : await (await google.getIdTokenClient(url.href)).idTokenProvider.fetchIdToken(url.href);
+    let token: string | undefined;
+    if (url.origin === process.env.NEANDER_PUBLISHED_RUNTIME_URL) {
+      const keyFile = process.env.NEANDER_STARTING_KEY_FILE;
+      if (!keyFile) throw unavailable();
+      token = (await readFile(keyFile, 'utf8')).trim();
+      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw unavailable();
+    } else if (!local) {
+      token = await (await google.getIdTokenClient(url.href)).idTokenProvider.fetchIdToken(url.href);
+    }
     response = await fetch(url,{method:'POST',headers:token?{authorization:`Bearer ${token}`}:undefined,
       redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8_000)});
   } catch { throw unavailable(); }
