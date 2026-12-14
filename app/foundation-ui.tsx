@@ -89,7 +89,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
 }
 export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
 export function useWorkspace() {
-  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<{name:string;email:string;emailVerified:boolean}|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
+  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<{id:string;name:string;email:string;emailVerified:boolean}|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
   const load=useCallback(async()=>{
     try { const result=await api('/api/me'); setCompanies(result.companies);setUser(result.user);setMessage(''); const stored=localStorage.getItem('claim-company');setSelected(result.companies.some((c:Company)=>c.company_id===stored)?stored:result.companies[0]?.company_id||''); }
     catch(error) {

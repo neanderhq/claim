@@ -87,7 +87,7 @@ export async function bootstrap(request: Request) {
 export async function memberships(request: Request) {
   const session = await identity(request);
   const result = await query('SELECT m.id,m.company_id,m.role,c.name,c.currency FROM memberships m JOIN companies c ON c.id=m.company_id WHERE m.user_id=$1 AND m.active=true ORDER BY c.name',[session.user.id]);
-  return Response.json({ user: { name:session.user.name,email:session.user.email,emailVerified:session.user.emailVerified }, companies:result.rows });
+  return Response.json({ user: { id:session.user.id,name:session.user.name,email:session.user.email,emailVerified:session.user.emailVerified }, companies:result.rows });
 }
 export async function settings(request: Request) {
   const member = await actor(request);

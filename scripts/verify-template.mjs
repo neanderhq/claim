@@ -12,6 +12,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium,expect,request } from '@playwright/test';
+import { verifyReportDraftRecovery } from '../.neander/certify-browser.mjs';
 import { Client } from 'pg';
 import { companyId,people,reports } from './template-fixtures.mjs';
 import { startAuthEmulator } from './test-native-auth.mjs';
@@ -156,6 +157,16 @@ async function main(){
   await enrollmentPage.waitForURL(url=>url.href===invitationURL.href);
   await expect(enrollmentPage.getByRole('button',{name:'Accept invitation',exact:true})).toBeEnabled();
   assert.equal((await json(await enrollmentPage.request.get(origin+'/api/me'))).user.emailVerified,true);
+
+  const otherCompanyId=randomUUID(),owner=people.find(person=>person.role==='employee');
+  await db.query("INSERT INTO companies (id,name,currency) VALUES ($1,'Fictional second workspace','EUR')",[otherCompanyId]);
+  await db.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'employee')",[randomUUID(),otherCompanyId,owner.id]);
+  const otherDraft=await json(await employee.post('/api/claims',{data:{action:'create',title:'Fictional second report'}}),201);
+  const draftsPage=await browser.newPage({ignoreHTTPSErrors:true,storageState:await employee.storageState()});
+  await verifyReportDraftRecovery(draftsPage,{
+    origin,companyId,otherCompanyId,reportId:reports[0].id,otherReportId:otherDraft.id,
+    deniedReportId:reports[1].id,owner,reviewer:people.find(person=>person.role==='admin'),password,
+  });
 
   console.info(`PASS: Claim ${localCapture?'standalone build':'production image'} with PostgreSQL/TLS, four roles, managed provider fixtures, private receipt bytes, image/PDF OCR, immutable finance exports, browser gallery and edit/reseed/restart persistence.`);
  }finally{await browser?.close();for(const context of contexts)await context.dispose();if(started)await exec('docker',['rm','--force',name],{timeout:30000});await stopLocal();if(proxy)await new Promise(resolve=>proxy.close(resolve));await aws?.close();await identity?.close();await db.end();await rm(directory,{recursive:true,force:true});}

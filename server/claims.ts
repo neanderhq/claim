@@ -18,6 +18,8 @@ const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
+  const viewer=request.headers.get('x-claim-viewer');
+  if(viewer!==null&&viewer!==a.user_id)throw new HttpError(403,'Your signed-in account changed. Reopen the report.');
   if(request.method==='GET'){
     const origin=request.headers.get('origin');
     if(origin) sameOrigin(request);
@@ -171,7 +173,7 @@ export async function listReports(request:Request){
   const a=await claimActor(request);const id=new URL(request.url).searchParams.get('id');
   return transaction(async c=>{
     const member=await current(c,a);
-    if(id)return Response.json(await details(c,member,await scopedReport(c,member,uuid(id))));
+    if(id)return Response.json({...await details(c,member,await scopedReport(c,member,uuid(id))),viewerId:member.user_id});
     const params=new URL(request.url).searchParams,page=Number(params.get('page')??'0'),size=Number(params.get('size')??'50');if(!Number.isSafeInteger(page)||page<0||page>100000||!Number.isSafeInteger(size)||size<1||size>100)throw new HttpError(400,'Choose a valid report page and page size.');
     const status=params.get('status')||'',search=params.get('q')?.trim()||'',category=params.get('category')||'',from=params.get('from')||'',to=params.get('to')||'',queue=params.get('queue')||'';
     if(queue&&!['mine'].includes(queue))throw new HttpError(400,'Choose a valid approval queue.');
