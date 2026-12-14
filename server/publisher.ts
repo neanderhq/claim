@@ -16,7 +16,8 @@ export async function publisherEmail() {
   let response: Response;
   try {
     let token: string | undefined;
-    if (url.origin === process.env.NEANDER_PUBLISHED_RUNTIME_URL) {
+    if (process.env.NEANDER_AUTH_CREDENTIAL_MODE === 'app-pass') {
+      if (url.origin !== process.env.NEANDER_PUBLISHED_RUNTIME_URL) throw unavailable();
       const keyFile = process.env.NEANDER_STARTING_KEY_FILE;
       if (!keyFile) throw unavailable();
       token = (await readFile(keyFile, 'utf8')).trim();
