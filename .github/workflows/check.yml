@@ -61,6 +61,8 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium
       - name: Verify mobile input sizing on all existing routes
         run: pnpm test:mobile-input-size
+      - name: Verify report drafts and sign-in return
+        run: pnpm test:browser:followup
   production:
     name: Runtime security
     runs-on: ubuntu-24.04

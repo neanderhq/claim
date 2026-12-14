@@ -5,7 +5,7 @@ const reportId = '00000000-0000-4000-8000-000000000002';
 
 const company = { company_id: companyId, name: 'Browser test company', currency: 'EUR', role: 'admin' };
 const user = { name: 'Browser Tester', email: 'browser@example.test', emailVerified: true };
-const report = { id: reportId, owner_id: 'member-1', title: 'Travel draft', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null, total_minor: '0' };
+const report = { id: reportId, company_id: companyId, owner_id: 'member-1', title: 'Travel draft', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null, total_minor: '0' };
 
 async function mockWorkspaceApis(page) {
   await page.route('**/api/**', async route => {
@@ -21,7 +21,7 @@ async function mockWorkspaceApis(page) {
       emailDelivery: { configured: false, pending: '0', retrying: '0' },
     };
     else if (url.pathname === '/api/claims' && url.searchParams.has('id')) body = {
-      report, lines: [{ id: 'line-1', merchant: 'Train', expense_date: '2026-01-02', category_id: 'category-1', purpose: 'Client visit', billable: false, cost_center_id: 'center-1', notes: '', original_amount: '25.00', original_minor: '2500', original_currency: 'EUR', company_minor: '2500', company_currency: 'EUR', rate: '1', rate_date: null, rounding: 'half_even', entered_by: 'member-1' }], receipts: [], comments: [{ id: 'comment-1', author: 'Browser Tester', author_id: 'member-1', body: 'Draft note', removed_at: null, created_at: '2026-01-01T12:00:00.000Z', canManage: true, edited: false }],
+      report, viewerId: 'user-1', lines: [{ id: 'line-1', merchant: 'Train', expense_date: '2026-01-02', category_id: 'category-1', purpose: 'Client visit', billable: false, cost_center_id: 'center-1', notes: '', original_amount: '25.00', original_minor: '2500', original_currency: 'EUR', company_minor: '2500', company_currency: 'EUR', rate: '1', rate_date: null, rounding: 'half_even', entered_by: 'member-1' }], receipts: [], comments: [{ id: 'comment-1', author: 'Browser Tester', author_id: 'member-1', body: 'Draft note', removed_at: null, created_at: '2026-01-01T12:00:00.000Z', canManage: true, edited: false }],
       approvals: [], exceptions: [], totalMinor: '0', totalIncomplete: false, isOwner: true, canEdit: true, canOverride: true, canDecide: false, canStartReview: false, canExport: false, canCorrect: false, canArchive: false, canRestore: false,
     };
     else if (url.pathname === '/api/claims') body = {

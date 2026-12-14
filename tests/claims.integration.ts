@@ -629,7 +629,11 @@ test('reviewer access follows the current report assignment',async()=>{
  await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
  await query('UPDATE team_members SET manager=false WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
  try{
-  const originalComment=await mutate({action:'comment',reportId:id,body:'Review note'},'manager',201);
+  const managerView=await view(id,'manager');
+  assert.equal(managerView.viewerId,people.manager.userId);
+  await mutate({action:'comment',reportId:id,body:'Draft from a different account',draftViewerId:managerView.viewerId},'owner',403);
+  assert.deepEqual((await view(id)).comments,[]);
+  const originalComment=await mutate({action:'comment',reportId:id,body:'Review note',draftViewerId:managerView.viewerId},'manager',201);
   const submitted=await view(id),approval=submitted.approvals.find((item:{stage:string})=>item.stage==='manager');
   await query('UPDATE memberships SET active=false WHERE id=$1',[people.manager.id]);
   await mutate({action:'reassign',reportId:id,version:submitted.report.version,approvalId:approval.id,approverId:people.unassigned.id},'admin');
