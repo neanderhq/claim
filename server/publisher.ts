@@ -17,9 +17,9 @@ export async function publisherEmail() {
   try {
     let token: string | undefined;
     if (process.env.NEANDER_AUTH_CREDENTIAL_MODE === 'app-pass') {
-      if (url.origin !== process.env.NEANDER_PUBLISHED_RUNTIME_URL) throw unavailable();
-      const keyFile = process.env.NEANDER_STARTING_KEY_FILE;
-      if (!keyFile) throw unavailable();
+      const keyFile = '/run/secrets/neander_starting_key';
+      if (url.protocol !== 'https:' || url.origin !== process.env.NEANDER_PUBLISHED_RUNTIME_URL
+        || process.env.NEANDER_STARTING_KEY_FILE !== keyFile) throw unavailable();
       token = (await readFile(keyFile, 'utf8')).trim();
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw unavailable();
     } else if (!local) {
