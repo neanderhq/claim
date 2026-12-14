@@ -140,8 +140,14 @@ try {
   await title.fill(draftTitle);
   await comment.fill(draftComment);
 
+  // The report poll reads the claims list before requesting report detail.
+  const expiredRead = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === origin && url.pathname === '/api/claims' && url.searchParams.has('page') &&
+      response.request().method() === 'GET' && response.status() === 401;
+  });
   user = null;
-  await page.getByRole('button', { name: 'Rename report' }).click();
+  await expiredRead;
   await waitForReportSignIn();
 
   let releaseReportRead;
