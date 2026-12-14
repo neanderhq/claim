@@ -79,12 +79,12 @@ function ReportTextForm({scope,action,initialValue='',busy,save}:{
    if(!isTitle&&field.value===submitted)field.value='';
   });
  }
- return <form ref={form} className={isTitle?'claim-form-grid':'claim-stack'} onSubmit={submit} onChange={event=>{
-  const field=event.target as HTMLInputElement|HTMLTextAreaElement;
-  try{sessionStorage.setItem(storageKey,field.value);}catch{/* The editor still works without storage. */}
- }}>
-  {isTitle?<Field name={name} label="Report title" value={initialValue} maxLength={160}/>:
-   <label className="claim-field">Add a comment<textarea name={name} maxLength={4000} required rows={3}/></label>}
+ function persist(value:string){
+  try{sessionStorage.setItem(storageKey,value);}catch{/* The editor still works without storage. */}
+ }
+ return <form ref={form} className={isTitle?'claim-form-grid':'claim-stack'} onSubmit={submit}>
+  {isTitle?<label className="claim-field">Report title<Input name={name} type="text" defaultValue={initialValue} maxLength={160} onChange={event=>persist(event.currentTarget.value)}/></label>:
+   <label className="claim-field">Add a comment<textarea name={name} maxLength={4000} required rows={3} onChange={event=>persist(event.currentTarget.value)}/></label>}
   <button disabled={busy}>{isTitle?'Rename report':'Post comment'}</button>
  </form>;
 }
@@ -115,6 +115,7 @@ export function ClaimsScreen(){
  const sequence=useRef(0),[createdExports,setCreatedExports]=useState<{companyId:string;batches:FinanceExport[]}>();
  const {selected:company,user,loaded,load,companies}=state;
  const viewer=user?.id;
+ const role=companies.find(item=>item.company_id===company)?.role;
  const signIn=useCallback(()=>{
   const next=selected?`/claims?${new URLSearchParams({id:selected})}`:'/claims';
   router.replace(`/sign-in?${new URLSearchParams({next})}`);
@@ -140,7 +141,6 @@ export function ClaimsScreen(){
    if(search)query.set('q',search);
    if(dateFrom)query.set('from',dateFrom);
    if(dateTo)query.set('to',dateTo);
-   const role=companies.find(c=>c.company_id===company)?.role;
    if(queueMine??['manager','finance'].includes(String(role)))query.set('queue','mine');
    const list=await api(company,viewer,`?${query}`);
    if(seq!==sequence.current)return;
@@ -163,14 +163,13 @@ export function ClaimsScreen(){
   }catch(error){
    if(seq!==sequence.current)return;
    if(lostReportAccess(error)){
-    sequence.current++;
-    setDetail(null);
-    setListing(null);
-    if(error.status===401)signIn();
+    invalidate(error);
+    if(error.status===404)setListing(null);
+    return;
    }
    setMessage((error as Error).message);
   }
- },[company,viewer,selected,page,statusFilter,categoryFilter,search,dateFrom,dateTo,queueMine,companies,signIn]);
+ },[company,viewer,selected,page,statusFilter,categoryFilter,search,dateFrom,dateTo,queueMine,role,invalidate]);
  useEffect(()=>{
   void Promise.resolve().then(refresh);
   const timer=setInterval(()=>void refresh(),5000);
