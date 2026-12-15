@@ -8,6 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
+import { GoogleAuth } from 'google-auth-library';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -2539,5 +2540,87 @@ test('deferred enrollment keeps password reset and invitation delivery available
   } finally {
     await clearOutbox();
     await query("DELETE FROM auth_verification WHERE value LIKE 'enrollment-fixture-%@example.invalid'");
+  }
+});
+
+test('the managed tick restores reserved publisher signup after the public lookup budget fills',async context=>{
+  const lookupKey=createHash('sha256').update('auth:/api/auth/sign-up/email:publisher-lookup').digest('hex');
+  const refreshKey=createHash('sha256').update('jobs:signup-publisher-refresh').digest('hex');
+  const publicMailKey=createHash('sha256').update('auth:/api/auth/sign-up/email').digest('hex');
+  const keys=[lookupKey,refreshKey,publicMailKey];
+  const publisherURL='https://publisher.example.test/cloud/auth/first-publisher';
+  const publisherEmail='newly-verified-publisher@example.test';
+  const signUpForSetup=(email:string)=>auth('sign-up/email',{email,callbackURL:'/setup'});
+  const env={
+    NEANDER_AUTH_FIRST_PUBLISHER_URL:publisherURL,
+    NEANDER_AUTH_CREDENTIAL_MODE:'',
+    JOB_TICK_SECRET:'fixture-publisher-refresh-tick-secret',
+  };
+  const saved=Object.keys(env).map(key=>[key,process.env[key]] as const);
+  Object.assign(process.env,env);
+  let verified=false;
+  const fetchToken=context.mock.fn(async()=> 'fixture-publisher-token');
+  const getClient=context.mock.method(GoogleAuth.prototype,'getIdTokenClient',async()=>({
+    idTokenProvider:{fetchIdToken:fetchToken},
+  } as Awaited<ReturnType<GoogleAuth['getIdTokenClient']>>));
+  const fetchPublisher=context.mock.fn(async()=>verified
+    ? Response.json({email:publisherEmail}) : new Response(null,{status:409}));
+  const realFetch=globalThis.fetch;
+  context.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
+    if (String(input)!==publisherURL) return realFetch(input,init);
+    assert.equal(init?.method,'POST');
+    assert.equal(new Headers(init?.headers).get('authorization'),'Bearer fixture-publisher-token');
+    return fetchPublisher();
+  });
+  const assertCalls=(count:number)=>{
+    assert.equal(getClient.mock.callCount(),count);
+    assert.equal(fetchToken.mock.callCount(),count);
+    assert.equal(fetchPublisher.mock.callCount(),count);
+  };
+
+  try {
+    await query("DELETE FROM auth_verification WHERE identifier='signup-publisher'");
+    await query('DELETE FROM request_limits WHERE key=ANY($1::text[])',[keys]);
+    await query(`INSERT INTO request_limits (key,count,expires_at)
+      VALUES ($1,11,now()+interval '1 minute'),($2,400,now()+interval '1 minute')`,[lookupKey,publicMailKey]);
+    assert.equal((await signUpForSetup(publisherEmail)).status,409);
+    assert.equal((await signUpForSetup(publisherEmail)).status,429);
+    assertCalls(1);
+
+    verified=true;
+    assert.equal((await tick(request('/api/jobs/tick',{}))).status,401);
+    assert.equal((await signUpForSetup(publisherEmail)).status,429);
+    assertCalls(1);
+
+    const managedTick=()=>tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+    assert.equal((await managedTick()).status,200);
+    assert.equal((await managedTick()).status,200);
+    assertCalls(2);
+
+    assert.equal((await signUpForSetup('other-mailbox@example.test')).status,429);
+    const response=await signUpForSetup(publisherEmail);
+    assert.equal(response.status,200);
+    assert.equal(cookies(response),'');
+    assertCalls(2);
+    const {enrollmentIdentifier}=await queued(publisherEmail,'Verify');
+    assert.ok(enrollmentIdentifier);
+    assert.equal((await query('SELECT 1 FROM delivery_jobs WHERE event_key=$1',
+      ['enrollment-setup:'+enrollmentIdentifier])).rowCount,1);
+    assert.equal((await query('SELECT 1 FROM auth_user WHERE email=$1',[publisherEmail])).rowCount,0);
+
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL='https://other-publisher.example.test/cloud/auth/first-publisher';
+    assert.equal((await signUpForSetup(publisherEmail)).status,429);
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=publisherURL;
+    await query(`UPDATE auth_verification SET expires_at=now()-interval '1 second' WHERE identifier='signup-publisher'`);
+    assert.equal((await signUpForSetup(publisherEmail)).status,429);
+    assertCalls(2);
+  } finally {
+    getClient.mock.restore();
+    for(const [key,value] of saved) {
+      if(value===undefined)delete process.env[key];
+      else process.env[key]=value;
+    }
+    await query('DELETE FROM request_limits WHERE key=ANY($1::text[])',[keys]);
+    await query("DELETE FROM auth_verification WHERE identifier='signup-publisher'");
   }
 });
