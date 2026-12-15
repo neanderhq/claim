@@ -11,6 +11,7 @@ import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
 import { assertInvitationCapacity } from './invitation-budget';
+import { canRequeueCommentNotice, outstandingCommentNotice, recentCommentNotice } from './comment-notices';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 import { refreshSignupPublisher } from './signup-publisher';
 type Phase = 'prepared' | 'unknown' | 'receipted';
@@ -161,15 +162,16 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
           AND (r.revision=$10::integer OR ($10::integer IS NULL AND ${legacyFirstRevisionAt('$13')}))
           AND ($10::integer IS NOT NULL OR $11=$12||r.title)
         ))
-        AND ($8::uuid IS NULL OR EXISTS (
+        AND ($8::uuid[] IS NULL OR EXISTS (
           SELECT 1 FROM report_comments comment WHERE comment.company_id=r.company_id
-            AND comment.report_id=r.id AND comment.id=$8 AND comment.removed_at IS NULL
+            AND comment.report_id=r.id AND comment.id=ANY($8) AND comment.removed_at IS NULL
         ))
         AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
-    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,reportComment?.[1]??null,
+    `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,
+      reportComment?[reportComment[1],...(message.report.coveredCommentIds??[])]:null,
       reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at_exact])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
@@ -353,6 +355,8 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   )).rows[0];
   if (!row || !canRetryDelivery(row.status,row.attempts,row.managed_phase,row.has_payload)) return 0;
   if (row.status==='failed' && row.event_key.startsWith('invitation:')) await assertInvitationCapacity(client,companyId,0,1);
+  if (row.event_key.startsWith('report-comment:') &&
+    !await canRequeueCommentNotice(client,companyId,id,row.status==='not_configured')) return 0;
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
@@ -366,6 +370,8 @@ const overdueInvitationReceipt = `COALESCE(managed_phase IN ('unknown','receipte
     AND delivery_jobs.event_key='invitation:' || i.id::text AND i.expires_at<now()-interval '1 day'
 )`;
 const expiredReceiptDetail = 'The invitation expired and the automatic receipt lookup window ended without confirmation';
+const overdueCommentNotice = `event_key LIKE 'report-comment:%' AND NOT (${recentCommentNotice})`;
+const expiredCommentDetail = 'The comment notification window expired';
 
 export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
   await transaction(async client => {
@@ -379,13 +385,19 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
     const overdue=await client.query(`
       WITH overdue AS (
         SELECT id FROM delivery_jobs
-        WHERE next_at<>'infinity' AND status IN ('queued','uncertain','retry') AND ${overdueInvitationReceipt}
+        WHERE next_at<>'infinity' AND (
+          (status IN ('queued','uncertain','retry') AND ${overdueInvitationReceipt})
+          OR (status<>'processing' AND ${outstandingCommentNotice} AND ${overdueCommentNotice})
+        )
         ORDER BY next_at,id LIMIT 100 FOR UPDATE SKIP LOCKED
       )
-      UPDATE delivery_jobs SET status='uncertain',next_at='infinity',last_error=$1
-      FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id
-    `,[expiredReceiptDetail]);
-    for (const row of overdue.rows) await attempt(client,row.id,{status:'uncertain',detail:expiredReceiptDetail});
+      UPDATE delivery_jobs SET
+        status=CASE WHEN managed_phase IN ('unknown','receipted') THEN 'uncertain' ELSE 'expired' END,
+        next_at='infinity',
+        last_error=CASE WHEN event_key LIKE 'report-comment:%' THEN $2 ELSE $1 END
+      FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id,status,last_error
+    `,[expiredReceiptDetail,expiredCommentDetail]);
+    for (const row of overdue.rows) await attempt(client,row.id,{status:row.status,detail:row.last_error});
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
@@ -396,7 +408,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         WHERE next_at<=now() AND (
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
-        ) AND NOT (${overdueInvitationReceipt})
+        ) AND NOT (${overdueInvitationReceipt}) AND NOT (${overdueCommentNotice})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'

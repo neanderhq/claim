@@ -7,7 +7,7 @@ export type Message = {
   to: string; subject: string; text: string; accountId?: string; expiresAt?: number;
   resetIdentifier?: string; verification?: boolean; enrollmentIdentifier?: string;
   enrollmentInvitationId?: string; templateOrigin?: string;
-  report?: { id: string; recipientId: string; approvalId?: string; role?: 'finance' };
+  report?: { id: string; recipientId: string; approvalId?: string; role?: 'finance'; coveredCommentIds?: string[] };
 };
 function key() {
   const value = process.env.EMAIL_OUTBOX_KEY;
