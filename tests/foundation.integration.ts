@@ -8,6 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
+import { GoogleAuth, IdTokenClient } from 'google-auth-library';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -2432,6 +2433,49 @@ test('signup requires a queued email while invitations and password reset record
   const retry=await auth('sign-up/email',{email});
   assert.equal(retry.status,200);
   assert.ok(await enrollmentToken(email));
+});
+
+test('signup bounds publisher credential and service calls and keeps reserved enrollment available',async context=>{
+  await clearOutbox();
+  const publisherURL='https://publisher.example.test/cloud/auth/first-publisher';
+  const operator='lookup-budget-publisher@example.test', other='lookup-budget-ordinary@example.test';
+  const previousURL=process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
+  const previousMode=process.env.NEANDER_AUTH_CREDENTIAL_MODE;
+  const fetchIdToken=context.mock.fn(async()=> 'fixture-publisher-token');
+  const tokenClient=context.mock.method(GoogleAuth.prototype,'getIdTokenClient',async(targetAudience:string)=>
+    new IdTokenClient({targetAudience,idTokenProvider:{fetchIdToken}}));
+  const service=context.mock.method(globalThis,'fetch',async(url:RequestInfo|URL,options?:RequestInit)=>{
+    assert.equal(String(url),publisherURL);
+    assert.equal(options?.method,'POST');
+    assert.equal(new Headers(options?.headers).get('authorization'),'Bearer fixture-publisher-token');
+    return Response.json({email:operator});
+  });
+  const signupBudget='auth:/api/auth/sign-up/email';
+  const buckets=[signupBudget,signupBudget+':publisher-lookup'].map(key=>createHash('sha256').update(key).digest('hex'));
+  try {
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=publisherURL;
+    delete process.env.NEANDER_AUTH_CREDENTIAL_MODE;
+    await query(`INSERT INTO request_limits (key,count,expires_at)
+      VALUES ($1,400,now()+interval '1 minute'),($2,11,now()+interval '1 minute')
+      ON CONFLICT (key) DO UPDATE SET count=excluded.count,expires_at=excluded.expires_at`,buckets);
+
+    // The final permitted lookup resolves the publisher even for a different mailbox.
+    assert.equal((await auth('sign-up/email',{email:other,callbackURL:'/setup'})).status,429);
+    for (const call of [tokenClient,fetchIdToken,service]) assert.equal(call.mock.callCount(),1);
+
+    assert.equal((await auth('sign-up/email',{email:'another-lookup@example.test',callbackURL:'/setup'})).status,429);
+    assert.equal((await auth('sign-up/email',{email:operator,callbackURL:'/setup'})).status,200);
+    const mail=await queued(operator,'Verify');
+    assert.ok((await state('enrollment-setup:'+mail.enrollmentIdentifier)).id);
+    for (const call of [tokenClient,fetchIdToken,service]) assert.equal(call.mock.callCount(),1);
+  } finally {
+    if(previousURL===undefined)delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
+    else process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=previousURL;
+    if(previousMode===undefined)delete process.env.NEANDER_AUTH_CREDENTIAL_MODE;
+    else process.env.NEANDER_AUTH_CREDENTIAL_MODE=previousMode;
+    await query('DELETE FROM request_limits WHERE key=ANY($1::text[])',[buckets]);
+    await clearOutbox();
+  }
 });
 
 test('deferred enrollment keeps password reset and invitation delivery available',async()=>{

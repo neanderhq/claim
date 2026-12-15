@@ -1,10 +1,32 @@
 import { GoogleAuth } from 'google-auth-library';
 import { createRequire } from 'node:module';
-import { HttpError } from './http';
+import { HttpError, limit } from './http';
 
 const google = new GoogleAuth();
 const unavailable = () => new HttpError(503,'The verified Neander publisher is temporarily unavailable.');
 const requireRuntime = createRequire('/run/secrets/package.json');
+const signupLookupBudget = 'auth:/api/auth/sign-up/email:publisher-lookup';
+let recentSignupPublisher: { config: string; email: string; expiresAt: number } | undefined;
+
+export async function isSignupPublisher(email: string) {
+  const config = JSON.stringify([
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL,
+    process.env.NEANDER_AUTH_CREDENTIAL_MODE,
+    process.env.NEANDER_PUBLISHED_RUNTIME_URL,
+  ]);
+  try {
+    await limit(signupLookupBudget, 12);
+  } catch (error) {
+    // A recent verified email can still use the reserved mail queue.
+    if (error instanceof HttpError && error.status === 429
+      && recentSignupPublisher?.config === config && recentSignupPublisher.email === email
+      && recentSignupPublisher.expiresAt > performance.now()) return true;
+    throw error;
+  }
+  const verifiedEmail = await publisherEmail();
+  recentSignupPublisher = { config, email: verifiedEmail, expiresAt: performance.now() + 60_000 };
+  return email === verifiedEmail;
+}
 
 export async function publisherEmail() {
   const address = process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
