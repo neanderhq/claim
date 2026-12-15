@@ -335,64 +335,86 @@ test('an aborted backup stops waiting in PostgreSQL before the backup slot reope
  assert.fail('The original company did not recover its backup slot after PostgreSQL stopped the query');
 });
 
-test('restore admission rejects unread bodies at both limits and frees slots after cancellation and failure',{timeout:12000},async()=>{
- const third=randomUUID();
- const membership=randomUUID();
- await query("INSERT INTO companies(id,name,currency) VALUES($1,'Restore admission fixture','EUR')",[third]);
- await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",[membership,third,people.foreignAdmin.userId]);
- const controllers=[new AbortController(),new AbortController()];
- const pending:Promise<Response>[]=[];
- const restoreRequest=(who:string,body:ReadableStream<Uint8Array>,signal?:AbortSignal,tenant=people[who].company)=>{
-  const headers=request('/api/recovery',who,undefined,{'x-claim-company':tenant}).headers;
-  const options={method:'POST',headers,body,signal,duplex:'half' as const};
-  return new Request(origin+'/api/recovery',options);
- };
- async function holdRestore(who:string,controller:AbortController){
-  const started=Promise.withResolvers<void>(),cancelled=Promise.withResolvers<void>();
+const companyCount=async ()=>(await query<{n:number}>('SELECT count(*)::int AS n FROM companies')).rows[0].n;
+const restoreBusy='Company restores are busy. Try again shortly.';
+
+async function holdRestore(who:string,controller:AbortController,retryBusy=false){
+ for(let attempt=0;;attempt++){
+  const started=Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+  const cancelled=Promise.withResolvers<void>();
   const body=new ReadableStream<Uint8Array>({
-   pull(){started.resolve();},
+   pull(stream){started.resolve(stream);},
    cancel(){cancelled.resolve();return new Promise<void>(()=>{});},
   },{highWaterMark:0});
-  const response=restorePOST(restoreRequest(who,body,controller.signal));
-  pending.push(response);
-  await Promise.race([started.promise,response.then(()=>assert.fail('Expected the restore to start reading'))]);
-  return {response,cancelled:cancelled.promise};
+  const options={method:'POST',headers:request('/api/recovery',who).headers,body,signal:controller.signal,duplex:'half' as const};
+  const response=restorePOST(new Request(origin+'/api/recovery',options));
+  const outcome=await Promise.race([started.promise,response]);
+  if(!(outcome instanceof Response))return {response,cancelled:cancelled.promise,close:()=>outcome.close()};
+  assert.ok(retryBusy&&attempt<40,'Expected the restore to start reading');
+  assert.equal((await result(outcome,503)).error,restoreBusy);
+  // PostgreSQL releases transaction locks as it closes the cancelled session.
+  await delay(25);
  }
- async function assertRejectedUnread(who:string,tenant:string){
-  let pulls=0;
-  const body=new ReadableStream<Uint8Array>({
-   pull(stream){pulls++;stream.close();},
-  },{highWaterMark:0});
-  const incoming=restoreRequest(who,body,undefined,tenant);
-  await result(await restorePOST(incoming),503);
-  assert.equal(pulls,0);
-  assert.equal(incoming.bodyUsed,false);
- }
- const companyCount=async ()=>(await query('SELECT count(*)::int AS n FROM companies')).rows[0].n;
+}
+
+test('restore admission rejects unread bodies across app processes and frees both slots',{timeout:20000},async()=>{
+ const third=randomUUID(),membership=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Restore admission fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",[membership,third,people.foreignAdmin.userId]);
+ const controllers=Array.from({length:4},()=>new AbortController());
+ const pending:Promise<Response>[]=[];
  try {
   const count=await companyCount();
   const backup=await result(await backupGET(request('/api/recovery','admin')));
   const first=await holdRestore('admin',controllers[0]);
-  await assertRejectedUnread('adminPeer',company);
+  pending.push(first.response);
+  let pulls=0;
+  const body=new ReadableStream<Uint8Array>({pull(stream){pulls++;stream.close();}},{highWaterMark:0});
+  const options={method:'POST',headers:request('/api/recovery','adminPeer').headers,body,duplex:'half' as const};
+  const sameCompany=new Request(origin+'/api/recovery',options);
+  assert.equal((await result(await restorePOST(sameCompany),503)).error,restoreBusy);
+  assert.equal(pulls,0);
+  assert.equal(sameCompany.bodyUsed,false);
   const second=await holdRestore('foreignAdmin',controllers[1]);
-  await assertRejectedUnread('foreignAdmin',third);
+  pending.push(second.response);
+  const runner=`
+   import {POST} from './app/api/recovery/route.ts';
+   import {getPool} from './db/client.ts';
+   try {
+    const {cookie,tenant}=JSON.parse(process.env.CLAIM_RESTORE_TEST_CASE);
+    let pulls=0;
+    const body=new ReadableStream({pull(stream){pulls++;stream.close();}},{highWaterMark:0});
+    const incoming=new Request('http://127.0.0.1:3000/api/recovery',{
+     method:'POST',duplex:'half',body,
+     headers:{Cookie:cookie,'x-claim-company':tenant,Origin:'http://127.0.0.1:3000'},
+    });
+    const response=await POST(incoming);
+    const {error}=await response.json();
+    console.log(JSON.stringify({status:response.status,error,pulls,bodyUsed:incoming.bodyUsed}));
+   } finally { await getPool().end(); }
+  `;
+  const {stdout}=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',runner],{
+   env:{...process.env,CLAIM_RESTORE_TEST_CASE:JSON.stringify({cookie:people.foreignAdmin.cookie,tenant:third})},timeout:12_000,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()),{status:503,error:restoreBusy,pulls:0,bodyUsed:false});
   assert.equal(await companyCount(),count);
-  for(const controller of controllers)controller.abort();
+
+  controllers[0].abort();
+  controllers[1].abort();
   for(const hold of [first,second]){
    await result(await hold.response,408);
    await hold.cancelled;
   }
   assert.equal(await companyCount(),count);
-  // PostgreSQL releases transaction locks when it finishes closing the cancelled session.
-  const invalid=()=>restorePOST(request('/api/recovery','adminPeer',{}));
-  let response=await invalid();
-  for(let attempt=0;response.status===503&&attempt<40;attempt++){
-   await response.body?.cancel();
-   await delay(25);
-   response=await invalid();
-  }
-  await result(response,400);
+
+  const reopenedFirst=await holdRestore('adminPeer',controllers[2],true);
+  pending.push(reopenedFirst.response);
+  const reopenedSecond=await holdRestore('foreignAdmin',controllers[3],true);
+  pending.push(reopenedSecond.response);
+  for(const hold of [reopenedFirst,reopenedSecond])hold.close();
+  for(const hold of [reopenedFirst,reopenedSecond])await result(await hold.response,400);
   assert.equal(await companyCount(),count);
+
   const restored=await result(await restorePOST(request('/api/recovery','adminPeer',backup)));
   assert.equal(restored.restored,true);
   assert.equal(await companyCount(),count+1);
@@ -403,28 +425,73 @@ test('restore admission rejects unread bodies at both limits and frees slots aft
   await query('DELETE FROM companies WHERE id=$1',[third]);
  }
 });
-
-test('restore deadline cancels a stalled upload and creates no company',{timeout:5000},async context=>{
- const deadline=new AbortController(),started=Promise.withResolvers<void>(),cancelled=Promise.withResolvers<void>();
+test('restore deadline cancels a stalled upload and reopens the same company slot',{timeout:5000},async context=>{
+ const deadline=new AbortController(),upload=new AbortController();
  const realTimeout=AbortSignal.timeout.bind(AbortSignal);
  const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
- const count=(await query('SELECT count(*)::int AS n FROM companies')).rows[0].n;
- const body=new ReadableStream<Uint8Array>({
-  pull(){started.resolve();},
-  cancel(){cancelled.resolve();},
- },{highWaterMark:0});
- const options={method:'POST',headers:request('/api/recovery','admin').headers,body,duplex:'half' as const};
- const response=restorePOST(new Request(origin+'/api/recovery',options));
+ const count=await companyCount();
  try {
-  await Promise.race([started.promise,response.then(()=>assert.fail('Expected the restore to start reading'))]);
+  const stalled=await holdRestore('admin',upload);
   deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
-  const failure=await result(await response,503);
+  const failure=await result(await stalled.response,503);
   assert.match(failure.error,/restore timed out/i);
-  await cancelled.promise;
-  assert.equal((await query('SELECT count(*)::int AS n FROM companies')).rows[0].n,count);
+  await stalled.cancelled;
  } finally {
   timeout.mock.restore();
-  deadline.abort();
+  upload.abort();
+ }
+ assert.equal(await companyCount(),count);
+ const retry=new AbortController();
+ try {
+  const reopened=await holdRestore('admin',retry,true);
+  reopened.close();
+  await result(await reopened.response,400);
+  assert.equal(await companyCount(),count);
+ } finally {
+  retry.abort();
+ }
+});
+
+test('restore returns success when the commit acknowledgement arrives after the request deadline',{timeout:10000},async context=>{
+ const backup=await result(await backupGET(request('/api/recovery','admin')));
+ const count=await companyCount();
+ const deadline=new AbortController();
+ const committed=Promise.withResolvers<void>(),acknowledge=Promise.withResolvers<void>();
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(connect,undefined,args);
+  return connect().then(client=>{
+   const query=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async (statement:unknown,...args:unknown[])=>{
+    const response=await Reflect.apply(query,undefined,[statement,...args]);
+    if(statement==='COMMIT'){
+     committed.resolve();
+     await acknowledge.promise;
+    }
+    return response;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ const response=restorePOST(request('/api/recovery','admin',backup));
+ try {
+  await Promise.race([committed.promise,response.then(()=>assert.fail('Expected the restore commit acknowledgement to be held'))]);
+  assert.equal(await companyCount(),count+1);
+  deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
+  const settled=await Promise.race([response.then(()=>true),delay(0,false)]);
+  assert.equal(settled,false);
+  acknowledge.resolve();
+  const restored=await result(await response);
+  assert.equal(restored.restored,true);
+  assert.equal(await companyCount(),count+1);
+ } finally {
+  acknowledge.resolve();
+  intercepted.mock.restore();
+  timeout.mock.restore();
+  await Promise.allSettled([response]);
  }
 });
 

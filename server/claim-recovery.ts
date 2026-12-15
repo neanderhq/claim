@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient, QueryResultRow } from 'pg';
-import { BackupCheckoutUnavailable, transaction } from './transaction';
+import { BackupCheckoutUnavailable, CommitUnconfirmed, transaction } from './transaction';
 import { actor, boundedText, HttpError, type Actor } from './http';
 import { stableJson } from '../lib/expense-money';
 import { currentDecisionIds as findCurrentDecisionIds, refreshExceptionEvidenceForDecisions } from './claims';
@@ -26,6 +26,7 @@ const backupLeaseMs=backupStagingMs+backupDownloadMs+backupStatementMs;
 const backupAdmissionLock="SELECT pg_advisory_xact_lock(hashtext('claim-backup-admission'))";
 const restoreRequestMs=120_000;
 const restoreStatementMs=10_000;
+const restoreCommitAcknowledgementMs=restoreStatementMs+5_000;
 const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
 const maxReceiptBatchBytes=10_000_000;
@@ -407,8 +408,9 @@ export async function restoreCompany(request:Request){
    } finally {
     c.removeListener('error',disconnect);
    }
-  },signal);
+  },signal,undefined,restoreCommitAcknowledgementMs);
  } catch(error) {
+  if(error instanceof CommitUnconfirmed)throw new HttpError(503,'Claim could not confirm whether the restore completed. Check your companies before trying again.');
   if(request.signal.aborted)throw new HttpError(408,'The restore request was cancelled.');
   if(deadline.aborted||(error as {code?:string})?.code==='57014')throw timedOut();
   if(error instanceof BackupCheckoutUnavailable)throw new HttpError(503,'Company restores are busy. Try again shortly.');
