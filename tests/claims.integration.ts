@@ -335,6 +335,99 @@ test('an aborted backup stops waiting in PostgreSQL before the backup slot reope
  assert.fail('The original company did not recover its backup slot after PostgreSQL stopped the query');
 });
 
+test('restore admission rejects unread bodies at both limits and frees slots after cancellation and failure',{timeout:12000},async()=>{
+ const third=randomUUID();
+ const membership=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Restore admission fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",[membership,third,people.foreignAdmin.userId]);
+ const controllers=[new AbortController(),new AbortController()];
+ const pending:Promise<Response>[]=[];
+ const restoreRequest=(who:string,body:ReadableStream<Uint8Array>,signal?:AbortSignal,tenant=people[who].company)=>{
+  const headers=request('/api/recovery',who,undefined,{'x-claim-company':tenant}).headers;
+  const options={method:'POST',headers,body,signal,duplex:'half' as const};
+  return new Request(origin+'/api/recovery',options);
+ };
+ async function holdRestore(who:string,controller:AbortController){
+  const started=Promise.withResolvers<void>(),cancelled=Promise.withResolvers<void>();
+  const body=new ReadableStream<Uint8Array>({
+   pull(){started.resolve();},
+   cancel(){cancelled.resolve();return new Promise<void>(()=>{});},
+  },{highWaterMark:0});
+  const response=restorePOST(restoreRequest(who,body,controller.signal));
+  pending.push(response);
+  await Promise.race([started.promise,response.then(()=>assert.fail('Expected the restore to start reading'))]);
+  return {response,cancelled:cancelled.promise};
+ }
+ async function assertRejectedUnread(who:string,tenant:string){
+  let pulls=0;
+  const body=new ReadableStream<Uint8Array>({
+   pull(stream){pulls++;stream.close();},
+  },{highWaterMark:0});
+  const incoming=restoreRequest(who,body,undefined,tenant);
+  await result(await restorePOST(incoming),503);
+  assert.equal(pulls,0);
+  assert.equal(incoming.bodyUsed,false);
+ }
+ const companyCount=async ()=>(await query('SELECT count(*)::int AS n FROM companies')).rows[0].n;
+ try {
+  const count=await companyCount();
+  const backup=await result(await backupGET(request('/api/recovery','admin')));
+  const first=await holdRestore('admin',controllers[0]);
+  await assertRejectedUnread('adminPeer',company);
+  const second=await holdRestore('foreignAdmin',controllers[1]);
+  await assertRejectedUnread('foreignAdmin',third);
+  assert.equal(await companyCount(),count);
+  for(const controller of controllers)controller.abort();
+  for(const hold of [first,second]){
+   await result(await hold.response,408);
+   await hold.cancelled;
+  }
+  assert.equal(await companyCount(),count);
+  // PostgreSQL releases transaction locks when it finishes closing the cancelled session.
+  const invalid=()=>restorePOST(request('/api/recovery','adminPeer',{}));
+  let response=await invalid();
+  for(let attempt=0;response.status===503&&attempt<40;attempt++){
+   await response.body?.cancel();
+   await delay(25);
+   response=await invalid();
+  }
+  await result(response,400);
+  assert.equal(await companyCount(),count);
+  const restored=await result(await restorePOST(request('/api/recovery','adminPeer',backup)));
+  assert.equal(restored.restored,true);
+  assert.equal(await companyCount(),count+1);
+ } finally {
+  for(const controller of controllers)controller.abort();
+  await Promise.allSettled(pending);
+  await query('DELETE FROM memberships WHERE id=$1',[membership]);
+  await query('DELETE FROM companies WHERE id=$1',[third]);
+ }
+});
+
+test('restore deadline cancels a stalled upload and creates no company',{timeout:5000},async context=>{
+ const deadline=new AbortController(),started=Promise.withResolvers<void>(),cancelled=Promise.withResolvers<void>();
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
+ const count=(await query('SELECT count(*)::int AS n FROM companies')).rows[0].n;
+ const body=new ReadableStream<Uint8Array>({
+  pull(){started.resolve();},
+  cancel(){cancelled.resolve();},
+ },{highWaterMark:0});
+ const options={method:'POST',headers:request('/api/recovery','admin').headers,body,duplex:'half' as const};
+ const response=restorePOST(new Request(origin+'/api/recovery',options));
+ try {
+  await Promise.race([started.promise,response.then(()=>assert.fail('Expected the restore to start reading'))]);
+  deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
+  const failure=await result(await response,503);
+  assert.match(failure.error,/restore timed out/i);
+  await cancelled.promise;
+  assert.equal((await query('SELECT count(*)::int AS n FROM companies')).rows[0].n,count);
+ } finally {
+  timeout.mock.restore();
+  deadline.abort();
+ }
+});
+
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
  assert.equal(exponent('JPY'),0);assert.equal(exponent('EUR'),2);assert.equal(exponent('BHD'),3);
  assert.equal(amountMinor('0.01','EUR'),1n);assert.equal(amountMinor('1.5','EUR'),150n);assert.throws(()=>amountMinor('1.005','EUR'),/EUR allows at most 2 decimal places/);assert.throws(()=>amountMinor('0.5','JPY'),/JPY allows at most 0 decimal places/);
