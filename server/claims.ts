@@ -395,39 +395,54 @@ async function reassignLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  if(!member||member.id===report.owner_id||(approval.stage==='manager'&&!['manager','admin'].includes(member.role))||(approval.stage==='finance'&&!['finance','admin'].includes(member.role)))throw new HttpError(400,'Choose an active, eligible reviewer other than the report owner.');
  await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,approval.revision,'approver_reassigned',a.user_id,`Inactive approver ${approval.approver_id} reassigned to ${member.id} for ${approval.stage} review`]);await c.query("UPDATE report_approvals SET decision='reassigned',reason='inactive approver reassigned',decided_at=now() WHERE id=$1 AND decision='pending'",[approval.id]);const newApprovalId=randomUUID();await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,$5,$6)",[newApprovalId,a.company_id,report.id,approval.revision,approval.stage,replacement]);const recipient=(await c.query('SELECT email FROM auth_user WHERE id=$1',[member.user_id])).rows[0]?.email;if(recipient)await queueEmail({report:{id:String(report.id),recipientId:member.id,approvalId:newApprovalId},to:String(recipient),subject:'A Claim report is ready for review',text:`A Claim report has been reassigned to you for ${approval.stage} review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`approval:${newApprovalId}`,c,a.company_id);await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2',[a.company_id,report.id]);await audit(c,a,'report.approver.reassigned',approval.id);return Response.json({reassigned:true});
 }
+async function receiptAllowance(c:PoolClient,a:Actor,lineId:string) {
+  const { rows: [usage] } = await c.query(`
+    SELECT count(*) AS company_count, coalesce(sum(size), 0) AS company_bytes,
+           count(*) FILTER (WHERE line_id = $2) AS line_count,
+           coalesce(sum(size) FILTER (WHERE line_id = $2), 0) AS line_bytes,
+           count(*) FILTER (WHERE uploaded_by = $3) AS member_count,
+           coalesce(sum(size) FILTER (WHERE uploaded_by = $3), 0) AS member_bytes
+    FROM receipts WHERE company_id = $1
+  `, [a.company_id, lineId, a.user_id]);
+  const capacity=receiptCapacityMultiplier();
+  return [
+    [Number(usage.line_count) >= RECEIPT_LINE_COUNT_LIMIT ? 0 : RECEIPT_LINE_BYTE_LIMIT - Number(usage.line_bytes),
+      'This expense has reached its receipt storage limit.'],
+    [Number(usage.company_count) >= RECEIPT_COMPANY_COUNT_LIMIT*capacity ? 0 : RECEIPT_COMPANY_BYTE_LIMIT*capacity - Number(usage.company_bytes),
+      'This company has reached its receipt storage limit.'],
+    [Number(usage.member_count) >= RECEIPT_MEMBER_COUNT_LIMIT*capacity ? 0 : RECEIPT_MEMBER_BYTE_LIMIT*capacity - Number(usage.member_bytes),
+      'You have reached your receipt storage limit.'],
+  ] as const;
+}
+function assertReceiptAllowance(allowance:Awaited<ReturnType<typeof receiptAllowance>>,size:number) {
+  for (const [available,message] of allowance) {
+    if (size > available) throw new HttpError(413,message);
+  }
+}
 export async function uploadReceipt(request:Request,reportId:string){
   const initial=await claimActor(request),lineId=uuid(new URL(request.url).searchParams.get('lineId'));
-  // Authorize before consuming/decoding a potentially expensive upload.
-  const id=uuid(reportId);
-  await transaction(async c=>{const a=await current(c,initial);await assertWritable(c,a.company_id);await scopedReport(c,a,id,true);if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');});
+  const id=uuid(reportId),expected=Number(request.headers.get('x-claim-version'));
+  const allowance=await transaction(async c=>{
+    const a=await current(c,initial);await assertWritable(c,a.company_id);
+    const report=await scopedReport(c,a,id,true);
+    if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');
+    version(report,expected);
+    return receiptAllowance(c,a,lineId);
+  });
+  assertReceiptAllowance(allowance,1);
   let filename:string;try{filename=decodeURIComponent(request.headers.get('x-claim-filename')??'');}catch{throw new HttpError(400,'Invalid filename.');}
   filename=text(filename,'Filename',200).replace(/[\r\n/\\]/g,'_');
-  const mime=request.headers.get('content-type')??'',bytes=await receiptBody(request),file=await inspectReceipt(bytes,mime,filename);
   const locale=request.headers.get('x-claim-locale')??'en-GB';if(!['en-GB','en-US','it-IT','de-DE'].includes(locale))throw new HttpError(400,'Choose a supported receipt date locale.');
+  const mime=request.headers.get('content-type')??'',bytes=await receiptBody(request);
+  assertReceiptAllowance(allowance,bytes.length);
+  const file=await inspectReceipt(bytes,mime,filename);
   return transaction(async c=>{
     // Read usage after acquiring the company lock, including uploads that committed while we waited.
     await c.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     const a=await companyLock(c,initial);await assertWritable(c,a.company_id);const report=await scopedReport(c,a,id,true);
-    const expected=Number(request.headers.get('x-claim-version'));version(report,expected);
+    version(report,expected);
     if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL FOR UPDATE',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');
-    const { rows: [usage] } = await c.query(`
-      SELECT count(*) AS company_count, coalesce(sum(size), 0) AS company_bytes,
-             count(*) FILTER (WHERE line_id = $2) AS line_count,
-             coalesce(sum(size) FILTER (WHERE line_id = $2), 0) AS line_bytes,
-             count(*) FILTER (WHERE uploaded_by = $3) AS member_count,
-             coalesce(sum(size) FILTER (WHERE uploaded_by = $3), 0) AS member_bytes
-      FROM receipts WHERE company_id = $1
-    `, [a.company_id, lineId, a.user_id]);
-    if (Number(usage.line_count) >= RECEIPT_LINE_COUNT_LIMIT || Number(usage.line_bytes) + file.size > RECEIPT_LINE_BYTE_LIMIT) {
-      throw new HttpError(413, 'This expense has reached its receipt storage limit.');
-    }
-    const capacity=receiptCapacityMultiplier();
-    if (Number(usage.company_count) >= RECEIPT_COMPANY_COUNT_LIMIT*capacity || Number(usage.company_bytes) + file.size > RECEIPT_COMPANY_BYTE_LIMIT*capacity) {
-      throw new HttpError(413, 'This company has reached its receipt storage limit.');
-    }
-    if (Number(usage.member_count) >= RECEIPT_MEMBER_COUNT_LIMIT*capacity || Number(usage.member_bytes) + file.size > RECEIPT_MEMBER_BYTE_LIMIT*capacity) {
-      throw new HttpError(413, 'You have reached your receipt storage limit.');
-    }
+    assertReceiptAllowance(await receiptAllowance(c,a,lineId),file.size);
     const receiptId=randomUUID();
     await c.query('INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[receiptId,a.company_id,lineId,filename,mime,file.size,file.sha256,bytes,a.user_id]);
     await c.query('INSERT INTO receipt_jobs(id,company_id,receipt_id,locale) VALUES($1,$2,$3,$4)',[randomUUID(),a.company_id,receiptId,locale]);
