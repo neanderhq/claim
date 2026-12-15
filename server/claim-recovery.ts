@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient, QueryResultRow } from 'pg';
-import { BackupCheckoutUnavailable, transaction } from './transaction';
+import { BackupCheckoutUnavailable, CommitUnconfirmed, transaction } from './transaction';
 import { actor, boundedText, HttpError, type Actor } from './http';
 import { stableJson } from '../lib/expense-money';
 import { currentDecisionIds as findCurrentDecisionIds, refreshExceptionEvidenceForDecisions } from './claims';
@@ -24,6 +24,9 @@ const backupStagingMs=30_000;
 const backupStatementMs=10_000;
 const backupLeaseMs=backupStagingMs+backupDownloadMs+backupStatementMs;
 const backupAdmissionLock="SELECT pg_advisory_xact_lock(hashtext('claim-backup-admission'))";
+const restoreRequestMs=120_000;
+const restoreStatementMs=10_000;
+const restoreCommitAcknowledgementMs=restoreStatementMs+5_000;
 const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
 const maxReceiptBatchBytes=10_000_000;
@@ -369,11 +372,56 @@ async function insertRow(c:PoolClient,table:Table,row:RecoveryRow,restorerId:str
 }
 export async function restoreCompany(request:Request){
  const a=await actor(request,['admin']);
- return restoreCompanyBackup(a,await boundedText(request,80*1024*1024));
+ const expiresAt=performance.now()+restoreRequestMs;
+ const deadline=AbortSignal.timeout(restoreRequestMs);
+ const disconnected=new AbortController();
+ const signal=AbortSignal.any([request.signal,deadline,disconnected.signal]);
+ const timedOut=()=>new HttpError(503,'Company restore timed out. Try again shortly.');
+ const checkDeadline=()=>{
+  signal.throwIfAborted();
+  // The timeout callback cannot run while parsing or verifying a large backup.
+  if(performance.now()>=expiresAt)throw timedOut();
+ };
+ try {
+  return await transaction(async c=>{
+   const disconnect=(error:Error)=>disconnected.abort(error);
+   c.on('error',disconnect);
+   try {
+    await c.query(`SET LOCAL statement_timeout='${restoreStatementMs}ms'`);
+    await c.query(`SET LOCAL idle_in_transaction_session_timeout='${restoreRequestMs+restoreStatementMs}ms'`);
+    // All replicas share these transaction locks. A rollback or a lost database
+    // session releases the locks along with any uncommitted restore writes.
+    const {rows:[company]}=await c.query<{admitted:boolean}>(
+     "SELECT pg_try_advisory_xact_lock(hashtextextended('claim-restore-company:' || $1::text, 0)) AS admitted",
+     [a.company_id]);
+    if(!company.admitted)throw new HttpError(503,'Company restores are busy. Try again shortly.');
+    const {rows:[deployment]}=await c.query<{admitted:boolean}>(`
+     SELECT CASE WHEN pg_try_advisory_xact_lock(hashtext('claim-restore'), 1) THEN true
+                 ELSE pg_try_advisory_xact_lock(hashtext('claim-restore'), 2) END AS admitted
+    `);
+    if(!deployment.admitted)throw new HttpError(503,'Company restores are busy. Try again shortly.');
+    checkDeadline();
+    const raw=await boundedText(request,80*1024*1024,signal);
+    const response=await restoreCompanyBackup(a,raw,work=>work(c),checkDeadline);
+    checkDeadline();
+    return response;
+   } finally {
+    c.removeListener('error',disconnect);
+   }
+  },signal,undefined,restoreCommitAcknowledgementMs);
+ } catch(error) {
+  if(error instanceof CommitUnconfirmed)throw new HttpError(503,'Claim could not confirm whether the restore completed. Check your companies before trying again.');
+  if(request.signal.aborted)throw new HttpError(408,'The restore request was cancelled.');
+  if(deadline.aborted||(error as {code?:string})?.code==='57014')throw timedOut();
+  if(error instanceof BackupCheckoutUnavailable)throw new HttpError(503,'Company restores are busy. Try again shortly.');
+  throw error;
+ }
 }
 
-export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=transaction){
+export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=transaction,checkDeadline?:()=>void){
+ checkDeadline?.();
  let parsed:unknown;try{parsed=JSON.parse(raw);}catch{throw new HttpError(400,'Provide a valid Claim backup JSON file.');}
+ checkDeadline?.();
  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new HttpError(400,'Provide a valid Claim backup JSON file.');
  const backup=parsed as RecoveryRow,supplied=backup.signature;delete backup.signature;if(backup.format!=='claim-company-backup-v1'||typeof supplied!=='string'||! /^[0-9a-f]{64}$/.test(supplied))throw new HttpError(400,'Backup signature is invalid.');const expected=Buffer.from(sign(backup),'hex'),actual=Buffer.from(supplied,'hex');if(expected.length!==actual.length||!timingSafeEqual(expected,actual))throw new HttpError(400,'Backup signature is invalid.');
  if(backup.companyId!==a.company_id)throw new HttpError(403,'Restore a backup created for the currently selected company.');
@@ -382,9 +430,17 @@ export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=tra
  const byteRows=backup.bytes as ReceiptBytes[],summaryRows=backup.manifest as ReceiptSummary[];
  const receiptManifest=new Map<string,ReceiptBytes>(byteRows.map(r=>[String(r.id),r]));if(receiptManifest.size!==data.receipts.length)throw new HttpError(400,'Backup receipt manifest contains duplicate IDs.');
  const manifestById=new Map<string,ReceiptSummary>(summaryRows.map(r=>[String(r.id),r]));
- for(const r of data.receipts){const manifest=receiptManifest.get(String(r.id)),summary=manifestById.get(String(r.id));if(!manifest||!summary||typeof manifest.base64!=='string')throw new HttpError(400,'Backup is missing receipt bytes.');const b=Buffer.from(manifest.base64,'base64');if(digestBytes(b)!==manifest.sha256||manifest.sha256!==summary.sha256||manifest.table!=='receipts'||manifest.bytes!==summary.bytes||summary.bytes!==Number(r.size)||manifest.sha256!==r.sha256||b.length!==manifest.bytes||b.length!==Number(r.size))throw new HttpError(400,'Receipt SHA256 verification failed.');}
+ for(const r of data.receipts){
+  checkDeadline?.();
+  const manifest=receiptManifest.get(String(r.id)),summary=manifestById.get(String(r.id));
+  if(!manifest||!summary||typeof manifest.base64!=='string')throw new HttpError(400,'Backup is missing receipt bytes.');
+  const b=Buffer.from(manifest.base64,'base64');
+  if(digestBytes(b)!==manifest.sha256||manifest.sha256!==summary.sha256||manifest.table!=='receipts'||manifest.bytes!==summary.bytes||summary.bytes!==Number(r.size)||manifest.sha256!==r.sha256||b.length!==manifest.bytes||b.length!==Number(r.size))throw new HttpError(400,'Receipt SHA256 verification failed.');
+ }
+ checkDeadline?.();
  const companyId=randomUUID(),m=maps(data),restoredCounts:Record<string,number>={},restoredRevisions:Array<{revisionId:string;sourceSha256:string;restoredSha256:string}>=[],sourceTotal=data.expense_lines.reduce((n,row)=>n+BigInt(String(row.company_minor??0)),0n).toString();
  await runTransaction(async c=>{
+  checkDeadline?.();
   const active=(await c.query("SELECT id FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND role='admin' AND active FOR SHARE",[a.id,a.company_id,a.user_id])).rowCount;if(!active)throw new HttpError(403,'Administrator access is no longer active.');
   const source=(await c.query('SELECT name,currency FROM companies WHERE id=$1',[a.company_id])).rows[0];if(!source)throw new HttpError(404,'Current company no longer exists.');
   const sourceUsers=new Set((await c.query('SELECT user_id FROM memberships WHERE company_id=$1',[a.company_id])).rows.map(r=>String(r.user_id)));if(data.memberships.some(row=>!sourceUsers.has(String(row.user_id))))throw new HttpError(400,'Backup contains a membership that was not part of the source company.');

@@ -5,6 +5,7 @@ export const connection = new AsyncLocalStorage<PoolClient>();
 const maxPendingAbortableCheckouts=2;
 let pendingAbortableCheckouts=0;
 export class BackupCheckoutUnavailable extends Error {}
+export class CommitUnconfirmed extends Error {}
 
 function checkout(pool:Pool,signal?:AbortSignal) {
   if(!signal)return pool.connect();
@@ -28,7 +29,19 @@ function checkout(pool:Pool,signal?:AbortSignal) {
     });
   });
 }
-export async function transaction<T>(work: (client: PoolClient) => Promise<T>, signal?:AbortSignal, pool=getPool()) {
+async function commitWithAcknowledgement(client:PoolClient,timeoutMs:number) {
+  const {promise:unavailable,reject}=Promise.withResolvers<never>();
+  const timer=setTimeout(()=>reject(new Error('Commit acknowledgement timed out.')),timeoutMs);
+  client.once('error',reject);
+  try {
+    await Promise.race([client.query('COMMIT'),unavailable]);
+  } finally {
+    clearTimeout(timer);
+    client.removeListener('error',reject);
+  }
+}
+
+export async function transaction<T>(work: (client: PoolClient) => Promise<T>, signal?:AbortSignal, pool=getPool(), commitTimeoutMs?:number) {
   const client = await checkout(pool,signal);
   let discarded=false;
   const {promise:deadline,reject}=Promise.withResolvers<never>();
@@ -46,7 +59,18 @@ export async function transaction<T>(work: (client: PoolClient) => Promise<T>, s
       signal?.throwIfAborted();
       const result=await connection.run(client,()=>work(client));
       signal?.throwIfAborted();
-      await client.query('COMMIT');
+      if(commitTimeoutMs===undefined)await client.query('COMMIT');
+      else {
+        // Once COMMIT is sent, cancellation cannot establish whether it took effect.
+        signal?.removeEventListener('abort',abort);
+        try {
+          await commitWithAcknowledgement(client,commitTimeoutMs);
+        } catch(error) {
+          discarded=true;
+          client.release(true);
+          throw new CommitUnconfirmed('Commit could not be confirmed.',{cause:error});
+        }
+      }
       return result;
     } catch(error) {
       if(started&&!discarded)await client.query('ROLLBACK');
