@@ -1,9 +1,10 @@
 import { GoogleAuth } from 'google-auth-library';
-import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { HttpError } from './http';
 
 const google = new GoogleAuth();
 const unavailable = () => new HttpError(503,'The verified Neander publisher is temporarily unavailable.');
+const requireRuntime = createRequire('/run/secrets/package.json');
 
 export async function publisherEmail() {
   const address = process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
@@ -15,18 +16,17 @@ export async function publisherEmail() {
     || url.username || url.password || url.search || url.hash) throw unavailable();
   let response: Response;
   try {
-    let token: string | undefined;
     if (process.env.NEANDER_AUTH_CREDENTIAL_MODE === 'app-pass') {
-      const keyFile = '/run/secrets/neander_starting_key';
-      if (url.protocol !== 'https:' || url.origin !== process.env.NEANDER_PUBLISHED_RUNTIME_URL
-        || process.env.NEANDER_STARTING_KEY_FILE !== keyFile) throw unavailable();
-      token = (await readFile(keyFile, 'utf8')).trim();
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw unavailable();
-    } else if (!local) {
-      token = await (await google.getIdTokenClient(url.href)).idTokenProvider.fetchIdToken(url.href);
+      if (url.protocol !== 'https:' || url.origin !== process.env.NEANDER_PUBLISHED_RUNTIME_URL) throw unavailable();
+      const { requestFirstPublisher } = requireRuntime('./publisher.cjs') as {
+        requestFirstPublisher: () => Promise<Response>;
+      };
+      response = await requestFirstPublisher();
+    } else {
+      const token = local ? undefined : await (await google.getIdTokenClient(url.href)).idTokenProvider.fetchIdToken(url.href);
+      response = await fetch(url,{method:'POST',headers:token?{authorization:`Bearer ${token}`}:undefined,
+        redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8_000)});
     }
-    response = await fetch(url,{method:'POST',headers:token?{authorization:`Bearer ${token}`}:undefined,
-      redirect:'error',cache:'no-store',signal:AbortSignal.timeout(8_000)});
   } catch { throw unavailable(); }
   if (response.status === 409) throw new HttpError(409,'The original publisher needs to verify their account in Neander.');
   if (!response.ok) throw unavailable();
