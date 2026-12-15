@@ -8,7 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
-import { GoogleAuth } from 'google-auth-library';
+import { GoogleAuth, IdTokenClient } from 'google-auth-library';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -2543,7 +2543,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
   }
 });
 
-test('the managed tick restores reserved publisher signup after the public lookup budget fills',async context=>{
+test('the managed tick restores reserved publisher signup at public lookup budget rollover',async context=>{
   const lookupKey=createHash('sha256').update('auth:/api/auth/sign-up/email:publisher-lookup').digest('hex');
   const refreshKey=createHash('sha256').update('jobs:signup-publisher-refresh').digest('hex');
   const publicMailKey=createHash('sha256').update('auth:/api/auth/sign-up/email').digest('hex');
@@ -2560,9 +2560,11 @@ test('the managed tick restores reserved publisher signup after the public looku
   Object.assign(process.env,env);
   let verified=false;
   const fetchToken=context.mock.fn(async()=> 'fixture-publisher-token');
-  const getClient=context.mock.method(GoogleAuth.prototype,'getIdTokenClient',async()=>({
+  const tokenClient=new IdTokenClient({
+    targetAudience:publisherURL,
     idTokenProvider:{fetchIdToken:fetchToken},
-  } as Awaited<ReturnType<GoogleAuth['getIdTokenClient']>>));
+  });
+  const getClient=context.mock.method(GoogleAuth.prototype,'getIdTokenClient',async()=>tokenClient);
   const fetchPublisher=context.mock.fn(async()=>verified
     ? Response.json({email:publisherEmail}) : new Response(null,{status:409}));
   const realFetch=globalThis.fetch;
@@ -2593,10 +2595,14 @@ test('the managed tick restores reserved publisher signup after the public looku
     assertCalls(1);
 
     const managedTick=()=>tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+    await query(`UPDATE request_limits SET expires_at=now()-interval '1 second' WHERE key=$1`,[lookupKey]);
     assert.equal((await managedTick()).status,200);
+    assertCalls(2);
     assert.equal((await managedTick()).status,200);
     assertCalls(2);
 
+    await query(`INSERT INTO request_limits (key,count,expires_at) VALUES ($1,12,now()+interval '1 minute')
+      ON CONFLICT (key) DO UPDATE SET count=excluded.count,expires_at=excluded.expires_at`,[lookupKey]);
     assert.equal((await signUpForSetup('other-mailbox@example.test')).status,429);
     const response=await signUpForSetup(publisherEmail);
     assert.equal(response.status,200);
@@ -2608,12 +2614,19 @@ test('the managed tick restores reserved publisher signup after the public looku
       ['enrollment-setup:'+enrollmentIdentifier])).rowCount,1);
     assert.equal((await query('SELECT 1 FROM auth_user WHERE email=$1',[publisherEmail])).rowCount,0);
 
+    await query(`UPDATE auth_verification SET expires_at=now()+interval '30 seconds' WHERE identifier='signup-publisher'`);
+    assert.equal((await managedTick()).status,200);
+    assertCalls(2);
+    await query(`UPDATE request_limits SET expires_at=now()-interval '1 second' WHERE key=$1`,[refreshKey]);
+    assert.equal((await managedTick()).status,200);
+    assertCalls(3);
+
     process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL='https://other-publisher.example.test/cloud/auth/first-publisher';
     assert.equal((await signUpForSetup(publisherEmail)).status,429);
     process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=publisherURL;
     await query(`UPDATE auth_verification SET expires_at=now()-interval '1 second' WHERE identifier='signup-publisher'`);
     assert.equal((await signUpForSetup(publisherEmail)).status,429);
-    assertCalls(2);
+    assertCalls(3);
   } finally {
     getClient.mock.restore();
     for(const [key,value] of saved) {

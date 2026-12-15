@@ -48,10 +48,10 @@ export async function isSignupPublisher(email: string) {
 export async function refreshSignupPublisher() {
   if (!process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL) return;
   try {
-    // Only refresh under public lookup pressure. The managed scheduler has its own shared budget.
-    const saturated = await query(`SELECT 1 FROM request_limits
-      WHERE key=$1 AND count>=$2 AND expires_at>=clock_timestamp()`,[hash(lookupBudget),lookupLimit]);
-    if (!saturated.rowCount) return;
+    // Allow time for the next minute tick and the lookup before a marker expires.
+    const fresh = await query(`SELECT 1 FROM auth_verification
+      WHERE identifier=$1 AND expires_at>clock_timestamp()+interval '90 seconds'`,[verificationId]);
+    if (fresh.rowCount) return;
     await limit('jobs:signup-publisher-refresh',1);
 
     const timer = new AbortController();
