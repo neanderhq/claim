@@ -1439,12 +1439,20 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  let metadataFetches=0,statements=0;
  const byteFetches:number[]=[];
  const evidencePageSizes:number[]=[];
+ const restoreEvidenceReports:string[]=[];
+ let restoring=false;
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
   if(args.length)return Reflect.apply(realConnect,undefined,args);
   return realConnect().then(client=>{
    const query=client.query.bind(client);
    const release=client.release.bind(client);
    const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
+    if(restoring){
+     if(typeof text==='string'&&text.startsWith('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL')){
+      restoreEvidenceReports.push((args[0] as string[])[1]);
+     }
+     return Reflect.apply(query,undefined,[text,...args]);
+    }
     if(typeof text==='string'&&text.endsWith('FROM backup_rows'))metadataFetches++;
     statements++;
     await delay(12);
@@ -1463,7 +1471,6 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
   });
  });
  const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
- connect.mock.restore();
  assert.ok(metadataFetches>0&&metadataFetches<300,`expected bounded metadata fetches, saw ${metadataFetches}`);
  assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
  assert.ok(byteFetches.length>1&&byteFetches.length<60);
@@ -1471,10 +1478,15 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
  assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
  assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
- assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);
+ restoring=true;
+ const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;
+ connect.mock.restore();
+ assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
  const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
    JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
    WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);
+ assert.deepEqual(restoreEvidenceReports,[restoredDecision.report_id]);
  const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
  assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
  console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
