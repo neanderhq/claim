@@ -7,7 +7,7 @@ import { Button } from '../components/ui/button';
 import { Input as SharedInput } from '../components/ui/input';
 import { Alert, AlertDescription } from '../components/ui/alert';
 import { Card } from '../components/ui/card';
-type Company = { company_id:string; name:string; currency:string; role:string };
+type Company = { id:string; company_id:string; name:string; currency:string; role:string };
 type Person = { id:string; name:string; email:string; role:string; active:boolean; version:number };
 type Named = { id:string; name:string; active:boolean; threshold_minor?:string|null };
 type Invitation = { id:string; email:string; role:string; expires_at:string; accepted_at:string|null; revoked_at:string|null };

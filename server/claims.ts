@@ -18,6 +18,8 @@ const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
+  const expectedMember=request.headers.get('x-claim-member');
+  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Claim account has changed.');
   if(request.method==='GET'){
     const origin=request.headers.get('origin');
     if(origin) sameOrigin(request);
