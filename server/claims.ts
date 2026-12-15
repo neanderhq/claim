@@ -15,6 +15,8 @@ const RECEIPT_COMPANY_COUNT_LIMIT = 1_000;
 const RECEIPT_COMPANY_BYTE_LIMIT = 100_000_000;
 const RECEIPT_MEMBER_COUNT_LIMIT = 500;
 const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
+const COMMENT_NOTICE_PENDING_LIMIT = 20;
+const COMMENT_NOTICE_DAILY_LIMIT = 100;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -210,7 +212,46 @@ export async function mutateReport(request:Request){
       const comment=text(body.body,'Comment',4000),commentId=randomUUID();
       await c.query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[commentId,a.company_id,report.id,a.id,comment]);
       const recipientVisibility=reportVisibility('m.id','m.role');
-      const recipients=(await c.query(`SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4 WHERE m.company_id=$1 AND m.active AND m.id<>$3 AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked')) OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4)) AND ${recipientVisibility}`,[a.company_id,report.owner_id,a.id,report.id,report.revision])).rows;
+      // The company lock serializes admission across reports. In-flight jobs keep
+      // their original payload and delivery key, including during provider retries.
+      const recipients=(await c.query<{id:string;email:string}>(`
+        WITH comment_jobs AS (
+          SELECT event_key,created_at,
+            (status IN ('pending','retry','processing','not_configured','disabled','queued')
+              OR (status='uncertain' AND managed_phase IN ('unknown','receipted'))) AS outstanding
+          FROM delivery_jobs
+          WHERE company_id=$1 AND event_key LIKE 'report-comment:%'
+        ), notices AS MATERIALIZED (
+          SELECT event_key,created_at,outstanding FROM comment_jobs
+          WHERE outstanding OR created_at > now() - interval '24 hours'
+        ), capacity AS (
+          SELECT GREATEST(0, LEAST(
+            $6::integer - count(*) FILTER (WHERE outstanding),
+            $7::integer - count(*) FILTER (WHERE created_at > now() - interval '24 hours')
+          )) AS remaining
+          FROM notices
+        ), pending_recipients AS (
+          SELECT lower(substring(n.event_key FROM '^report-comment:[^:]+:(.+)$')) AS email
+          FROM notices n
+          JOIN report_comments cm ON cm.company_id=$1 AND cm.report_id=$4
+            AND cm.id::text=split_part(n.event_key,':',2) AND cm.removed_at IS NULL
+          WHERE n.outstanding
+        )
+        SELECT m.id,u.email FROM memberships m
+        JOIN auth_user u ON u.id=m.user_id
+        JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4
+        WHERE m.company_id=$1 AND m.active AND m.id<>$3
+          AND (m.id=$2 OR m.id IN (
+            SELECT approver_id FROM report_approvals
+            WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked')
+          ) OR m.id IN (
+            SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4
+          ))
+          AND ${recipientVisibility}
+          AND NOT EXISTS (SELECT 1 FROM pending_recipients p WHERE p.email=lower(u.email))
+        ORDER BY (m.id=$2) DESC,m.id
+        LIMIT (SELECT remaining FROM capacity)
+      `,[a.company_id,report.owner_id,a.id,report.id,report.revision,COMMENT_NOTICE_PENDING_LIMIT,COMMENT_NOTICE_DAILY_LIMIT])).rows;
       for(const recipient of recipients)await queueEmail({report:{id:String(report.id),recipientId:recipient.id},to:String(recipient.email),subject:`Comment on ${report.title} · Claim`,text:`${a.name} added a comment to the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
       await audit(c,a,'report.comment.created',String(report.id));return Response.json({commentId},{status:201});
     }

@@ -841,6 +841,71 @@ test('reviewer access follows the current report assignment',async()=>{
  }
 });
 
+test('comment notices coalesce and use a company budget while authorized comments still save', async () => {
+ const comment=(reportId:string,body:string,who='admin')=>mutate({action:'comment',reportId,body},who,201);
+ const notices=(tenant:string,reportId:string)=>query<{id:string;payload:string;status:string}>(`
+   SELECT j.id,j.payload,j.status FROM delivery_jobs j
+   JOIN report_comments cm ON cm.company_id=j.company_id AND cm.id::text=split_part(j.event_key,':',2)
+   WHERE j.company_id=$1 AND cm.report_id=$2 AND j.event_key LIKE 'report-comment:%'
+ `,[tenant,reportId]);
+ const report=await create();
+ for(const body of ['Initial note','Follow-up note','Final note']) await comment(report,body);
+ await comment(report,'Finance note','finance');
+ assert.deepEqual((await view(report)).comments.map((item:{body:string})=>item.body).sort(),
+   ['Final note','Finance note','Follow-up note','Initial note']);
+ const coalesced=(await notices(company,report)).rows;
+ assert.deepEqual(coalesced.map(job=>unseal(job.payload).report?.recipientId).sort(),
+   [people.admin.id,people.owner.id].sort());
+ assert.ok(coalesced.every(job=>job.status==='pending'));
+
+ const first=await create(),secondReport=await create(),otherReport=await create('foreign');
+ const fixtureDomain=`notice-budget-${randomUUID()}.test`;
+ const removeFixtures=()=>query('DELETE FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',
+   [company,`report-comment:%@${fixtureDomain}`]);
+ try {
+  // Use old pending fixture mail to isolate the backlog limit from the daily limit.
+  const {rows:[usage]}=await query<{pending:number}>(`
+    SELECT count(*)::int AS pending FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE 'report-comment:%'
+      AND (status IN ('pending','retry','processing','not_configured','disabled','queued')
+        OR (status='uncertain' AND managed_phase IN ('unknown','receipted')))
+  `,[company]);
+  assert.ok(usage.pending<19);
+  await query(`
+    INSERT INTO delivery_jobs(id,company_id,event_key,payload,created_at,next_at)
+    SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@'||$2,'',
+      now()-interval '2 days','infinity'
+    FROM generate_series(1,$3::integer)
+  `,[company,fixtureDomain,19-usage.pending]);
+  const saved=await Promise.all([comment(first,'First report note'),comment(secondReport,'Second report note')]);
+  assert.ok(saved.every(result=>result.commentId));
+  assert.equal((await view(first)).comments.length,1);
+  assert.equal((await view(secondReport)).comments.length,1);
+  assert.equal((await notices(company,first)).rows.length+(await notices(company,secondReport)).rows.length,1);
+
+  await comment(otherReport,'Other company note','foreignAdmin');
+  const {rows:[otherNotice]}=await notices(second,otherReport);
+  assert.ok(otherNotice);
+  assert.equal(otherNotice.status,'pending');
+  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherNotice.id]);
+  await runJobs(undefined,1,'company');
+  assert.equal((await notices(second,otherReport)).rows[0].status,'qa_blocked');
+
+  // Finalized notices still consume the daily budget after the backlog clears.
+  await removeFixtures();
+  await query(`
+    INSERT INTO delivery_jobs(id,company_id,event_key,payload,status)
+    SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@'||$2,'','provider_accepted'
+    FROM generate_series(1,100)
+  `,[company,fixtureDomain]);
+  const dailyReport=await create();
+  await comment(dailyReport,'Daily budget note');
+  assert.equal((await view(dailyReport)).comments[0].body,'Daily budget note');
+  assert.equal((await notices(company,dailyReport)).rows.length,0);
+ } finally {
+  await removeFixtures();
+ }
+});
+
 test('removed comments and withdrawn reports cancel unsent notices for recipients who still have access', async () => {
  const withdrawn=await create();
  const commented=await create();
