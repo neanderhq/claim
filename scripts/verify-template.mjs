@@ -17,6 +17,7 @@ import { companyId,people,reports } from './template-fixtures.mjs';
 import { startAuthEmulator } from './test-native-auth.mjs';
 import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort } from './test-server.mjs';
+import { verifyReportDraftRecovery } from '../.neander/certify-browser.mjs';
 const exec=promisify(execFile);
 async function json(response,status=200){assert.equal(response.status(),status,await response.text());return status>=400?undefined:response.json();}
 async function main(){
@@ -156,6 +157,20 @@ async function main(){
   await enrollmentPage.waitForURL(url=>url.href===invitationURL.href);
   await expect(enrollmentPage.getByRole('button',{name:'Accept invitation',exact:true})).toBeEnabled();
   assert.equal((await json(await enrollmentPage.request.get(origin+'/api/me'))).user.emailVerified,true);
+
+  const draftCompany=randomUUID(),draftReport=randomUUID(),otherReport=randomUUID();
+  const draftOwner={...people.find(person=>person.email==='sam@claim.test'),memberId:randomUUID()};
+  const draftReviewer={...people.find(person=>person.role==='admin'),memberId:randomUUID()};
+  const otherTitle='Fictional report for a separate trip';
+  await db.query("INSERT INTO companies (id,name,currency) VALUES ($1,'Fictional draft recovery company','EUR')",[draftCompany]);
+  await db.query('INSERT INTO company_policy (company_id) VALUES ($1)',[draftCompany]);
+  await db.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'employee'),($4,$2,$5,'admin')",[draftOwner.memberId,draftCompany,draftOwner.id,draftReviewer.memberId,draftReviewer.id]);
+  await db.query("INSERT INTO expense_reports (id,company_id,owner_id,title,currency) VALUES ($1,$2,$3,'Fictional workshop','EUR'),($4,$2,$3,$5,'EUR')",[draftReport,draftCompany,draftOwner.memberId,otherReport,otherTitle]);
+  const draftPage=await browser.newPage({ignoreHTTPSErrors:true});
+  await verifyReportDraftRecovery(draftPage,{
+    origin,companyId:draftCompany,otherCompanyId:companyId,owner:draftOwner,reviewer:draftReviewer,
+    reviewerCookies:(await admin.storageState()).cookies,password,reportId:draftReport,otherReportId:otherReport,otherTitle,
+  });
 
   console.info(`PASS: Claim ${localCapture?'standalone build':'production image'} with PostgreSQL/TLS, four roles, managed provider fixtures, private receipt bytes, image/PDF OCR, immutable finance exports, browser gallery and edit/reseed/restart persistence.`);
  }finally{await browser?.close();for(const context of contexts)await context.dispose();if(started)await exec('docker',['rm','--force',name],{timeout:30000});await stopLocal();if(proxy)await new Promise(resolve=>proxy.close(resolve));await aws?.close();await identity?.close();await db.end();await rm(directory,{recursive:true,force:true});}
