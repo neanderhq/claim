@@ -25,6 +25,7 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
  const companyMember=people[draft.owner].memberId;
  const open=(report)=>origin+'/claims?id='+report.id;
  const detailRequest=(url)=>url.origin===origin&&url.pathname==='/api/claims'&&url.searchParams.get('id')===draft.id;
+ const listRequest=(url)=>url.origin===origin&&url.pathname==='/api/claims'&&url.searchParams.has('page')&&!url.searchParams.has('id');
  const mutation=(url)=>url.origin===origin&&url.pathname==='/api/claims'&&!url.search;
  const employeeState=await employee.storageState();
  const employeeBrowser=()=>browser.newContext({ignoreHTTPSErrors:true,storageState:employeeState});
@@ -41,6 +42,37 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
    await filters.getByRole('button',{name,exact:true}).click();
   };
   const assertDetail=(response)=>assert.equal(response.status(),200,'browser GET /api/claims detail');
+  await page.goto(origin+'/claims');
+  const createdTitle='Draft with an interrupted rename';
+  await page.getByLabel('New report title',{exact:true}).fill(createdTitle);
+  await page.getByRole('button',{name:'Create draft',exact:true}).click();
+  await expect(heading(createdTitle)).toBeVisible();
+  const saved=page.getByText('Saved.',{exact:true});
+  const connectionError=page.getByText('Claim could not complete the request. Check your connection and try again.',{exact:true});
+  await expect(saved).toBeVisible();
+  await page.route(mutation,route=>route.abort('failed'),{times:1});
+  const unsavedTitle='Unsaved rename after creation';
+  await title.fill(unsavedTitle);
+  await rename.click();
+  await expect(connectionError).toBeVisible();
+  await expect(saved).toHaveCount(0);
+
+  const createdId=new URL(page.url()).searchParams.get('id');
+  assert.ok(createdId);
+  const createdDetail=(url)=>url.origin===origin&&url.pathname==='/api/claims'&&url.searchParams.get('id')===createdId;
+  const policyMessage='Open this receipt or report from Claim.';
+  const refreshError=page.getByText('Could not refresh this report. '+policyMessage,{exact:true});
+  await page.route(createdDetail,route=>route.fulfill({status:403,json:{error:policyMessage}}),{times:1});
+  await expect(refreshError).toBeVisible({timeout:12_000});
+  await expect(heading(createdTitle)).toBeVisible();
+  await expect(page.getByRole('button',{name:createdTitle,exact:true})).toHaveCount(1);
+  await expect(title).toHaveValue(unsavedTitle);
+  assertDetail(await page.waitForResponse(response=>createdDetail(new URL(response.url()))));
+  await expect(refreshError).toHaveCount(0);
+  await expect(connectionError).toBeVisible();
+  await expect(title).toHaveValue(unsavedTitle);
+  await expect(saved).toHaveCount(0);
+
   await page.goto(open(draft));
   await expect(heading(draft.title)).toBeVisible();
   const firstTitle='Client workshop after save';
@@ -119,10 +151,25 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
  }finally{await context.close();}
 
  const denialContext=await employeeBrowser();
+ let releaseStaleList,releaseNextList;
+ const staleListGate=new Promise(resolve=>{releaseStaleList=resolve;});
+ const nextListGate=new Promise(resolve=>{releaseNextList=resolve;});
  try{
   const page=await denialContext.newPage();
+  const reportHeading=page.getByRole('heading',{name:draft.title,exact:true});
+  const reportRow=page.locator('.claim-report-list').getByRole('button',{name:draft.title,exact:true,includeHidden:true});
   await page.goto(open(draft));
-  await expect(page.getByRole('heading',{name:draft.title,exact:true})).toBeVisible();
+  await expect(reportHeading).toBeVisible();
+  await expect(reportRow).toHaveCount(1);
+  const authorizedList=await json(await employee.get('/api/claims?page=0&size=25'));
+  assert.ok(authorizedList.reports.some(report=>report.id===draft.id));
+  let listHeld=false;
+  await page.route(listRequest,async route=>{
+   listHeld=true;
+   await staleListGate;
+   await route.fulfill({json:authorizedList});
+  },{times:1});
+  await expect.poll(()=>listHeld,{timeout:12_000}).toBe(true);
   await db.query('UPDATE expense_reports SET owner_id=$1 WHERE id=$2',[people[4].memberId,draft.id]);
   try{
    const denied=await employee.post('/api/claims',{data:{action:'comment',reportId:draft.id,body:'Denied fixture'}});
@@ -131,10 +178,33 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
    await expect(page.getByText(/This report is missing/)).toBeVisible({timeout:12_000});
    await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
    await expect(page.getByLabel('Add a comment',{exact:true})).toHaveCount(0);
-   await expect(page.getByRole('heading',{name:draft.title,exact:true})).toHaveCount(0);
-   await expect(page.locator('.claim-report-list button').filter({hasText:draft.title})).toHaveCount(0);
+   await expect(reportHeading).toHaveCount(0);
+   await expect(reportRow).toHaveCount(0);
+   // Hold the next poll so it cannot mask a row restored by the stale list.
+   let nextListHeld=false;
+   await page.route(listRequest,async route=>{
+    nextListHeld=true;
+    await nextListGate;
+    await route.continue();
+   },{times:1});
+   const staleResponse=page.waitForResponse(response=>listRequest(new URL(response.url())));
+   releaseStaleList();
+   assert.equal((await staleResponse).status(),200);
+   await expect.poll(()=>nextListHeld,{timeout:12_000}).toBe(true);
+   await expect(reportRow).toHaveCount(0);
   }finally{await db.query('UPDATE expense_reports SET owner_id=$1 WHERE id=$2',[companyMember,draft.id]);}
- }finally{await denialContext.close();}
+  releaseNextList();
+  await page.getByRole('link',{name:'Back to reports',exact:true}).click();
+  await expect(page).toHaveURL(origin+'/claims');
+  await expect(reportRow).toBeVisible({timeout:12_000});
+  await reportRow.click();
+  await expect(reportHeading).toBeVisible();
+  await expect(page.getByLabel('Report title',{exact:true})).toBeVisible();
+ }finally{
+  releaseStaleList();
+  releaseNextList();
+  await denialContext.close();
+ }
 
  const companyContext=await employeeBrowser();
  try{
@@ -183,7 +253,7 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
   await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
   await expect(page.getByLabel('Add a comment',{exact:true})).toHaveCount(0);
  }finally{await sessionContext.close();}
- console.info('PASS: open-report feedback, timed-out detail and retry, save after navigation, and independent 401/403/404 recovery.');
+ console.info('PASS: open-report feedback through polling and failed saves, request-policy errors, stale-list eviction and restored access, timed-out detail and retry, save after navigation, and independent 401/403/404 recovery.');
 }
 async function main(){
  const image=process.env.NEANDER_TEMPLATE_IMAGE,database=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL,password=process.env.DEMO_PASSWORD;

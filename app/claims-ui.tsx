@@ -25,9 +25,10 @@ type Listing={reports:Report[];categories:Named[];costCenters:Named[];company:{c
 const reportStateLabel:Record<string,string>={draft:'Draft',submitted:'Submitted',manager_review:'Manager review',finance_review:'Finance review',changes_requested:'Changes requested',approved:'Approved',exported:'Exported',archived:'Archived'};
 function reportState(state:string){return reportStateLabel[state]??state.replaceAll('_',' ').replace(/\b\w/g,(letter)=>letter.toUpperCase());}
 type Denial = 401 | 403 | 404;
-type CompanyScope = {id:string; denial?:401|403; hiddenReports:Set<string>};
+type CompanyScope = {id:string; denial?:401|403; listRevision:number};
 type ReportScope = {company:CompanyScope; id:string|null; denial?:Denial; reading?:Promise<void>};
 type ReportView = {scope:ReportScope; detail?:Detail; error?:string; denial?:Denial; needsRefresh?:boolean};
+type ReportFeedback = {scope:ReportScope; text:string} | {company:CompanyScope; id:string; text:string};
 const readTimeout=8_000;
 const reportPath=(id:string)=>'/claims?'+new URLSearchParams({id});
 const signInPath=(id:string)=>'/sign-in?'+new URLSearchParams({next:reportPath(id)});
@@ -102,8 +103,8 @@ export function ClaimsScreen(){
  const [reportView,setReportView]=useState<ReportView>();
  const [listView,setListView]=useState<{scope:CompanyScope;data?:Listing;error?:string}>();
  const [companyDenial,setCompanyDenial]=useState<{scope:CompanyScope;status:401|403}>();
- const [feedback,setFeedback]=useState<{scope:ReportScope;text:string}>();
- const company=useMemo<CompanyScope>(()=>({id:state.selected,hiddenReports:new Set()}),[state.selected]);
+ const [feedback,setFeedback]=useState<ReportFeedback>();
+ const company=useMemo<CompanyScope>(()=>({id:state.selected,listRevision:0}),[state.selected]);
  const scope=useMemo<ReportScope>(()=>({company,id:selected}),[company,selected]);
  const role=state.companies.find(c=>c.company_id===company.id)?.role;
  const query=new URLSearchParams({page:String(page),size:'25'});
@@ -132,8 +133,9 @@ export function ClaimsScreen(){
    setListView({scope:target.company});
    return true;
   }
-  if((status===403||status===404)&&target.id&&(source==='detail'||access==='report')){
-   target.company.hiddenReports.add(target.id);
+  if(target.id&&((status===403&&access==='report')||(status===404&&(source==='detail'||access==='report')))){
+   // A list started before this denial can still contain the report.
+   target.company.listRevision++;
    setListView(view=>view?.scope===target.company&&view.data
     ?{...view,data:{...view.data,reports:view.data.reports.filter(report=>report.id!==target.id)}}:view);
    if(current.id===target.id){
@@ -157,7 +159,6 @@ export function ClaimsScreen(){
    try{
     const detail=await api<Detail>(target.company.id,'?id='+encodeURIComponent(id));
     if(active.current!==target||target.denial||target.company.denial)return;
-    target.company.hiddenReports.delete(id);
     setReportView({scope:target,detail});
    }catch(error){
     if(active.current!==target||target.denial||target.company.denial||denyAccess(target,error,'detail'))return;
@@ -171,12 +172,13 @@ export function ClaimsScreen(){
  const refreshList=useCallback(async()=>{
   if(!company.id||company.denial||activeList.current!==listRequest||listRequest.pending)return;
   listRequest.pending=true;
+  const revision=company.listRevision;
   try{
    const data=await api<Listing>(company.id,'?'+listRequest.query);
-   if(activeList.current!==listRequest||company.denial)return;
-   setListView({scope:company,data:{...data,reports:data.reports.filter(report=>!company.hiddenReports.has(report.id))}});
+   if(activeList.current!==listRequest||company.denial||company.listRevision!==revision)return;
+   setListView({scope:company,data});
   }catch(error){
-   if(active.current?.company!==company||company.denial)return;
+   if(active.current?.company!==company||company.denial||company.listRevision!==revision)return;
    if(denyAccess(active.current,error,'list')||activeList.current!==listRequest)return;
    setListView(view=>({...(view?.scope===company?view:{scope:company}),error:'Could not refresh reports. '+actionError(error)}));
   }finally{listRequest.pending=false;}
@@ -231,7 +233,7 @@ export function ClaimsScreen(){
   try{
    const result=await api<{id:string}>(company.id,'',body);
    if(active.current===scope&&!company.denial){
-    setMessage('Saved.');
+    setFeedback({company,id:result.id,text:'Saved.'});
     router.replace(reportPath(result.id));
     void refreshList();
    }
@@ -277,6 +279,9 @@ export function ClaimsScreen(){
  }
  async function importRequest(action:'preview'|'apply'){if(!state.selected)return;const key=importKey||crypto.randomUUID();setImportKey(key);setBusy(true);try{const response=await fetch('/api/import',{method:'POST',headers:{'Content-Type':'application/json','x-claim-company':state.selected,'Idempotency-Key':key},body:JSON.stringify({action,type:importType,csv:importCsv})}),result=await response.json();if(!response.ok)throw new Error(result.error);setImportPreview(result);setMessage(action==='apply'?'Import applied safely.':'Preview ready. Review every row before applying.');if(action==='apply')await refresh();}catch(e){setMessage((e as Error).message);}finally{setBusy(false);}}
  const current=detail?.report.id===selected&&listing&&role?detail:null;
+ const reportMessage=feedback&&('scope' in feedback
+  ?feedback.scope===scope
+  :feedback.company===company&&feedback.id===current?.report.id)?feedback.text:'';
  const submitDisabled=reportBusy||Boolean(current?.totalIncomplete)||Boolean(current?.exceptions.some(x=>x.severity==='block'&&!x.decision));
  const submitReason=reportBusy?'Please wait for the current save to finish.':current?.totalIncomplete?'Complete the missing amount or exchange rate before submitting.':current?.exceptions.some(x=>x.severity==='block'&&!x.decision)?'An authorized reviewer must record a reason for each blocking exception before submitting.':'';
  const recentExports=createdExports?.companyId===state.selected?createdExports?.batches??[]:[];
@@ -289,7 +294,7 @@ export function ClaimsScreen(){
   {view.denial===404?'This report is missing or you no longer have access to it.':'You no longer have access to this report.'}{' '}
   <Link href="/claims">Back to reports</Link>
  </div>}
- {!view?.denial&&feedback?.scope===scope&&<Notice message={feedback.text}/>}
+ {!view?.denial&&<Notice message={reportMessage}/>}
  {view?.error&&<div className="claim-card"><Notice message={view.error}/><button type="button" onClick={()=>void refresh()}>Retry</button></div>}
  {current&&listing&&<section className="claim-stack" key={current.report.id}><header><h2>{current.report.title}</h2><p>{reportState(current.report.state)} · Version {current.report.version} · Total {decimalAmount(current.totalMinor,current.report.currency)} {current.report.currency}{current.totalIncomplete?' (incomplete: one or more lines needs an amount or rate)':''}</p>{current.canStartReview&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'start_review',revision:current.report.revision})}>Start manager review</button>}<p className="claim-muted">Submitted versions freeze the lines, receipt references, rates and policy used for review. Export batches are retained for re-download and do not mark a report as paid.</p>{current.report.state==='changes_requested'&&current.isOwner&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'revise'})}>Open requested changes</button>}{current.canDecide&&<div className="claim-links"><Button type="button" disabled={reportBusy} onClick={()=>void save({action:'decide',revision:current.report.revision,stage:current.report.state==='manager_review'?'manager':'finance',decision:'approved'})}>Approve</Button><RequestChanges disabled={reportBusy} submit={reason=>save({action:'decide',revision:current.report.revision,stage:current.report.state==='manager_review'?'manager':'finance',decision:'changes_requested',reason})}/></div>}{!current.canEdit&&current.isOwner&&['submitted','manager_review','finance_review','changes_requested'].includes(current.report.state)&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'withdraw'})}>Withdraw for a new revision</button>}{current.canCorrect&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'correct'})}>Start authorized correction</button>}{current.canArchive&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'archive'})}>Archive exported report</button>}{current.canRestore&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'restore'})}>Restore archived report</button>}{current.canExport&&<button type="button" disabled={busy||current.report.state!=='approved'} onClick={()=>void createFinanceBatch()}>Create finance export batch</button>}{exportBatches.length>0&&<section className="claim-export-batches" aria-label="Created finance export batches"><h3>Finance export batches</h3>{exportBatches.map(batch=><div key={batch.id}><p>Batch {batch.version}{batch.totalMinor&&batch.currency?' · '+decimalAmount(batch.totalMinor,batch.currency)+' '+batch.currency:''}</p><div className="claim-links"><button type="button" onClick={()=>void downloadBatch(batch,'csv')}>Download CSV</button><button type="button" onClick={()=>void downloadBatch(batch,'pdf')}>Download PDF</button></div></div>)}</section>}{['admin','finance'].includes(String(state.companies.find(c=>c.company_id===state.selected)?.role))&&current.approvals.filter(a=>a.decision==='pending'&&!a.active).map(a=><button type="button" key={a.id} disabled={reportBusy} onClick={()=>void reassignApproval(a.id)}>Reassign inactive {a.stage} reviewer</button>)}</header>{current.approvals.some(approval=>approval.decision!=='pending')&&<section className="claim-card"><h3>Review history</h3><ul className="claim-records">{current.approvals.filter(approval=>approval.decision!=='pending').map(approval=><li key={approval.id}><span>{reportState(approval.stage)} · {reportState(approval.decision)}{approval.reason&&<small>{approval.reason}</small>}</span></li>)}</ul></section>}{['admin','finance'].includes(String(state.companies.find(c=>c.company_id===state.selected)?.role))&&<form className="claim-form-grid" onSubmit={e=>{e.preventDefault();void save({action:'dueDate',dueDate:new FormData(e.currentTarget).get('dueDate')||null});}}><Field name="dueDate" label="Review due date" type="date" value={current.report.due_date?.slice(0,10)||''}/><button disabled={reportBusy}>Save due date</button></form>}<section className="claim-card"><h3>Comments</h3>{current.comments.map(comment=><div key={comment.id}><p><strong>{comment.author}</strong> · {new Date(comment.created_at).toLocaleString()}{comment.removed_at?' · removed':comment.edited?' · edited':''}<br/>{comment.removed_at?'This comment was removed.':comment.body}</p>{!comment.removed_at&&comment.canManage&&<div className="claim-links"><button type="button" disabled={reportBusy} onClick={()=>{const body=window.prompt('Edit comment',comment.body??'');if(body!==null&&body.trim())void save({action:'edit_comment',commentId:comment.id,body});}}>Edit comment</button><button type="button" disabled={reportBusy} onClick={()=>{if(window.confirm('Remove this comment?'))void save({action:'remove_comment',commentId:comment.id});}}>Remove comment</button></div>}</div>)}<form className="claim-stack" onSubmit={e=>{e.preventDefault();const input=e.currentTarget.elements.namedItem('body') as HTMLTextAreaElement;const body=input.value;void save({action:'comment',body}).then(saved=>{if(saved&&input.value===body)input.value='';});}}><label className="claim-field">Add a comment<textarea name="body" maxLength={4000} required rows={3}/></label><button disabled={reportBusy}>Post comment</button></form></section>{current.canEdit&&<ReportTitle title={current.report.title} disabled={reportBusy} save={save}/>}{current.lines.map((line,index)=><article className="claim-card" key={line.id}><h3>Expense {index+1} · {line.merchant||'Incomplete merchant'}</h3>{current.canEdit&&<button type="button" disabled={reportBusy} onClick={()=>void save({action:'remove_line',lineId:line.id})}>Remove expense</button>}{current.canEdit?<LineForm key={line.id+current.report.version} line={line} report={current.report} categories={listing.categories} centers={listing.costCenters} save={save} busy={reportBusy} storageKey={`claim-line:${state.selected}:${current.report.id}:${line.id}`}/>:<p>{line.expense_date?.slice(0,10)} · {line.purpose} · {line.original_amount} {line.original_currency} · {line.billable?'Billable':'Not billable'} · {line.notes}</p>}<p>Stored conversion: {line.company_minor===null?'Incomplete':decimalAmount(line.company_minor,line.company_currency)+' '+line.company_currency} · Rate {line.rate||'missing'} · {line.rate_date?.slice(0,10)||'same currency'} · {line.rounding}</p>{current.exceptions.filter(x=>x.lineId===line.id).map(x=><div className="claim-exception" key={x.type}><strong>{x.severity==='block'?'Needs review':'Possible duplicate'}</strong><p>{x.message}</p>{x.decision?<p>Reviewed with reason: {x.decision.reason}</p>:current.canOverride&&x.overridable?<form onSubmit={e=>{e.preventDefault();void save({action:'override',lineId:line.id,type:x.type,evidence:x.evidence,reason:new FormData(e.currentTarget).get('reason')});}} className="claim-stack"><Field name="reason" label="Review reason"/><button disabled={reportBusy}>Record review reason</button></form>:<p>{x.overridable?'An authorized manager or finance reviewer can record a reason.':'Complete the missing fields.'}</p>}</div>)}<h4>Receipts</h4>{current.canEdit&&<form onSubmit={e=>void upload(e,line.id)} className="claim-stack"><label className="claim-field">Take a photo<input name="file" type="file" accept="image/jpeg,image/png" capture="environment" required/></label><label className="claim-field">Date format<select name="locale" defaultValue="en-GB"><option value="en-GB">Day / month / year</option><option value="en-US">Month / day / year</option><option value="it-IT">Italian</option><option value="de-DE">German</option></select></label><button disabled={reportBusy}>Take and upload photo</button></form>}{current.receipts.filter(r=>r.line_id===line.id).map(r=><section className="claim-receipt" key={r.id}><p><strong>{r.filename}</strong> · {r.size} bytes · OCR {r.status} (attempt {r.attempts}/3)</p><p className="claim-hash">SHA256 {r.sha256}</p><button type="button" disabled={reportBusy} onClick={()=>void receiptAction(r)}>Download original</button>{r.last_error&&<p>{r.last_error} Manual entry is always available.</p>}{r.result&&<dl>{['merchant','date','amount','currency'].map(field=>{const candidate=r.result?.[field];return <div key={field}><dt>{field}</dt><dd>{candidate?.value||'Not recognized'} · {candidate?.confidence||0}% · {candidate?.state||'failed'}{candidate?.source&&<small> — {candidate.source}</small>}{current.canEdit&&candidate?.value&&candidate.state!=='failed'&&<button type="button" disabled={reportBusy} onClick={()=>void applyOcr(line.id,r.id,field)}>Use {field}</button>}</dd></div>;})}</dl>}<p>Use a suggestion to fill an empty field. Your existing entries stay unchanged.</p>{current.canEdit&&['failed','uncertain'].includes(r.status)&&r.attempts<3&&<button type="button" disabled={reportBusy} onClick={()=>void receiptAction(r,true)}>Retry local extraction</button>}</section>)}{current.canEdit&&<form onSubmit={e=>void upload(e,line.id)} className="claim-stack"><label className="claim-field">Choose a receipt (JPEG, PNG or PDF; max 10 MB)<input name="file" type="file" accept="image/jpeg,image/png,application/pdf" required/></label><label className="claim-field">Date format<select name="locale" defaultValue="en-GB"><option value="en-GB">Day / month / year</option><option value="en-US">Month / day / year</option><option value="it-IT">Italian</option><option value="de-DE">German</option></select></label><button type="submit" className="claim-primary" disabled={reportBusy}>Upload receipt</button>{busy&&<p className="claim-action-reason">Receipt upload is in progress.</p>}</form>}</article>)}{current.canEdit&&<div className="claim-links"><button type="button" className="claim-primary" disabled={submitDisabled} aria-describedby={submitDisabled?'submit-disabled-reason':undefined} onClick={()=>void save({action:'submit'})}>Submit for approval</button>{submitDisabled&&<p id="submit-disabled-reason" className="claim-action-reason">{submitReason}</p>}</div>}{current.canEdit&&<section className="claim-card"><h3>Add an expense</h3><LineForm key={'new'+current.report.version} report={current.report} categories={listing.categories} centers={listing.costCenters} save={save} busy={reportBusy} storageKey={`claim-line:${state.selected}:${current.report.id}:new`}/></section>}</section>}</>}</>}</Frame>;
 }
