@@ -452,10 +452,23 @@ export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=tra
   for(const table of tables){const condition=table==='delivery_attempts'?"job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)":'company_id=$1';const count=Number((await c.query(`SELECT count(*)::int AS n FROM "${table}" WHERE ${condition}`,[companyId])).rows[0].n);if(count!==restoredCounts[table])throw new HttpError(409,`Restored ${table} row count does not match the backup.`);}
   const check=(await c.query('SELECT COALESCE(sum(company_minor),0)::text AS total FROM expense_lines WHERE company_id=$1',[companyId])).rows[0];if(check.total!==sourceTotal)throw new HttpError(409,'Restored report totals do not match the backup.');
   for(const row of data.receipts){const restored=(await c.query('SELECT original,sha256,size FROM receipts WHERE company_id=$1 AND id=$2',[companyId,m.receipts.get(String(row.id))])).rows[0],bytes=Buffer.from(restored.original);if(digestBytes(bytes)!==restored.sha256||bytes.length!==Number(restored.size))throw new HttpError(409,'Restored receipt SHA256 verification failed.');}
-  const restorerMembership=(await c.query("SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2 AND active AND role='admin' ORDER BY id LIMIT 1",[companyId,a.user_id])).rows[0];
-  const restoredActor={...a,company_id:companyId,id:String(restorerMembership.id),role:'admin' as const};
   const currentIds=new Set((Array.isArray(backup.currentDecisionIds)?backup.currentDecisionIds as string[]:[]).map(id=>m.expense_exception_decisions.get(String(id))).filter((id):id is string=>Boolean(id)));
-  for(const report of await c.query('SELECT * FROM expense_reports WHERE company_id=$1',[companyId]).then(r=>r.rows))await refreshExceptionEvidenceForDecisions(c,restoredActor,report,currentIds);
+  if(currentIds.size){
+   checkDeadline?.();
+   const {rows:[restorerMembership]}=await c.query<{id:string}>("SELECT id FROM memberships WHERE company_id=$1 AND user_id=$2 AND active AND role='admin' ORDER BY id LIMIT 1",[companyId,a.user_id]);
+   const restoredActor={...a,company_id:companyId,id:restorerMembership.id,role:'admin' as const};
+   const {rows:decidedReports}=await c.query<{id:string;owner_id:string;decision_ids:string[]}>(`
+    SELECT report.id,report.owner_id,array_agg(decision.id) AS decision_ids
+    FROM expense_exception_decisions decision
+    JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id AND line.removed_at IS NULL
+    JOIN expense_reports report ON report.company_id=line.company_id AND report.id=line.report_id
+    WHERE decision.company_id=$1 AND decision.id=ANY($2::uuid[])
+    GROUP BY report.id,report.owner_id`,[companyId,[...currentIds]]);
+   for(const report of decidedReports){
+    checkDeadline?.();
+    await refreshExceptionEvidenceForDecisions(c,restoredActor,report,report.decision_ids);
+   }
+  }
   await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,'recovery.restored',companyId]);
   await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),companyId,a.user_id,'recovery.restored.from',String(backup.companyId)]);
  });

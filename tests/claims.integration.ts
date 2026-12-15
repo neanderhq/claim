@@ -1074,7 +1074,7 @@ test('three 9.9 MB receipts are backed up once each and restore under the size l
  }
 });
 
-test('the company receipt allowance includes retained originals and concurrent uploads', async () => {
+test('the company receipt allowance includes retained originals and concurrent uploads', async context => {
  const who = 'foreignAdmin';
  const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).png().toBuffer();
  const hash = createHash('sha256').update(bytes).digest('hex');
@@ -1110,6 +1110,24 @@ test('the company receipt allowance includes retained originals and concurrent u
  const recipientCurrency=(await view(recipientReport,recipient)).report.currency;
  const recipientLine=(await add(recipientReport,{...fields,categoryId:evidenceCategory,currency:recipientCurrency,amount:'2.00'},recipient)).lines[0].id;
  const line = first.lines[0].id;
+ const pdf = await PDFDocument.create();
+ pdf.addPage();
+ const pdfBytes = Buffer.from(await pdf.save());
+ const loadPdf = PDFDocument.load.bind(PDFDocument);
+ const bothDecoding = Promise.withResolvers<void>(), finishDecoding = Promise.withResolvers<void>();
+ let holdDecodes = false, held = 0;
+ const decode = context.mock.method(PDFDocument,'load',async (...args:Parameters<typeof PDFDocument.load>)=>{
+   if (holdDecodes && held < 2) {
+     if (++held === 2) bothDecoding.resolve();
+     await finishDecoding.promise;
+   }
+   return loadPdf(...args);
+ });
+ const uploadPdf = (id:string,lineId:string,uploader:string,headers:Record<string,string>={}) =>
+   uploadBytes(id,lineId,pdfBytes,'application/pdf','admission.pdf',uploader,headers);
+ const stale = await result(await uploadPdf(report,line,who,{'x-claim-version':String(first.report.version-1)}),409);
+ assert.equal(stale.error,'Report changed. Reload before saving.');
+ assert.equal(decode.mock.callCount(),0);
  const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
    SELECT count(*)::int AS receipts, coalesce(sum(octet_length(original)),0)::int AS bytes,
           (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
@@ -1128,17 +1146,18 @@ test('the company receipt allowance includes retained originals and concurrent u
   try {
    const before = await usage();
    assert.ok(before.receipts < 1_000);
-   const denied = await result(await uploadBytes(report,line,bytes,'image/png','limit-check.png',who),413);
+   const denied = await result(await uploadPdf(report,line,who),413);
    assert.equal(denied.error, target === 'member'
      ? 'You have reached your receipt storage limit.'
      : `This ${target} has reached its receipt storage limit.`);
    assert.deepEqual(await usage(),before);
+   assert.equal(decode.mock.callCount(),0);
   } finally {
    await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,ids]);
   }
  };
  await fixtureLimit(Array.from({length:10},()=>({line,size:bytes.length})),'expense');
- await fixtureLimit(Array.from({length:3},()=>({line,size:10_000_000})),'expense');
+ await fixtureLimit([10_000_000,10_000_000,9_999_999].map(size=>({line,size})),'expense');
 
  const companyLines = [retainedLine];
  for(let index=0;index<3;index++) {
@@ -1162,8 +1181,9 @@ test('the company receipt allowance includes retained originals and concurrent u
    RETURNING id
  `, [second,evidenceLine,bytes.length,hash,bytes,people[recipient].userId]);
  try {
-   const denied = await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','member-limit.png',recipient),413);
+   const denied = await result(await uploadPdf(recipientReport,recipientLine,recipient),413);
    assert.equal(denied.error,'You have reached your receipt storage limit.');
+   assert.equal(decode.mock.callCount(),0);
    // The previously submitted original still counts, and a different member can attach a receipt.
    assert.deepEqual(await revision(),frozen);
    const {rows:[quota]}=await query<{count:number}>(
@@ -1190,18 +1210,30 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.ok(uploaderCounts.every(({count})=>count<499));
  const recipientRaceReport=await create(recipient);
  const recipientRaceLine=(await add(recipientRaceReport,{...fields,currency:recipientCurrency},recipient)).lines[0].id;
- const uploads = await Promise.all([
-  uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'first.png', who),
-  uploadBytes(recipientRaceReport, recipientRaceLine, bytes, 'image/png', 'second.png', recipient),
- ]);
+ // Both requests pass preflight while there is room for only one original.
+ holdDecodes = true;
+ const pending = [uploadPdf(report,line,who),uploadPdf(recipientRaceReport,recipientRaceLine,recipient)];
+ try {
+  await Promise.race([bothDecoding.promise,...pending.map(async response=>
+    assert.fail(`Upload returned ${(await response).status} before both decodes started`))]);
+  const busy = await result(await uploadPdf(recipientReport,recipientLine,recipient),503);
+  assert.equal(busy.error,'Receipt processing is busy. Try again shortly.');
+  assert.equal(decode.mock.callCount(),2);
+  assert.deepEqual(await usage(),before);
+ } finally {
+  finishDecoding.resolve();
+  await Promise.allSettled(pending);
+ }
+ const uploads = await Promise.all(pending);
  assert.deepEqual(uploads.map(response => response.status).sort(), [201, 413]);
  const blockedUpload = uploads.find(response=>response.status===413)!;
  assert.equal((await blockedUpload.json()).error,'This company has reached its receipt storage limit.');
- const full = { receipts: 1000, bytes: before.bytes + bytes.length, jobs: before.jobs + 1 };
+ const full = { receipts: 1000, bytes: before.bytes + pdfBytes.length, jobs: before.jobs + 1 };
  assert.deepEqual(await usage(), full);
  await result(await uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'next.png', who), 413);
  assert.deepEqual(await usage(), full);
- await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','blocked.png',recipient),413);
+ await result(await uploadPdf(recipientReport,recipientLine,recipient),413);
+ assert.equal(decode.mock.callCount(),2);
  const reclaimedAction={action:'reclaimDraftReceipts',confirm:true};
  assert.equal((await settingsPOST(request('/api/settings',recipient,reclaimedAction))).status,403);
  assert.equal((await settingsPOST(request('/api/settings',who,{action:'reclaimDraftReceipts'}))).status,400);
@@ -1407,12 +1439,20 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  let metadataFetches=0,statements=0;
  const byteFetches:number[]=[];
  const evidencePageSizes:number[]=[];
+ const restoreEvidenceReports:string[]=[];
+ let restoring=false;
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
   if(args.length)return Reflect.apply(realConnect,undefined,args);
   return realConnect().then(client=>{
    const query=client.query.bind(client);
    const release=client.release.bind(client);
    const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
+    if(restoring){
+     if(typeof text==='string'&&text.startsWith('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL')){
+      restoreEvidenceReports.push((args[0] as string[])[1]);
+     }
+     return Reflect.apply(query,undefined,[text,...args]);
+    }
     if(typeof text==='string'&&text.endsWith('FROM backup_rows'))metadataFetches++;
     statements++;
     await delay(12);
@@ -1431,7 +1471,6 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
   });
  });
  const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
- connect.mock.restore();
  assert.ok(metadataFetches>0&&metadataFetches<300,`expected bounded metadata fetches, saw ${metadataFetches}`);
  assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
  assert.ok(byteFetches.length>1&&byteFetches.length<60);
@@ -1439,10 +1478,15 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
  assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
  assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
- assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);
+ restoring=true;
+ const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;
+ connect.mock.restore();
+ assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
  const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
    JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
    WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);
+ assert.deepEqual(restoreEvidenceReports,[restoredDecision.report_id]);
  const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
  assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
  console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
