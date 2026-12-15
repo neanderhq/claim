@@ -25,7 +25,7 @@ type Listing={reports:Report[];categories:Named[];costCenters:Named[];company:{c
 const reportStateLabel:Record<string,string>={draft:'Draft',submitted:'Submitted',manager_review:'Manager review',finance_review:'Finance review',changes_requested:'Changes requested',approved:'Approved',exported:'Exported',archived:'Archived'};
 function reportState(state:string){return reportStateLabel[state]??state.replaceAll('_',' ').replace(/\b\w/g,(letter)=>letter.toUpperCase());}
 type Denial = 401 | 403 | 404;
-type CompanyScope = {id:string; denial?:401|403; listRevision:number};
+type CompanyScope = {id:string; denial?:401|403; accessRevision:number; listRevision:number};
 type ReportScope = {company:CompanyScope; id:string|null; denial?:Denial; reading?:Promise<void>};
 type ReportView = {scope:ReportScope; detail?:Detail; error?:string; denial?:Denial; needsRefresh?:boolean};
 type ReportFeedback = {scope:ReportScope; text:string} | {company:CompanyScope; id:string; text:string};
@@ -104,7 +104,7 @@ export function ClaimsScreen(){
  const [listView,setListView]=useState<{scope:CompanyScope;data?:Listing;error?:string}>();
  const [companyDenial,setCompanyDenial]=useState<{scope:CompanyScope;status:401|403}>();
  const [feedback,setFeedback]=useState<ReportFeedback>();
- const company=useMemo<CompanyScope>(()=>({id:state.selected,listRevision:0}),[state.selected]);
+ const company=useMemo<CompanyScope>(()=>({id:state.selected,accessRevision:0,listRevision:0}),[state.selected]);
  const scope=useMemo<ReportScope>(()=>({company,id:selected}),[company,selected]);
  const role=state.companies.find(c=>c.company_id===company.id)?.role;
  const query=new URLSearchParams({page:String(page),size:'25'});
@@ -127,9 +127,12 @@ export function ClaimsScreen(){
   const current=active.current;
   if(current?.company!==target.company)return false;
   if(status===401||(status===403&&access==='company')){
+   if(target.company.denial===status)return true;
    target.company.denial=status;
+   // Responses from before the denial must stay stale after recovery.
+   target.company.accessRevision++;
    setCompanyDenial({scope:target.company,status});
-   setReportView({scope:current,denial:status});
+   setReportView({scope:current});
    setListView({scope:target.company});
    return true;
   }
@@ -147,42 +150,68 @@ export function ClaimsScreen(){
   return false;
  },[]);
 
+ const restoreCompanyAccess=useCallback((company:CompanyScope)=>{
+  company.accessRevision++;
+  company.denial=undefined;
+  setCompanyDenial(undefined);
+ },[]);
+
  const refreshReport=useCallback(async(target:ReportScope,afterWrite=false)=>{
   // A read started before commit can still confirm denial. Wait for it, then
   // fetch the committed version before allowing another versioned action.
   if(afterWrite&&target.reading)await target.reading;
-  if(active.current!==target||!target.id||target.denial||target.company.denial)return;
+  const company=target.company;
+  const recovering=company.denial===403;
+  if(active.current!==target||!target.id||company.denial===401||(!recovering&&target.denial))return;
   if(target.reading)return target.reading;
-  if(afterWrite)setReportView(view=>({...(view?.scope===target?view:{scope:target}),needsRefresh:true}));
+  if(afterWrite&&!recovering)setReportView(view=>({...(view?.scope===target?view:{scope:target}),needsRefresh:true}));
+  const revision=company.accessRevision;
+  const isCurrent=()=>active.current===target&&company.accessRevision===revision;
   const id=target.id;
   target.reading=(async()=>{
    try{
-    const detail=await api<Detail>(target.company.id,'?id='+encodeURIComponent(id));
-    if(active.current!==target||target.denial||target.company.denial)return;
+    const detail=await api<Detail>(company.id,'?id='+encodeURIComponent(id));
+    if(!isCurrent()||(!recovering&&target.denial))return;
+    if(recovering){
+     target.denial=undefined;
+     restoreCompanyAccess(company);
+    }
     setReportView({scope:target,detail});
    }catch(error){
-    if(active.current!==target||target.denial||target.company.denial||denyAccess(target,error,'detail'))return;
+    if(!isCurrent()||(!recovering&&target.denial))return;
+    // A scoped report denial is returned after the server checks membership.
+    if(recovering&&error instanceof ClaimError&&error.access==='report'&&(error.status===403||error.status===404)){
+     restoreCompanyAccess(company);
+    }
+    if(denyAccess(target,error,'detail')||recovering)return;
     const message=error instanceof ClaimError?error.message:'Check your connection and try again.';
     setReportView(view=>({...(view?.scope===target?view:{scope:target}),error:'Could not refresh this report. '+message}));
    }finally{target.reading=undefined;}
   })();
   return target.reading;
- },[denyAccess]);
+ },[denyAccess,restoreCompanyAccess]);
 
  const refreshList=useCallback(async()=>{
-  if(!company.id||company.denial||activeList.current!==listRequest||listRequest.pending)return;
+  const target=active.current;
+  if(!company.id||target?.company!==company||activeList.current!==listRequest||listRequest.pending)return;
+  const recovering=company.denial===403;
+  // When a report is selected, its detail read rechecks company access.
+  if(company.denial===401||(recovering&&target.id))return;
   listRequest.pending=true;
   const revision=company.listRevision;
+  const accessRevision=company.accessRevision;
+  const isCurrent=()=>active.current?.company===company&&company.accessRevision===accessRevision&&company.listRevision===revision;
   try{
    const data=await api<Listing>(company.id,'?'+listRequest.query);
-   if(activeList.current!==listRequest||company.denial||company.listRevision!==revision)return;
+   if(!isCurrent()||activeList.current!==listRequest||(recovering&&active.current!==target))return;
+   if(recovering)restoreCompanyAccess(company);
    setListView({scope:company,data});
   }catch(error){
-   if(active.current?.company!==company||company.denial||company.listRevision!==revision)return;
-   if(denyAccess(active.current,error,'list')||activeList.current!==listRequest)return;
+   if(!isCurrent())return;
+   if(denyAccess(target,error,'list')||recovering||activeList.current!==listRequest)return;
    setListView(view=>({...(view?.scope===company?view:{scope:company}),error:'Could not refresh reports. '+actionError(error)}));
   }finally{listRequest.pending=false;}
- },[company,listRequest,denyAccess]);
+ },[company,listRequest,denyAccess,restoreCompanyAccess]);
 
  useEffect(()=>{
   void Promise.resolve().then(refreshList);
@@ -206,10 +235,12 @@ export function ClaimsScreen(){
 
  async function reportAction(work:()=>Promise<void>,success?:string){
   if(reportBusy||active.current!==scope||!detail||scope.denial||company.denial)return false;
+  const revision=company.accessRevision;
   setBusy(true);
   setFeedback({scope,text:''});
   try{
    await work();
+   if(company.accessRevision!==revision)return true;
    const open=active.current;
    if(success&&open?.company.id===company.id&&open.id===scope.id&&!open.denial&&!open.company.denial){
     setFeedback({scope:open,text:success});
@@ -218,7 +249,7 @@ export function ClaimsScreen(){
    if(success&&active.current?.company===company)void refreshList();
    return true;
   }catch(error){
-   if(!company.denial&&!denyAccess(scope,error,'action')&&!scope.denial&&active.current===scope){
+   if(company.accessRevision===revision&&!denyAccess(scope,error,'action')&&!scope.denial&&active.current===scope){
     setFeedback({scope,text:actionError(error)});
    }
    return false;
@@ -229,17 +260,18 @@ export function ClaimsScreen(){
    return reportAction(async()=>{await api(company.id,'',{reportId:detail?.report.id,version:detail?.report.version,...body});},'Saved.');
   }
   if(!company.id||company.denial||busy)return false;
+  const revision=company.accessRevision;
   setBusy(true);setMessage('');
   try{
    const result=await api<{id:string}>(company.id,'',body);
-   if(active.current===scope&&!company.denial){
+   if(active.current===scope&&company.accessRevision===revision){
     setFeedback({company,id:result.id,text:'Saved.'});
     router.replace(reportPath(result.id));
     void refreshList();
    }
    return true;
   }catch(error){
-   if(!company.denial&&!denyAccess(scope,error,'action')&&active.current===scope)setMessage(actionError(error));
+   if(company.accessRevision===revision&&!denyAccess(scope,error,'action')&&active.current===scope)setMessage(actionError(error));
    return false;
   }finally{setBusy(false);}
  }
@@ -264,6 +296,7 @@ export function ClaimsScreen(){
  async function applyOcr(lineId:string,receiptId:string,field:string){await save({action:'apply_ocr',lineId,receiptId,fields:[field]});}
  async function reassignApproval(approvalId:string){const approverId=window.prompt('Enter the active reviewer membership ID:');if(approverId?.trim())await save({action:'reassign',approvalId,approverId:approverId.trim()});}
  async function receiptAction(receipt:Receipt,retry=false){
+  const revision=company.accessRevision;
   await reportAction(async()=>{
    const response=await fetch(`/api/receipts/${receipt.id}${retry?'/ocr?run=now':''}`,{
     method:retry?'POST':'GET',headers:{'x-claim-company':company.id,...(retry?{'Content-Type':'application/json'}:{})},
@@ -272,7 +305,7 @@ export function ClaimsScreen(){
    await requireSuccess(response);
    if(retry)return;
    const bytes=await response.blob();
-   if(active.current!==scope||scope.denial||company.denial)return;
+   if(active.current!==scope||scope.denial||company.accessRevision!==revision)return;
    const url=URL.createObjectURL(bytes),a=document.createElement('a');
    a.href=url;a.download=receipt.filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   },retry?'Extraction status updated.':undefined);
@@ -288,7 +321,7 @@ export function ClaimsScreen(){
  const batchById=new Map((current?.financeExports??[]).map(batch=>[batch.id,batch]));
  for(const batch of recentExports)batchById.set(batch.id,batch);
  const exportBatches=[...batchById.values()].sort((left,right)=>right.version-left.version);
- return <Frame><p className="claim-eyebrow">EXPENSE REPORTS</p><h1>Your expenses, with the evidence</h1><p className="claim-muted">Save drafts, attach original receipts and check local extraction. Amounts use exact half-even rounding; rates and converted values are stored with each line.</p><Notice message={state.message||(authorized?message:'')}/>{!state.loaded?<p>Loading your workspace…</p>:!state.user?<p><Link href="/sign-in">Sign in</Link> to open reports.</p>:!state.selected?<p><Link href="/setup">Set up a company</Link> first.</p>:<><CompanyPicker {...state} choose={value=>{state.choose(value);if(selected)router.replace('/claims');setMessage('');setPage(0);setStatusFilter('');setCategoryFilter('');setQueueMine(null);setDateFrom('');setDateTo('');setSearch('');setSearchInput('');}}/>{!authorized?<div className="claim-card" role="status">{companyDenial?.status===401?<>Your session has ended. <Link href={selected?signInPath(selected):'/sign-in'}>Sign in again</Link></>:<>You no longer have access to this company. Choose another company or ask an administrator for access.</>}</div>:<>{listView?.scope===company&&listView.error&&<Notice message={listView.error}/>}
+ return <Frame><p className="claim-eyebrow">EXPENSE REPORTS</p><h1>Your expenses, with the evidence</h1><p className="claim-muted">Save drafts, attach original receipts and check local extraction. Amounts use exact half-even rounding; rates and converted values are stored with each line.</p><Notice message={state.message||(authorized?message:'')}/>{!state.loaded?<p>Loading your workspace…</p>:!state.user?<p><Link href="/sign-in">Sign in</Link> to open reports.</p>:!state.selected?<p><Link href="/setup">Set up a company</Link> first.</p>:<><CompanyPicker {...state} choose={value=>{state.choose(value);if(selected)router.replace('/claims');setMessage('');setPage(0);setStatusFilter('');setCategoryFilter('');setQueueMine(null);setDateFrom('');setDateTo('');setSearch('');setSearchInput('');}}/>{!authorized?<div className="claim-card" role="status">{companyDenial?.status===401?<>Your session has ended. <Link href={selected?signInPath(selected):'/sign-in'}>Sign in again</Link></>:<>You no longer have access to this company. This page checks for restored access. You can also choose another company or ask an administrator for access.</>}</div>:<>{listView?.scope===company&&listView.error&&<Notice message={listView.error}/>}
  {state.companies.find(c=>c.company_id===state.selected)?.role==='admin'&&<Link href="/recovery">Company backup and restore →</Link>}<details className="claim-card claim-collapsible"><summary>CSV import</summary><p>Preview row errors and duplicate warnings first. Applying the same file with the same key is safe to retry.</p><label className="claim-field">Import type<select value={importType} onChange={e=>{setImportType(e.target.value);setImportPreview(null);setImportKey('');}}><option value="expenses">Expenses</option><option value="categories">Categories</option><option value="employees">Employees</option></select></label><label className="claim-field">CSV file<input type="file" accept=".csv,text/csv" onChange={async e=>{const file=e.target.files?.[0];if(file){setImportCsv(await file.text());setImportPreview(null);setImportKey('');}}}/></label><textarea aria-label="CSV contents" value={importCsv} onChange={e=>{setImportCsv(e.target.value);setImportPreview(null);setImportKey('');}} rows={5} placeholder="Paste CSV contents"/><div className="claim-links"><button type="button" disabled={busy||!importCsv} onClick={()=>void importRequest('preview')}>Preview import</button><button type="button" disabled={busy||!importPreview||(importPreview.errorCount??0)>0||importPreview.applied} onClick={()=>void importRequest('apply')}>Apply preview</button></div>{importPreview?.rows?.map(row=><p key={row.row}>Row {row.row}: {row.errors.join(' ')} {row.duplicates.join(' ')}</p>)}</details><details className="claim-card claim-collapsible" open={!selected}><summary>Reports and filters</summary><div className="claim-form-grid"><label className="claim-field">Search reports<input value={searchInput} onChange={e=>setSearchInput(e.target.value)} placeholder="Title, merchant or employee"/></label><button type="button" onClick={()=>{setSearch(searchInput.trim());setPage(0);}}>Search</button><label className="claim-field">Status<select value={statusFilter} onChange={e=>{setStatusFilter(e.target.value);setPage(0);}}><option value="">All statuses</option>{['draft','submitted','manager_review','finance_review','changes_requested','approved','exported','archived'].map(x=><option key={x} value={x}>{reportState(x)}</option>)}</select></label><label className="claim-field">Category<select value={categoryFilter} onChange={e=>{setCategoryFilter(e.target.value);setPage(0);}}><option value="">All categories</option>{listing?.categories.map(category=><option key={category.id} value={category.id}>{category.name}</option>)}</select></label><label className="claim-field">From date<input type="date" value={dateFrom} onChange={e=>{setDateFrom(e.target.value);setPage(0);}}/></label><label className="claim-field">To date<input type="date" value={dateTo} onChange={e=>{setDateTo(e.target.value);setPage(0);}}/></label><label className="claim-field claim-check"><input type="checkbox" checked={queueMine??(['manager','finance'].includes(String(state.companies.find(c=>c.company_id===state.selected)?.role)))} onChange={e=>{setQueueMine(e.target.checked);setPage(0);}}/>Waiting for me ({listing?.waitingForMeCount??0})</label></div><p>Permitted status totals: {listing?.statusTotals.map(t=>`${t.state.replaceAll('_',' ')} ${t.count} · ${decimalAmount(t.total_minor,t.currency)} ${t.currency}${t.incomplete?' · incomplete':''}`).join(' · ')}</p><p>{listing?.count??0} matching reports</p><form onSubmit={e=>{e.preventDefault();void save({action:'create',title:new FormData(e.currentTarget).get('title')});}} className="claim-form-grid"><Field name="title" label="New report title" maxLength={160}/><button className="claim-primary" disabled={busy}>Create draft</button></form><ul className="claim-report-list">{listing?.reports.map(r=><li key={r.id}><button type="button" onClick={()=>router.replace(reportPath(r.id))} aria-pressed={selected===r.id}>{r.title}</button><span>{reportState(r.state)} · {decimalAmount(r.total_minor||'0',r.currency)} {r.currency}</span></li>)}</ul>{listing?.reports.length===0&&<p>No reports on this page.</p>}<div className="claim-links"><button type="button" disabled={page===0} onClick={()=>setPage(p=>p-1)}>Previous</button><span>Page {page+1}</span><button type="button" disabled={!listing||page+1>=listing.pages} onClick={()=>setPage(p=>p+1)}>Next</button></div></details>
  {view?.denial&&<div className="claim-card" role="status">
   {view.denial===404?'This report is missing or you no longer have access to it.':'You no longer have access to this report.'}{' '}

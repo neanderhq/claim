@@ -65,7 +65,7 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
   await page.route(createdDetail,route=>route.fulfill({status:403,json:{error:policyMessage}}),{times:1});
   await expect(refreshError).toBeVisible({timeout:12_000});
   await expect(heading(createdTitle)).toBeVisible();
-  await expect(page.getByRole('button',{name:createdTitle,exact:true})).toHaveCount(1);
+  await expect(page.locator('.claim-report-list').getByRole('button',{name:createdTitle,exact:true,includeHidden:true})).toHaveCount(1);
   await expect(title).toHaveValue(unsavedTitle);
   assertDetail(await page.waitForResponse(response=>createdDetail(new URL(response.url()))));
   await expect(refreshError).toHaveCount(0);
@@ -207,32 +207,63 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
  }
 
  const companyContext=await employeeBrowser();
+ let releaseRecovery;
+ const recoveryGate=new Promise(resolve=>{releaseRecovery=resolve;});
  try{
   const page=await companyContext.newPage();
+  const title=page.getByLabel('Report title',{exact:true});
+  const comment=page.getByLabel('Add a comment',{exact:true});
+  const reportHeading=page.getByRole('heading',{name:draft.title,exact:true});
+  const companyDenied=page.getByText(/You no longer have access to this company/);
   await page.goto(open(draft));
-  await expect(page.getByLabel('Report title',{exact:true})).toBeVisible();
+  await expect(title).toBeVisible();
+  const documentStart=await page.evaluate(()=>performance.timeOrigin);
   let releaseWrite;
   const writeGate=new Promise(resolve=>{releaseWrite=resolve;});
   await page.route(mutation,async route=>{await writeGate;await route.continue();},{times:1});
   try{
-   await page.getByLabel('Add a comment',{exact:true}).fill('Denied fixture');
+   await comment.fill('Denied fixture');
    await Promise.all([
     page.waitForRequest(request=>request.method()==='POST'&&mutation(new URL(request.url()))),
     page.getByRole('button',{name:'Post comment',exact:true}).click(),
    ]);
    await db.query('UPDATE memberships SET active=false WHERE id=$1',[companyMember]);
+   let recoveryHeld=false;
    try{
-    await expect(page.getByText(/You no longer have access to this company/)).toBeVisible({timeout:12_000});
-    await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
+    await expect(companyDenied).toBeVisible({timeout:12_000});
+    await expect(title).toHaveCount(0);
+    await expect(comment).toHaveCount(0);
+    await expect(reportHeading).toHaveCount(0);
     await expect(page.getByText('Create draft',{exact:true})).toHaveCount(0);
     const denied=page.waitForResponse(response=>response.request().method()==='POST'&&mutation(new URL(response.url())));
     releaseWrite();
     const response=await denied;
     assert.equal(response.status(),403);
     assert.equal((await response.json()).access,'company');
+
+    // Keep the first recovery read behind a gate while the membership returns.
+    await page.route(detailRequest,async route=>{
+     recoveryHeld=true;
+     await recoveryGate;
+     await route.continue();
+    },{times:1});
+    await expect.poll(()=>recoveryHeld,{timeout:12_000}).toBe(true);
    }finally{await db.query('UPDATE memberships SET active=true WHERE id=$1',[companyMember]);}
+   await expect(companyDenied).toBeVisible();
+   await expect(reportHeading).toHaveCount(0);
+   await expect(title).toHaveCount(0);
+   await expect(comment).toHaveCount(0);
+   const restored=page.waitForResponse(response=>detailRequest(new URL(response.url())));
+   releaseRecovery();
+   assert.equal((await restored).status(),200);
+   await expect(companyDenied).toHaveCount(0);
+   await expect(reportHeading).toBeVisible({timeout:12_000});
+   await expect(title).toBeVisible();
+   await expect(comment).toBeVisible();
+   await expect(page).toHaveURL(open(draft));
+   assert.equal(await page.evaluate(()=>performance.timeOrigin),documentStart,'company recovery keeps the same document');
   }finally{releaseWrite();}
- }finally{await companyContext.close();}
+ }finally{releaseRecovery();await companyContext.close();}
 
  const actionDenied=await admin.post('/api/claims',{data:{action:'title',reportId:draft.id,title:'Denied fixture'}});
  assert.equal(actionDenied.status(),403);
@@ -253,7 +284,7 @@ async function verifyOpenReport(browser,origin,employee,admin,db){
   await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
   await expect(page.getByLabel('Add a comment',{exact:true})).toHaveCount(0);
  }finally{await sessionContext.close();}
- console.info('PASS: open-report feedback through polling and failed saves, request-policy errors, stale-list eviction and restored access, timed-out detail and retry, save after navigation, and independent 401/403/404 recovery.');
+ console.info('PASS: open-report feedback through polling and failed saves, request-policy errors, stale-list eviction, in-page company recovery, timed-out detail and retry, save after navigation, and independent 401/403/404 recovery.');
 }
 async function main(){
  const image=process.env.NEANDER_TEMPLATE_IMAGE,database=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL,password=process.env.DEMO_PASSWORD;
