@@ -15,7 +15,8 @@ export function restoreDraft(elements:DraftElements,values:Record<string,unknown
 }
 
 export async function saveThenClear(save:(values:Record<string,unknown>)=>Promise<boolean>,storage:DraftStorage,key:string){
+  const submitted=storage.getItem(key);
   const values=readLineDraft(storage,key);if(!values)return false;
   if(!await save(values))return false;
-  try{clearLineDraft(storage,key);}catch{/* A saved report stays saved if storage cleanup is unavailable. */}return true;
+  try{if(storage.getItem(key)===submitted)clearLineDraft(storage,key);}catch{/* A saved report stays saved if storage cleanup is unavailable. */}return true;
 }

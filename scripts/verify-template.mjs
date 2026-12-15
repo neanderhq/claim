@@ -19,6 +19,172 @@ import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort } from './test-server.mjs';
 const exec=promisify(execFile);
 async function json(response,status=200){assert.equal(response.status(),status,await response.text());return status>=400?undefined:response.json();}
+
+async function verifyOpenReport(browser,origin,employee,admin,db){
+ const [draft,,other]=reports;
+ const companyMember=people[draft.owner].memberId;
+ const open=(report)=>origin+'/claims?id='+report.id;
+ const detailRequest=(url)=>url.origin===origin&&url.pathname==='/api/claims'&&url.searchParams.get('id')===draft.id;
+ const mutation=(url)=>url.origin===origin&&url.pathname==='/api/claims'&&!url.search;
+ const employeeState=await employee.storageState();
+ const employeeBrowser=()=>browser.newContext({ignoreHTTPSErrors:true,storageState:employeeState});
+ const context=await employeeBrowser();
+ try{
+  const page=await context.newPage();
+  const title=page.getByLabel('Report title',{exact:true});
+  const rename=page.getByRole('button',{name:'Rename report',exact:true});
+  const comment=page.getByLabel('Add a comment',{exact:true});
+  const heading=(name)=>page.getByRole('heading',{name,exact:true});
+  const choose=async(name)=>{
+   const filters=page.locator('details').filter({has:page.getByText('Reports and filters',{exact:true})});
+   if(!await filters.evaluate(element=>element.open))await filters.locator('summary').click();
+   await filters.getByRole('button',{name,exact:true}).click();
+  };
+  const assertDetail=(response)=>assert.equal(response.status(),200,'browser GET /api/claims detail');
+  await page.goto(open(draft));
+  await expect(heading(draft.title)).toBeVisible();
+  const firstTitle='Client workshop after save';
+  await title.fill(firstTitle);
+  await rename.click();
+  await expect(heading(firstTitle)).toBeVisible();
+  const nextPoll=await page.waitForResponse(response=>detailRequest(new URL(response.url()))&&response.request().method()==='GET');
+  assertDetail(nextPoll);
+  await expect(page.getByText('Saved.',{exact:true})).toBeVisible();
+
+  await title.fill('Unsaved title through retry');
+  await comment.fill('Unsaved comment through retry');
+  const abortRead=route=>route.abort('timedout');
+  await page.route(detailRequest,abortRead);
+  await expect(page.getByText(/Could not refresh this report/)).toBeVisible({timeout:12_000});
+  await expect(heading(firstTitle)).toBeVisible();
+  await expect(title).toHaveValue('Unsaved title through retry');
+  await expect(comment).toHaveValue('Unsaved comment through retry');
+  await page.unroute(detailRequest,abortRead);
+  const retryResponse=page.waitForResponse(response=>detailRequest(new URL(response.url())));
+  await page.getByRole('button',{name:'Retry',exact:true}).click();
+  assertDetail(await retryResponse);
+  await expect(page.getByText(/Could not refresh this report/)).toHaveCount(0);
+  await expect(title).toHaveValue('Unsaved title through retry');
+  await expect(comment).toHaveValue('Unsaved comment through retry');
+  await expect(page.getByText('Saved.',{exact:true})).toBeVisible();
+
+  // Delay the browser's original write so the return read sees the old version.
+  let releaseWrite;
+  const writeGate=new Promise(resolve=>{releaseWrite=resolve;});
+  const holdWrite=async route=>{await writeGate;await route.continue();};
+  const committedTitle='Client workshop after returning';
+  await page.route(mutation,holdWrite,{times:1});
+  try{
+   await title.fill(committedTitle);
+   await Promise.all([page.waitForRequest(request=>request.method()==='POST'&&mutation(new URL(request.url()))),rename.click()]);
+   await choose(other.title);
+   await expect(heading(other.title)).toBeVisible();
+   await choose(firstTitle);
+   await expect(heading(firstTitle)).toBeVisible();
+   await expect(rename).toBeDisabled();
+  }finally{releaseWrite();}
+  await expect(heading(committedTitle)).toBeVisible();
+  await expect(rename).toBeEnabled();
+  await expect(page.getByText('Saved.',{exact:true})).toBeVisible();
+  await title.fill(draft.title);
+  await rename.click();
+  await expect(heading(draft.title)).toBeVisible();
+
+  // An action-specific 400 stays visible through a real, successful detail poll.
+  await title.fill(' ');
+  await rename.click();
+  await expect(page.getByText(/Report title is required/)).toBeVisible();
+  assertDetail(await page.waitForResponse(response=>detailRequest(new URL(response.url()))));
+  await expect(page.getByText(/Report title is required/)).toBeVisible();
+
+  // Deliver a late denial from the old report after the replacement is open.
+  let releaseRead,readHeld=false;
+  const readGate=new Promise(resolve=>{releaseRead=resolve;});
+  await page.route(detailRequest,async route=>{
+   readHeld=true;
+   await readGate;
+   await route.fulfill({status:404,json:{error:'Report not found.',access:'report'}});
+  },{times:1});
+  try{
+   await expect.poll(()=>readHeld,{timeout:12_000}).toBe(true);
+   await choose(other.title);
+   await expect(heading(other.title)).toBeVisible();
+   const late=page.waitForResponse(response=>detailRequest(new URL(response.url())));
+   releaseRead();
+   assert.equal((await late).status(),404);
+   assertDetail(await page.waitForResponse(response=>new URL(response.url()).searchParams.get('id')===other.id));
+   await expect(heading(other.title)).toBeVisible();
+   await expect(page.getByText(/This report is missing/)).toHaveCount(0);
+  }finally{releaseRead();}
+ }finally{await context.close();}
+
+ const denialContext=await employeeBrowser();
+ try{
+  const page=await denialContext.newPage();
+  await page.goto(open(draft));
+  await expect(page.getByRole('heading',{name:draft.title,exact:true})).toBeVisible();
+  await db.query('UPDATE expense_reports SET owner_id=$1 WHERE id=$2',[people[4].memberId,draft.id]);
+  try{
+   const denied=await employee.post('/api/claims',{data:{action:'comment',reportId:draft.id,body:'Denied fixture'}});
+   assert.equal(denied.status(),404);
+   assert.equal((await denied.json()).access,'report');
+   await expect(page.getByText(/This report is missing/)).toBeVisible({timeout:12_000});
+   await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
+   await expect(page.getByLabel('Add a comment',{exact:true})).toHaveCount(0);
+   await expect(page.getByRole('heading',{name:draft.title,exact:true})).toHaveCount(0);
+   await expect(page.locator('.claim-report-list button').filter({hasText:draft.title})).toHaveCount(0);
+  }finally{await db.query('UPDATE expense_reports SET owner_id=$1 WHERE id=$2',[companyMember,draft.id]);}
+ }finally{await denialContext.close();}
+
+ const companyContext=await employeeBrowser();
+ try{
+  const page=await companyContext.newPage();
+  await page.goto(open(draft));
+  await expect(page.getByLabel('Report title',{exact:true})).toBeVisible();
+  let releaseWrite;
+  const writeGate=new Promise(resolve=>{releaseWrite=resolve;});
+  await page.route(mutation,async route=>{await writeGate;await route.continue();},{times:1});
+  try{
+   await page.getByLabel('Add a comment',{exact:true}).fill('Denied fixture');
+   await Promise.all([
+    page.waitForRequest(request=>request.method()==='POST'&&mutation(new URL(request.url()))),
+    page.getByRole('button',{name:'Post comment',exact:true}).click(),
+   ]);
+   await db.query('UPDATE memberships SET active=false WHERE id=$1',[companyMember]);
+   try{
+    await expect(page.getByText(/You no longer have access to this company/)).toBeVisible({timeout:12_000});
+    await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
+    await expect(page.getByText('Create draft',{exact:true})).toHaveCount(0);
+    const denied=page.waitForResponse(response=>response.request().method()==='POST'&&mutation(new URL(response.url())));
+    releaseWrite();
+    const response=await denied;
+    assert.equal(response.status(),403);
+    assert.equal((await response.json()).access,'company');
+   }finally{await db.query('UPDATE memberships SET active=true WHERE id=$1',[companyMember]);}
+  }finally{releaseWrite();}
+ }finally{await companyContext.close();}
+
+ const actionDenied=await admin.post('/api/claims',{data:{action:'title',reportId:draft.id,title:'Denied fixture'}});
+ assert.equal(actionDenied.status(),403);
+ assert.equal((await actionDenied.json()).access,undefined);
+
+ const sessionContext=await employeeBrowser();
+ try{
+  const page=await sessionContext.newPage();
+  await page.goto(open(draft));
+  await page.getByLabel('Report title',{exact:true}).fill('Unsaved when session ends');
+  await page.getByLabel('Add a comment',{exact:true}).fill('Unsaved when session ends');
+  await sessionContext.clearCookies();
+  const signIn=page.getByRole('link',{name:'Sign in again',exact:true});
+  await expect(signIn).toBeVisible({timeout:12_000});
+  const destination=new URL(await signIn.getAttribute('href'),origin);
+  assert.equal(destination.pathname,'/sign-in');
+  assert.equal(destination.searchParams.get('next'),'/claims?id='+draft.id);
+  await expect(page.getByLabel('Report title',{exact:true})).toHaveCount(0);
+  await expect(page.getByLabel('Add a comment',{exact:true})).toHaveCount(0);
+ }finally{await sessionContext.close();}
+ console.info('PASS: open-report feedback, timed-out detail and retry, save after navigation, and independent 401/403/404 recovery.');
+}
 async function main(){
  const image=process.env.NEANDER_TEMPLATE_IMAGE,database=process.env.NEANDER_TEMPLATE_TEST_DATABASE_URL,password=process.env.DEMO_PASSWORD;
  const capture=process.env.CLAIM_CAPTURE_DIRECTORY,localCapture=Boolean(capture&&process.env.CLAIM_CAPTURE_STANDALONE==='1');
@@ -96,7 +262,7 @@ async function main(){
   await page.goto(origin+'/claims?id='+reports[0].id);await page.getByRole('heading',{name:reports[0].title,exact:true}).waitFor();await page.getByRole('button',{name:'Download original',exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:reports[0].title,exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
   await page.goto(origin+'/claims?id='+reports[3].id);await page.getByRole('heading',{name:reports[3].title,exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:reports[3].title,exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','review.png'),animations:'disabled'});}
   await page.goto(origin+'/settings');await page.getByRole('heading',{name:'People & permissions',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:'People & permissions',exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
-  await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();await browser.close();browser=undefined;
+  await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();await verifyOpenReport(browser,origin,employee,admin,db);await browser.close();browser=undefined;
   const batch=await json(await finance.post('/api/export',{data:{}}));assert.equal(batch.reportCount,1);for(const format of ['csv','pdf']){const exported=await finance.get(`/api/export?id=${batch.id}&format=${format}`);assert.equal(exported.status(),200);assert.ok((await exported.body()).length>100);}
   const financeBrowser=await chromium.launch();
   try {
