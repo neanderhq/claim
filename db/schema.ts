@@ -19,6 +19,11 @@ export const deliveryJobs = pgTable('delivery_jobs', { id: uuid('id').primaryKey
 export const deliveryAttempts = pgTable('delivery_attempts', { id: uuid('id').primaryKey(), jobId: uuid('job_id').notNull().references(() => deliveryJobs.id), status: text('status').notNull(), detail: text('detail').notNull(), createdAt: time('created_at') });
 export const audit = pgTable('foundation_audit', { id: uuid('id').primaryKey(), companyId: uuid('company_id').notNull().references(() => companies.id), actorId: text('actor_id').notNull().references(() => user.id), action: text('action').notNull(), target: text('target').notNull(), createdAt: time('created_at') });
 export const requestLimits = pgTable('request_limits', { key: text('key').primaryKey(), count: integer('count').notNull(), expiresAt: time('expires_at') });
+export const signupPublisherVerifications = pgTable('signup_publisher_verifications', {
+ configKey: text('config_key').primaryKey(),
+ emailHash: text('email_hash').notNull(),
+ expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+});
 export const backupLeases = pgTable('backup_leases', {
  id: uuid('id').primaryKey(),
  companyId: uuid('company_id').notNull().unique(),

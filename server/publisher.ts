@@ -1,30 +1,40 @@
 import { GoogleAuth } from 'google-auth-library';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { query } from '../db/client';
 import { HttpError, limit } from './http';
 
 const google = new GoogleAuth();
 const unavailable = () => new HttpError(503,'The verified Neander publisher is temporarily unavailable.');
 const requireRuntime = createRequire('/run/secrets/package.json');
 const signupLookupBudget = 'auth:/api/auth/sign-up/email:publisher-lookup';
-let recentSignupPublisher: { config: string; email: string; expiresAt: number } | undefined;
 
 export async function isSignupPublisher(email: string) {
-  const config = JSON.stringify([
+  const configKey = createHash('sha256').update(JSON.stringify([
     process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL,
     process.env.NEANDER_AUTH_CREDENTIAL_MODE,
     process.env.NEANDER_PUBLISHED_RUNTIME_URL,
-  ]);
+    process.env.NEANDER_AUTH_PROJECT_ID,
+    process.env.NEANDER_AUTH_TENANT_ID,
+    process.env.FIREBASE_AUTH_EMULATOR_HOST,
+  ])).digest('hex');
   try {
     await limit(signupLookupBudget, 12);
   } catch (error) {
-    // A recent verified email can still use the reserved mail queue.
-    if (error instanceof HttpError && error.status === 429
-      && recentSignupPublisher?.config === config && recentSignupPublisher.email === email
-      && recentSignupPublisher.expiresAt > performance.now()) return true;
+    if (!(error instanceof HttpError) || error.status !== 429) throw error;
+    // Share recent verification across workers for reserved mail admission.
+    const emailHash = createHash('sha256').update(email).digest('hex');
+    const verification = await query(`SELECT 1 FROM signup_publisher_verifications
+      WHERE config_key=$1 AND email_hash=$2 AND expires_at > now()`, [configKey, emailHash]);
+    if (verification.rowCount) return true;
     throw error;
   }
   const verifiedEmail = await publisherEmail();
-  recentSignupPublisher = { config, email: verifiedEmail, expiresAt: performance.now() + 60_000 };
+  const emailHash = createHash('sha256').update(verifiedEmail).digest('hex');
+  await query(`INSERT INTO signup_publisher_verifications (config_key,email_hash,expires_at)
+    VALUES ($1,$2,now()+interval '1 minute')
+    ON CONFLICT (config_key) DO UPDATE SET email_hash=excluded.email_hash, expires_at=excluded.expires_at`,
+    [configKey, emailHash]);
   return email === verifiedEmail;
 }
 

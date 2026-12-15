@@ -2435,7 +2435,7 @@ test('signup requires a queued email while invitations and password reset record
   assert.ok(await enrollmentToken(email));
 });
 
-test('signup bounds publisher credential and service calls and keeps reserved enrollment available',async context=>{
+test('signup bounds publisher calls and admits a verified publisher from shared storage',async context=>{
   await clearOutbox();
   const publisherURL='https://publisher.example.test/cloud/auth/first-publisher';
   const operator='lookup-budget-publisher@example.test', other='lookup-budget-ordinary@example.test';
@@ -2451,29 +2451,55 @@ test('signup bounds publisher credential and service calls and keeps reserved en
     return Response.json({email:operator});
   });
   const signupBudget='auth:/api/auth/sign-up/email';
-  const buckets=[signupBudget,signupBudget+':publisher-lookup'].map(key=>createHash('sha256').update(key).digest('hex'));
+  const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
+  const buckets=[signupBudget,signupBudget+':publisher-lookup'].map(hash);
+  const configKey=hash(JSON.stringify([
+    publisherURL, undefined, process.env.NEANDER_PUBLISHED_RUNTIME_URL,
+    process.env.NEANDER_AUTH_PROJECT_ID, process.env.NEANDER_AUTH_TENANT_ID,
+    process.env.FIREBASE_AUTH_EMULATOR_HOST,
+  ]));
+  const emailHash=hash(operator);
+  const callCounters=[tokenClient,fetchIdToken,service];
   try {
     process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=publisherURL;
     delete process.env.NEANDER_AUTH_CREDENTIAL_MODE;
     await query(`INSERT INTO request_limits (key,count,expires_at)
-      VALUES ($1,400,now()+interval '1 minute'),($2,11,now()+interval '1 minute')
+      VALUES ($1,400,now()+interval '1 minute'),($2,12,now()+interval '1 minute')
       ON CONFLICT (key) DO UPDATE SET count=excluded.count,expires_at=excluded.expires_at`,buckets);
 
-    // The final permitted lookup resolves the publisher even for a different mailbox.
+    // Seed verification from another worker before this route makes any lookup.
+    await query(`INSERT INTO signup_publisher_verifications (config_key,email_hash,expires_at)
+      VALUES ($1,$2,now()-interval '1 second')`,[configKey,emailHash]);
+    assert.equal((await auth('sign-up/email',{email:operator,callbackURL:'/setup'})).status,429);
+    await query(`UPDATE signup_publisher_verifications SET expires_at=now()+interval '1 minute'
+      WHERE config_key=$1`,[configKey]);
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL='https://different-publisher.example.test/cloud/auth/first-publisher';
+    assert.equal((await auth('sign-up/email',{email:operator,callbackURL:'/setup'})).status,429);
+    process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=publisherURL;
     assert.equal((await auth('sign-up/email',{email:other,callbackURL:'/setup'})).status,429);
-    for (const call of [tokenClient,fetchIdToken,service]) assert.equal(call.mock.callCount(),1);
 
-    assert.equal((await auth('sign-up/email',{email:'another-lookup@example.test',callbackURL:'/setup'})).status,429);
-    assert.equal((await auth('sign-up/email',{email:operator,callbackURL:'/setup'})).status,200);
+    const signup=await auth('sign-up/email',{email:operator,callbackURL:'/setup'});
+    assert.equal(signup.status,200);
+    assert.equal(cookies(signup),'');
     const mail=await queued(operator,'Verify');
     assert.ok((await state('enrollment-setup:'+mail.enrollmentIdentifier)).id);
-    for (const call of [tokenClient,fetchIdToken,service]) assert.equal(call.mock.callCount(),1);
+    for (const call of callCounters) assert.equal(call.mock.callCount(),0);
+
+    await query('DELETE FROM signup_publisher_verifications WHERE config_key=$1',[configKey]);
+    await query(`UPDATE request_limits SET count=11,expires_at=now()+interval '1 minute' WHERE key=$1`,[buckets[1]]);
+    // The final permitted lookup verifies the publisher even for a different mailbox.
+    assert.equal((await auth('sign-up/email',{email:other,callbackURL:'/setup'})).status,429);
+    assert.deepEqual((await query(`SELECT email_hash FROM signup_publisher_verifications
+      WHERE config_key=$1 AND expires_at>now()`,[configKey])).rows,[{email_hash:emailHash}]);
+    assert.equal((await auth('sign-up/email',{email:other,callbackURL:'/setup'})).status,429);
+    for (const call of callCounters) assert.equal(call.mock.callCount(),1);
   } finally {
     if(previousURL===undefined)delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
     else process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL=previousURL;
     if(previousMode===undefined)delete process.env.NEANDER_AUTH_CREDENTIAL_MODE;
     else process.env.NEANDER_AUTH_CREDENTIAL_MODE=previousMode;
     await query('DELETE FROM request_limits WHERE key=ANY($1::text[])',[buckets]);
+    await query('DELETE FROM signup_publisher_verifications WHERE config_key=$1',[configKey]);
     await clearOutbox();
   }
 });
