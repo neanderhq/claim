@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile, type ChildProcess } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -677,6 +678,82 @@ test('failed/uncertain extraction stays editable, scoped retries are bounded and
  await add(reportId,{lineId,merchant:'Manual entry after failed extraction',amount:'22.00'});assert.equal((await view()).lines[0].merchant,'Manual entry after failed extraction');
  const uncertain=extractReceipt([{text:'Corner Shop',words:[{text:'Corner',confidence:60},{text:'Shop',confidence:60}]}]);assert.equal(uncertain.merchant.state,'uncertain');assert.equal(uncertain.amount.state,'failed');
  const empty=extractReceipt([]);assert.ok(['merchant','date','amount','currency'].every(field=>empty[field as keyof typeof empty]&&typeof empty[field as keyof typeof empty]==='object'));
+});
+
+test('an immediate OCR retry waits without spending an attempt when scheduled workers fill both slots',{timeout:20000},async context=>{
+ const id=await create(),line=(await add(id)).lines[0].id;
+ const image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
+ const receiptIds:string[]=[];
+ for(const width of [341,342,343]){
+  const bytes=await sharp(image).resize(width).png().toBuffer();
+  const receipt=await result(await uploadBytes(id,line,bytes,'image/png',`ocr-slot-${width}.png`),201);
+  receiptIds.push(receipt.id);
+ }
+ const retryId=receiptIds[2];
+ // Put the synthetic jobs ahead of any other scheduled fixtures.
+ await query("UPDATE receipt_jobs SET created_at='2000-01-01' WHERE receipt_id=ANY($1::uuid[])",[receiptIds]);
+ await query("UPDATE receipt_jobs SET status='failed',attempts=1 WHERE receipt_id=$1",[retryId]);
+ const job=async(receiptId:string)=>(await query(
+  'SELECT status,attempts,lease_token,next_at<=now() AS ready FROM receipt_jobs WHERE receipt_id=$1',[receiptId],
+ )).rows[0];
+
+ const candidate={state:'ok',value:'synthetic',confidence:100};
+ const extraction={merchant:candidate,date:candidate,amount:candidate,currency:candidate};
+ const workers:ChildProcess[]=[];
+ const realSpawn=childProcess.spawn;
+ const spawn=context.mock.method(childProcess,'spawn',(file:string,args?:readonly string[],options?:unknown)=>{
+  if(file!==process.execPath||!args?.some(arg=>arg==='server/ocr-task.ts'||arg==='scripts/ocr-task.mjs')){
+   return Reflect.apply(realSpawn,childProcess,[file,args,options]);
+  }
+  const worker=realSpawn(process.execPath,['-e',`
+   process.stdin.resume();
+   process.once('message', result => {
+    process.stdout.write(JSON.stringify(result));
+    process.disconnect();
+   });
+  `],{stdio:['pipe','pipe','pipe','ipc']});
+  workers.push(worker);
+  if(workers.length>2)worker.send(extraction);
+  return worker;
+ });
+ syncBuiltinESMExports();
+ const first=runOcrJobs(1);
+ const second=runOcrJobs(1);
+ const settled=Promise.allSettled([first,second]);
+ try{
+  for(let attempt=0;workers.length<2&&attempt<500;attempt++)await delay(10);
+  assert.equal(workers.length,2);
+  for(const receiptId of receiptIds.slice(0,2)){
+   const state=await job(receiptId);
+   assert.equal(state.status,'running');
+   assert.equal(state.attempts,1);
+  }
+
+  const path=`/api/receipts/${retryId}/ocr?run=now`;
+  assert.deepEqual(await result(await retry(request(path,'owner',{}),{params:Promise.resolve({id:retryId})})),
+   {queued:true,processed:false});
+  assert.equal(workers.length,2);
+  assert.deepEqual(await job(retryId),{status:'queued',attempts:1,lease_token:null,ready:true});
+  assert.deepEqual(await runOcrJobs(1),{ocr:0});
+  assert.equal(workers.length,2);
+
+  workers[0].send(extraction);
+  // The job whose worker closed releases its slot before its runner returns.
+  assert.deepEqual(await Promise.race([first,second]),{ocr:1});
+  assert.deepEqual(await runOcrJobs(1),{ocr:1});
+  assert.equal(workers.length,3);
+  const completed=await job(retryId);
+  assert.equal(completed.status,'ok');
+  assert.equal(completed.attempts,2);
+  assert.equal(completed.lease_token,null);
+  workers[1].send(extraction);
+  assert.deepEqual(await Promise.all([first,second]),[{ocr:1},{ocr:1}]);
+ }finally{
+  for(const worker of workers)if(worker.exitCode===null&&worker.signalCode===null)worker.kill('SIGKILL');
+  await settled;
+  spawn.mock.restore();
+  syncBuiltinESMExports();
+ }
 });
 
 test('report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles',async()=>{
