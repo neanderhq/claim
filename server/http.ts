@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { getSession } from './auth';
 import { appOrigin } from './config';
 import { query } from '../db/client';
-export class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
+export class HttpError extends Error { constructor(public status: number, message: string, public access?: 'account' | 'company' | 'report') { super(message); } }
 export class IdentityLockBusy extends HttpError {
   constructor(message:string) { super(409,message); }
 }
@@ -26,7 +26,7 @@ export async function actor(request: Request, roles?: string[]): Promise<Actor> 
   const company = request.headers.get('x-claim-company');
   if (!company || !/^[a-f\d-]{36}$/i.test(company)) throw new HttpError(400, 'Choose a company.');
   const result = await query('SELECT id,company_id,user_id,role FROM memberships WHERE company_id=$1 AND user_id=$2 AND active=true', [company, session.user.id]);
-  if (!result.rowCount) throw new HttpError(403,'You do not have access to this company.');
+  if (!result.rowCount) throw new HttpError(403,'You do not have access to this company.', 'company');
   const member = { ...result.rows[0], email: session.user.email, name: session.user.name } as Actor;
   if (roles && !roles.includes(member.role)) throw new HttpError(403,'Your role does not allow this action.');
   if (request.method !== 'GET') { sameOrigin(request); await limit(`member:${member.id}`); }
@@ -69,7 +69,7 @@ export function uuid(value: unknown) { const id = text(value,'ID'); if (!/^[a-f\
 export async function handle(work: () => Promise<Response>) {
   try { const response = await work(); response.headers.set('Cache-Control','no-store'); return response; }
   catch (error) {
-    if (error instanceof HttpError) return Response.json({ error: error.message }, { status: error.status, headers: { 'Cache-Control':'no-store' } });
+    if (error instanceof HttpError) return Response.json({ error: error.message, access: error.access }, { status: error.status, headers: { 'Cache-Control':'no-store' } });
     const code = (error as { code?: string }).code;
     if (code === '23505') return Response.json({ error:'That record already exists.' }, { status:409 });
     return Response.json({ error: 'Claim could not complete this request. Check the service configuration and try again.' }, { status:503 });
