@@ -26,7 +26,7 @@ import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 import { parseCsv } from '../lib/csv';
-import { sealRequest, unseal } from '../server/email';
+import { seal, sealRequest, unseal } from '../server/email';
 import { transaction } from '../server/transaction';
 import { seedSyntheticCompany } from '../scripts/seed-synthetic';
 const origin='http://127.0.0.1:3000';
@@ -950,25 +950,31 @@ test('comment notices coalesce, expire and stay within each company budget', asy
   await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,people[source].userId,role]);
  }
  const comment=(reportId:string,body:string,who='noticeAdmin')=>mutate({action:'comment',reportId,body},who,201);
- const notices=(companyId:string,reportId:string)=>query<{id:string;status:string;provider_id:string|null;managed_request:string|null}>(`
-   SELECT j.id,j.status,j.provider_id,j.managed_request FROM delivery_jobs j
+ const notices=(companyId:string,reportId:string)=>query<{id:string;status:string;payload:string;managed_request:string|null}>(`
+   SELECT j.id,j.status,j.payload,j.managed_request FROM delivery_jobs j
    JOIN report_comments cm ON cm.company_id=j.company_id AND cm.id::text=split_part(j.event_key,':',2)
    WHERE j.company_id=$1 AND cm.report_id=$2 AND j.event_key LIKE 'report-comment:%'
  `,[companyId,reportId]);
  const retryNotice=(id:string)=>settingsPOST(request('/api/settings','noticeAdmin',{action:'retryDelivery',id}));
  const report=await create('noticeOwner');
  const first=await comment(report,'Initial note');
- await comment(report,'Follow-up note');
- const last=await comment(report,'Another follow-up');
- assert.equal((await view(report,'noticeOwner')).comments.length,3);
  const {rows:[original]}=await notices(tenant,report);
  assert.ok(original);
- assert.equal((await notices(tenant,report)).rows.length,1);
+ for(let index=0;index<12;index++) await comment(report,`Pending note ${index}`);
+ assert.deepEqual((await notices(tenant,report)).rows,[original]);
+ assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1',[original.id])).rowCount,12);
+ const managedRequest=sealRequest(JSON.stringify({to:[unseal(original.payload).to]}));
+ await query("UPDATE delivery_jobs SET status='retry',managed_phase='prepared',managed_request=$2,attempts=1 WHERE id=$1",[original.id,managedRequest]);
+ await comment(report,'Follow-up note');
+ const last=await comment(report,'Another follow-up');
+ const saved=(await view(report,'noticeOwner')).comments as {id:string}[];
+ assert.equal(saved.length,15);
+ assert.deepEqual((await notices(tenant,report)).rows,[{...original,status:'retry',managed_request:managedRequest}]);
 
- for(const {commentId} of [first,last]){
-  await mutate({action:'remove_comment',reportId:report,commentId,
-    version:(await view(report,'noticeOwner')).report.version},'noticeAdmin');
- }
+ // Leave only the comment covered after the throttle visible.
+ const coveredBeforeThrottle=saved.filter(({id})=>id!==last.commentId).map(({id})=>id);
+ assert.ok(coveredBeforeThrottle.includes(first.commentId));
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=ANY($1::uuid[])',[coveredBeforeThrottle]);
  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[original.id]);
  await runJobs(undefined,1,'company');
  assert.equal((await notices(tenant,report)).rows[0].status,'qa_blocked');
@@ -993,7 +999,6 @@ test('comment notices coalesce, expire and stay within each company budget', asy
  const {rows:[failed]}=await notices(tenant,failedReport);
  assert.ok(failed);
  await query("UPDATE delivery_jobs SET status='failed' WHERE id=$1",[failed.id]);
- const managedRequest=sealRequest(JSON.stringify({to:['fixture@example.test']}));
  const fillers=await query<{id:string}>(`
    INSERT INTO delivery_jobs(id,company_id,event_key,payload,status,managed_phase,managed_request,next_at,provider_id)
    SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@example.test',
@@ -1038,6 +1043,30 @@ test('comment notices coalesce, expire and stay within each company budget', asy
  await comment(dailyReport,'Saved after the daily limit');
  assert.equal((await view(dailyReport,'noticeOwner')).comments.length,1);
  assert.equal((await notices(tenant,dailyReport)).rows.length,0);
+
+ const legacyReport=await create('noticeOwner');
+ const legacyIds=[randomUUID(),randomUUID(),randomUUID()];
+ const {to,subject,text}=unseal(original.payload);
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+   SELECT id,$2,$3,$4,'Legacy note' FROM unnest($1::uuid[]) AS comments(id)`,[legacyIds,tenant,legacyReport,people.noticeAdmin.id]);
+ const legacy=(await query<{id:string}>(`INSERT INTO delivery_jobs
+   (id,company_id,event_key,payload,status,managed_phase,managed_request,next_at)
+   SELECT gen_random_uuid(),$1,'report-comment:'||anchor||':'||$2,$3,status,phase,body,due
+   FROM (VALUES ($4::text,'pending',NULL,NULL,'-infinity'::timestamptz),
+     ($5,'pending',NULL,NULL,now()),($6,'queued','receipted',$7,'infinity')) AS jobs(anchor,status,phase,body,due)
+   RETURNING id`,[tenant,to,seal({to,subject,text}),...legacyIds,managedRequest])).rows;
+ const migration=await readFile(new URL('../drizzle/0016_comment_notice_coverage.sql',import.meta.url),'utf8');
+ const [lock,,coalesce]=migration.split('--> statement-breakpoint');
+ await transaction(async client=>{
+  await client.query(lock);
+  await client.query(coalesce);
+ });
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[legacyIds[0]]);
+ await runJobs(undefined,1,'company');
+ const afterLegacy=(await notices(tenant,legacyReport)).rows.filter(job=>legacy.some(row=>row.id===job.id));
+ assert.equal(afterLegacy.length,3);
+ assert.deepEqual(afterLegacy.map(job=>job.status).sort(),['cancelled','qa_blocked','queued']);
+ assert.equal(afterLegacy.find(job=>job.status==='queued')?.managed_request,managedRequest);
 });
 
 test('removed comments and withdrawn reports cancel unsent notices for recipients who still have access', async () => {

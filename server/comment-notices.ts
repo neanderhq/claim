@@ -18,15 +18,16 @@ export async function commentNoticeCapacity(client: PoolClient, companyId: strin
 }
 
 export async function pendingCommentNotices(client: PoolClient, companyId: string, reportId: string, excludeId: string|null=null) {
-  const {rows} = await client.query<{id:string; email:string; payload:string; unclaimed:boolean}>(`
-    SELECT j.id, lower(substring(j.event_key from '^report-comment:[^:]+:(.+)$')) AS email, j.payload,
-      (j.status IN ('pending','retry','not_configured','disabled') AND j.managed_request IS NULL) AS unclaimed
+  const {rows} = await client.query<{id:string; email:string; unsent:boolean}>(`
+    SELECT j.id, lower(substring(j.event_key from '^report-comment:[^:]+:(.+)$')) AS email,
+      (j.status IN ('pending','retry','not_configured','disabled') AND j.provider_id IS NULL
+        AND COALESCE(j.managed_phase='prepared',j.attempts=0)) AS unsent
     FROM delivery_jobs j
     JOIN report_comments anchor ON anchor.company_id=j.company_id AND anchor.id::text=split_part(j.event_key,':',2)
     WHERE j.company_id=$1 AND anchor.report_id=$2 AND j.event_key LIKE 'report-comment:%'
       AND j.${recentCommentNotice} AND ${outstandingCommentNotice}
       AND j.id IS DISTINCT FROM $3::uuid
-    ORDER BY unclaimed DESC,j.created_at,j.id FOR UPDATE OF j
+    ORDER BY unsent DESC,j.created_at,j.id FOR UPDATE OF j
   `,[companyId,reportId,excludeId]);
   const pending = new Map<string,(typeof rows)[number]>();
   for (const row of rows) if (!pending.has(row.email)) pending.set(row.email,row);

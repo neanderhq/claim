@@ -42,6 +42,14 @@ const legacyFirstRevisionAt = (queuedAt: string) => `r.revision=1 AND EXISTS (
   WHERE revision.company_id=r.company_id AND revision.report_id=r.id
     AND revision.revision=1 AND revision.created_at<=${queuedAt}
 )`;
+const hasCoveredComment = (jobId:string, anchorIds:string) => `(
+  EXISTS (SELECT 1 FROM report_comments comment WHERE comment.id=ANY(${anchorIds})
+    AND comment.company_id=r.company_id AND comment.report_id=r.id AND comment.removed_at IS NULL)
+  OR EXISTS (SELECT 1 FROM comment_notice_coverage coverage
+    JOIN report_comments comment ON comment.id=coverage.comment_id
+    WHERE coverage.job_id=${jobId} AND comment.company_id=r.company_id
+      AND comment.report_id=r.id AND comment.removed_at IS NULL)
+)`;
 
 export { emailConfigured };
 export function emailKindForEvent(message: Message, eventKey: string) {
@@ -162,17 +170,14 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
           AND (r.revision=$10::integer OR ($10::integer IS NULL AND ${legacyFirstRevisionAt('$13')}))
           AND ($10::integer IS NOT NULL OR $11=$12||r.title)
         ))
-        AND ($8::uuid[] IS NULL OR EXISTS (
-          SELECT 1 FROM report_comments comment WHERE comment.company_id=r.company_id
-            AND comment.report_id=r.id AND comment.id=ANY($8) AND comment.removed_at IS NULL
-        ))
+        AND ($8::uuid[] IS NULL OR ${hasCoveredComment('$14','$8')})
         AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
     `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,
       reportComment?[reportComment[1],...(message.report.coveredCommentIds??[])]:null,
-      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at_exact])).rowCount);
+      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at_exact,job.id])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
   if (legacyApproval) {
@@ -213,10 +218,11 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
       JOIN expense_reports r ON r.company_id=comment.company_id AND r.id=comment.report_id
       JOIN memberships m ON m.company_id=comment.company_id
       JOIN auth_user u ON u.id=m.user_id
-      WHERE comment.company_id=$1 AND comment.id=$2 AND comment.removed_at IS NULL
+      WHERE comment.company_id=$1 AND comment.id=$2
+        AND ${hasCoveredComment('$4','ARRAY[$2::uuid]')}
         AND m.active AND lower(u.email)=lower($3)
         AND ${reportVisibility('m.id','m.role')}
-    `,[job.company_id,commentId,message.to])).rowCount);
+    `,[job.company_id,commentId,message.to,job.id])).rowCount);
   }
   if (!job.event_key.startsWith('invitation:')) {
     // Old report jobs lack a trustworthy recipient binding.

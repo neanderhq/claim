@@ -5,7 +5,7 @@ import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
 import { inspectReceipt, receiptBody } from './receipts';
-import { queueEmail, seal, unseal } from './email';
+import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 import { commentNoticeCapacity, pendingCommentNotices } from './comment-notices';
@@ -238,22 +238,15 @@ export async function mutateReport(request:Request){
       let remaining=fresh;
       for(const recipient of recipients){
         const existing=pending.get(recipient.email.toLowerCase());
-        if(!existing && remaining===0) continue;
-        const message={
-          report:{id:String(report.id),recipientId:recipient.id,coveredCommentIds:[commentId]},
-          to:recipient.email, subject:`Comment on ${report.title} · Claim`,
-          text:`There is a new comment on the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
-        };
-        if(!existing){
-          await queueEmail(message,`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
+        if(existing){
+          if(existing.unsent) await c.query('INSERT INTO comment_notice_coverage(job_id,comment_id) VALUES($1,$2)',[existing.id,commentId]);
+        }else if(remaining>0){
+          await queueEmail({
+            report:{id:String(report.id),recipientId:recipient.id},
+            to:recipient.email, subject:`Comment on ${report.title} · Claim`,
+            text:`There is a new comment on the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+          },`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
           remaining--;
-        }else if(existing.unclaimed){
-          // The worker owns claimed jobs and keeps the exact bytes reserved for managed delivery.
-          let original;
-          try { original=unseal(existing.payload); }
-          catch { continue; }
-          message.report.coveredCommentIds.push(...(original.report?.coveredCommentIds??[]));
-          await c.query('UPDATE delivery_jobs SET payload=$2 WHERE id=$1',[existing.id,seal({...message,templateOrigin:appOrigin()})]);
         }
       }
       await audit(c,a,'report.comment.created',String(report.id));return Response.json({commentId},{status:201});
