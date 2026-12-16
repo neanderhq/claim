@@ -100,21 +100,28 @@ export async function verifyReportDraftRecovery(page, {
   console.info('PASS: an unclassified policy response keeps the report open. GET /api/claims 403');
 
   const missingReport = 'Report not found or you do not have access to it.';
-  let detailDenied = true;
+  let recoveryPhase = 'denied';
   const failDuringRecovery = async route => {
-    if (detailDenied && ownerDetail(route.request())) {
-      return route.fulfill({ status: 404, json: { error: 'Report not found.', access: 'report' } });
+    if (ownerDetail(route.request())) {
+      if (recoveryPhase === 'denied') {
+        return route.fulfill({ status: 404, json: { error: 'Report not found.', access: 'report' } });
+      }
+      if (recoveryPhase === 'detail-offline') return route.abort('failed');
     }
-    if (!detailDenied && ownerList(route.request())) return route.abort('failed');
+    if (recoveryPhase === 'list-offline' && ownerList(route.request())) return route.abort('failed');
     return route.fallback();
   };
   await page.route(endpoint, failDuringRecovery);
   try {
     await expectPoll(readNotice).toHaveText(missingReport);
     await expectEditorsClosed();
+    recoveryPhase = 'detail-offline';
+    await expectPoll(readNotice).toHaveText('Could not verify report access. Check your connection and try again.');
+    await expectEditorsClosed();
+    console.info('PASS: a failed detail retry after GET /api/claims 404 shows connection feedback and keeps both editors hidden.');
     const detailRecovered = page.waitForResponse(response => ownerDetail(response.request()) && response.ok());
     const listFailed = page.waitForEvent('requestfailed', { predicate: ownerList });
-    detailDenied = false;
+    recoveryPhase = 'list-offline';
     await Promise.all([detailRecovered, listFailed]);
     await expectPoll(readNotice).toHaveText(connectionError);
     await expect(page).toHaveURL(origin + targetPath);
@@ -277,4 +284,30 @@ export async function verifyReportDraftRecovery(page, {
   await expectPoll(page.getByRole('heading', { name: attemptedTitle, exact: true })).toBeVisible();
   console.info('PASS: an acknowledged rename stays visible alongside a failed follow-up detail read.');
 
+  const slowTitle = '  Fictional trip after a slow save  ';
+  const timeoutMessage = 'Claim could not confirm this save. It may already have been saved. Check the report before retrying.';
+  let releaseRename;
+  const holdRename = new Promise(resolve => { releaseRename = resolve; });
+  const holdRenameResponse = async route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const response = await route.fetch();
+    await expect(response).toBeOK();
+    await holdRename;
+    // The browser may already have cancelled this request at its deadline.
+    await route.abort('failed').catch(() => {});
+  };
+  await title.fill(slowTitle);
+  await page.route(endpoint, holdRenameResponse);
+  try {
+    await rename.click();
+    await expect(actionNotice).toHaveText(timeoutMessage, { timeout: 22000 });
+    await expect(rename).toBeEnabled();
+    await expectPoll(page.getByRole('heading', { name: slowTitle.trim(), exact: true })).toBeVisible();
+    await expect(title).toHaveValue(slowTitle);
+    await expect(actionNotice).toHaveText(timeoutMessage);
+  } finally {
+    releaseRename();
+    await page.unroute(endpoint, holdRenameResponse);
+  }
+  console.info('PASS: a stalled rename reports an unconfirmed save, preserves the draft, and resumes polling.');
 }

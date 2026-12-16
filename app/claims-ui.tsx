@@ -28,20 +28,25 @@ class ClaimApiError extends Error {
  constructor(public status:number,message:string,public access?:string){super(message);}
 }
 async function api(company:string,member:string,query='',body?:unknown){
+ const signal=AbortSignal.timeout(body?15000:8000);
  const response=await fetch('/api/claims'+query,{
   method:body?'POST':'GET',
   headers:{'Content-Type':'application/json','x-claim-company':company,'x-claim-member':member},
-  ...(body?{body:JSON.stringify(body)}:{signal:AbortSignal.timeout(8000)}),
+  signal,
+  ...(body?{body:JSON.stringify(body)}:{}),
  });
  if(!response.ok){
   const result=await response.json().catch(()=>null);
   throw new ClaimApiError(response.status,result?.error||'Claim could not complete this request.',result?.access);
  }
- return response.json();
+ return response.json().catch(error=>{signal.throwIfAborted();throw error;});
+}
+function isConnectionError(error:unknown){
+ return error instanceof Error && (error.name==='TypeError'||error.name==='TimeoutError'||error.name==='AbortError');
 }
 function requestFeedback(error:unknown){
  if(error instanceof ClaimApiError)return error.message;
- if(error instanceof Error && (error.name==='TypeError'||error.name==='TimeoutError'||error.name==='AbortError')){
+ if(isConnectionError(error)){
   return 'Could not connect to Claim. Check your connection and try again.';
  }
  return 'Claim could not complete this request. Try again.';
@@ -192,6 +197,9 @@ export function ClaimsScreen(){
       reading.current=activeRead;
      }else if(deniedContext.current!==reportContext){
       setReadFeedback({context:reportContext,text:requestFeedback(error)});
+     }else if(isConnectionError(error)){
+      setReadFeedback({context:reportContext,text:'Could not verify report access. Check your connection and try again.'});
+      return;
      }
     }
    }
@@ -241,7 +249,11 @@ export function ClaimsScreen(){
    return true;
   }catch(error){
    if(activeContext.current!==reportContext)return false;
-   if(!denyAccess(error))setMessage(requestFeedback(error));
+   if(!denyAccess(error)){
+    setMessage(error instanceof Error && error.name==='TimeoutError'
+     ? 'Claim could not confirm this save. It may already have been saved. Check the report before retrying.'
+     : requestFeedback(error));
+   }
    return false;
   }finally{saving.current=false;setBusy(false);}
  }
