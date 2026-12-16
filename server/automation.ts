@@ -1,6 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { getCommentNoticeReservationPool } from '../db/client';
 import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
@@ -19,6 +20,7 @@ type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase;
 type Job = {
   id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; created_at_exact:string;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
+  comment_notice_receipt_only:boolean;
 };
 
 const reminderRecipients = `
@@ -251,7 +253,7 @@ async function ineligibleEmailReason(c: PoolClient, job: Job, message: Message) 
 async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | null> {
   const key = 'claim-' + job.id;
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
-  let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
+  let lookup = job.comment_notice_receipt_only || job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
   const reason = message ? await transaction(async c => {
     // Read eligibility and the cancellation reason from the same due-date snapshot.
@@ -273,11 +275,17 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
   }
 
   const commentNotice = Boolean(job.company_id) && isCommentNotice(job.event_key);
-  const reserve = (body:string) => transaction(c => c.query(`
+  const reserve = (body:string) => {
+    const sql = `
     UPDATE delivery_jobs SET managed_request=COALESCE(managed_request,$3),
       managed_phase='unknown',attempts=attempts+1
     WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz
-  `,[job.id,job.claim_until,job.managed_request??sealRequest(body)]));
+    `;
+    const values=[job.id,job.claim_until,job.managed_request??sealRequest(body)];
+    return commentNotice
+      ? getCommentNoticeReservationPool().query(sql,values)
+      : transaction(c => c.query(sql,values));
+  };
   let body: string | undefined;
   if (!lookup && message) {
     if (job.managed_request) body = unsealRequest(job.managed_request);
@@ -325,6 +333,7 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
     else {
       if (submission.reason==='deferred') return {status:'retry',detail:'Password update is in progress',retryAfterSeconds:60,releaseReservation:true};
       if (!mayHaveSubmitted) {
+        if (commentNotice) return {status:'cancelled',detail:submission.reason};
         return submission.reason===reminderDateChanged
           ? {status:'cancelled',detail:submission.reason,releaseReservation:true}
           : {status:'cancelled',detail:submission.reason,phase:'prepared'};
@@ -395,7 +404,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
-      SET status=CASE WHEN attempts<5 AND (managed_phase IN ('prepared','unknown')
+      SET status=CASE WHEN NOT comment_notice_receipt_only AND attempts<5 AND (managed_phase IN ('prepared','unknown')
         OR (event_key LIKE 'report-comment:%' AND (${unsentCommentNotice}))) THEN 'retry' ELSE 'uncertain' END,
         last_error='Email worker was interrupted before it recorded the outcome'
       WHERE status='processing' AND next_at<now() RETURNING id,status
@@ -456,7 +465,11 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           ELSE 2
         END,(event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
-      UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
+      UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes',
+        comment_notice_receipt_only=j.comment_notice_receipt_only OR (
+          due.status='uncertain' AND j.event_key LIKE 'report-comment:%'
+          AND j.managed_phase IS NOT DISTINCT FROM 'unknown'
+        )
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,j.created_at::text AS created_at_exact,
         (SELECT name FROM companies WHERE id=j.company_id) AS company_name
