@@ -6,6 +6,7 @@ let passwordMutationPool: Pool | undefined;
 let passwordEnrollmentPool: Pool | undefined;
 let passwordResetPool: Pool | undefined;
 let passwordSignInPool: Pool | undefined;
+let commentNoticeReservationPool: Pool | undefined;
 export function databaseConfigured(): boolean { return Boolean(process.env.DATABASE_URL); }
 function connectionSettings() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required for PostgreSQL mode');
@@ -32,5 +33,12 @@ export function getPasswordResetPool(): Pool {
 export function getPasswordSignInPool(): Pool {
   passwordSignInPool ??= new Pool({...connectionSettings(),max:2,connectionTimeoutMillis:2000,allowExitOnIdle:true});
   return passwordSignInPool;
+}
+// A comment worker holds its company lock on the main pool until handoff.
+export function getCommentNoticeReservationPool(): Pool {
+  commentNoticeReservationPool ??= new Pool({
+    ...connectionSettings(), max:2, connectionTimeoutMillis:2000, statement_timeout:2000, allowExitOnIdle:true,
+  });
+  return commentNoticeReservationPool;
 }
 export async function query<T extends Record<string, unknown> = Record<string, unknown>>(text: string, values: unknown[] = []): Promise<QueryResult<T>> { return getPool().query<T>(text, values); }
