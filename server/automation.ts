@@ -12,7 +12,7 @@ import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
 import { assertInvitationCapacity } from './invitation-budget';
-import { canRequeueCommentNotice, outstandingCommentNotice, recentCommentNotice, unsentCommentNotice } from './comment-notices';
+import { canRequeueCommentNotice, commentNoticeWindow, outstandingCommentNotice, recentCommentNotice, unsentCommentNotice } from './comment-notices';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 import { refreshSignupPublisher } from './signup-publisher';
 type Phase = 'prepared' | 'unknown' | 'receipted';
@@ -310,6 +310,11 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
       if (reason) return {eligible:false as const,reason};
       // Keep comment coverage writable until the locked eligibility check.
       if (commentNotice) {
+        // A notice can age out while waiting for the company lock.
+        const {rows:[notice]}=await c.query<{within_window:boolean}>(
+          `SELECT $1::timestamptz > clock_timestamp() - ${commentNoticeWindow} AS within_window`,[job.created_at_exact],
+        );
+        if (!notice.within_window) return 'comment_window_closed' as const;
         const reservation=await reserve(body!).catch(() => null);
         if (!reservation) return 'reservation_unavailable' as const;
         if (!reservation.rowCount) return 'claim_lost' as const;
@@ -329,7 +334,11 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
       releaseReservation:!commentNotice,
       detail:'Company access is changing; the gateway was not contacted for this attempt',
     };
-    if (submission.eligible) res=submission.response;
+    if (submission==='comment_window_closed') {
+      if (!mayHaveSubmitted) return {status:'expired',detail:expiredCommentDetail};
+      lookup=true;
+      res=await send(undefined);
+    } else if (submission.eligible) res=submission.response;
     else {
       if (submission.reason==='deferred') return {status:'retry',detail:'Password update is in progress',retryAfterSeconds:60,releaseReservation:true};
       if (!mayHaveSubmitted) {
@@ -467,8 +476,8 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes',
         comment_notice_receipt_only=j.comment_notice_receipt_only OR (
-          due.status='uncertain' AND j.event_key LIKE 'report-comment:%'
-          AND j.managed_phase IS NOT DISTINCT FROM 'unknown'
+          j.event_key LIKE 'report-comment:%' AND j.managed_phase IS NOT DISTINCT FROM 'unknown'
+          AND (due.status='uncertain' OR NOT (j.${recentCommentNotice}))
         )
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,j.created_at::text AS created_at_exact,

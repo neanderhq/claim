@@ -239,7 +239,7 @@ export async function mutateReport(request:Request){
       for(const recipient of recipients){
         const existing=pending.get(recipient.email.toLowerCase());
         if(existing){
-          if(existing.unsent) await c.query('INSERT INTO comment_notice_coverage(job_id,comment_id) VALUES($1,$2)',[existing.id,commentId]);
+          if(existing.accepts_coverage) await c.query('INSERT INTO comment_notice_coverage(job_id,comment_id) VALUES($1,$2)',[existing.id,commentId]);
         }else if(remaining>0){
           await queueEmail({
             report:{id:String(report.id),recipientId:recipient.id},

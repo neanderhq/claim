@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 
-export const recentCommentNotice = "created_at > now() - interval '24 hours'";
+export const commentNoticeWindow = "interval '24 hours'";
+export const recentCommentNotice = `created_at > now() - ${commentNoticeWindow}`;
 export const outstandingCommentNotice = `(status IN ('pending','retry','processing','not_configured','disabled','queued')
   OR (status='uncertain' AND COALESCE(managed_phase IN ('unknown','receipted'),false)))`;
 export const unsentCommentNotice = `provider_id IS NULL
@@ -20,16 +21,19 @@ export async function commentNoticeCapacity(client: PoolClient, companyId: strin
 }
 
 export async function pendingCommentNotices(client: PoolClient, companyId: string, reportId: string, excludeId: string|null=null) {
-  const {rows} = await client.query<{id:string; email:string; unsent:boolean}>(`
+  // An in-flight notice may be throttled. Keep coverage outside its reserved request.
+  const {rows} = await client.query<{id:string; email:string; accepts_coverage:boolean}>(`
     SELECT j.id, lower(substring(j.event_key from '^report-comment:[^:]+:(.+)$')) AS email,
-      (j.status IN ('pending','retry','processing','not_configured','disabled')
-        AND (${unsentCommentNotice})) AS unsent
+      (NOT j.comment_notice_receipt_only AND (
+        (j.status IN ('pending','retry','processing','not_configured','disabled') AND (${unsentCommentNotice}))
+        OR (j.status='processing' AND j.managed_phase IS NOT DISTINCT FROM 'unknown' AND j.provider_id IS NULL)
+      )) AS accepts_coverage
     FROM delivery_jobs j
     JOIN report_comments anchor ON anchor.company_id=j.company_id AND anchor.id::text=split_part(j.event_key,':',2)
     WHERE j.company_id=$1 AND anchor.report_id=$2 AND j.event_key LIKE 'report-comment:%'
       AND j.${recentCommentNotice} AND ${outstandingCommentNotice}
       AND j.id IS DISTINCT FROM $3::uuid
-    ORDER BY unsent DESC,j.created_at,j.id FOR UPDATE OF j
+    ORDER BY accepts_coverage DESC,j.created_at,j.id FOR UPDATE OF j
   `,[companyId,reportId,excludeId]);
   const pending = new Map<string,(typeof rows)[number]>();
   for (const row of rows) if (!pending.has(row.email)) pending.set(row.email,row);
