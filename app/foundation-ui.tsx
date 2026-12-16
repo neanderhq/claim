@@ -88,17 +88,26 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     {mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')} onClick={()=>{setMessage('');setSubmitFailed(false);}}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
 }
 export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
+type WorkspaceUser = { name:string; email:string; emailVerified:boolean };
+type WorkspaceData = { user:WorkspaceUser; companies:Company[] };
+
 export function useWorkspace() {
-  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<{name:string;email:string;emailVerified:boolean}|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
-  const load=useCallback(async()=>{
-    try { const result=await api('/api/me'); setCompanies(result.companies);setUser(result.user);setMessage(''); const stored=localStorage.getItem('claim-company');setSelected(result.companies.some((c:Company)=>c.company_id===stored)?stored:result.companies[0]?.company_id||''); }
-    catch(error) {
+  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<WorkspaceUser|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
+  const load=useCallback(async(shouldApply?:(workspace?:WorkspaceData)=>boolean)=>{
+    try {
+      const result:WorkspaceData=await api('/api/me');
+      if(shouldApply && !shouldApply(result))return;
+      setCompanies(result.companies);setUser(result.user);setMessage('');
+      const stored=localStorage.getItem('claim-company');
+      setSelected(result.companies.find(c=>c.company_id===stored)?.company_id??result.companies[0]?.company_id??'');
+    }catch(error) {
+      if(shouldApply && !shouldApply())return;
       if (error instanceof ApiError && error.status===401) {
         setUser(null);setCompanies([]);setSelected('');setMessage('You are not signed in. Sign in or create an account to open your workspace.');
       } else setMessage((error as Error).message);
     } finally {setLoaded(true);}
   },[]);
-  useEffect(()=>{ void Promise.resolve().then(load); },[load]);
+  useEffect(()=>{ void Promise.resolve().then(()=>load()); },[load]);
   function choose(value:string) {localStorage.setItem('claim-company',value);setSelected(value);}
   return {companies,selected,choose,user,message,setMessage,loaded,load};
 }

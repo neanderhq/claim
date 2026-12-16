@@ -20,7 +20,7 @@ type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
   const expectedMember=request.headers.get('x-claim-member');
-  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Claim account has changed.');
+  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Claim account has changed.', 'account');
   if(request.method==='GET'){
     const origin=request.headers.get('origin');
     if(origin) sameOrigin(request);
@@ -33,11 +33,11 @@ async function claimActor(request:Request) {
   return a;
 }
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-async function current(c:PoolClient,a:Actor){const found=await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active',[a.id,a.company_id,a.user_id]);if(!found.rowCount)throw new HttpError(403,'Company access is no longer active.');return {...a,role:found.rows[0].role} as Actor;}
+async function current(c:PoolClient,a:Actor){const found=await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active',[a.id,a.company_id,a.user_id]);if(!found.rowCount)throw new HttpError(403,'Company access is no longer active.', 'company');return {...a,role:found.rows[0].role} as Actor;}
 async function companyLock(c:PoolClient,a:Actor){await c.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[a.company_id]);return current(c,a);}
 export async function scopedReport(c:PoolClient,a:Actor,id:string,edit=false) {
   const result=await c.query(`SELECT r.* FROM expense_reports r WHERE r.company_id=$1 AND r.id=$2 AND ${reportVisibility('$3','$4')}`,[a.company_id,id,a.id,a.role]);
-  const report=result.rows[0];if(!report)throw new HttpError(404,'Report not found.');
+  const report=result.rows[0];if(!report)throw new HttpError(404,'Report not found.', 'report');
   if(edit && (report.owner_id!==a.id || report.state!=='draft'))throw new HttpError(403,'Only the owner can edit a draft report.');
   return report;
 }
