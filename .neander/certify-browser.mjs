@@ -1,7 +1,7 @@
 import { expect } from '@playwright/test';
 
 export async function verifyReportDraftRecovery(page, {
-  origin, companyId, otherCompanyId, owner, reviewer, reviewerCookies, password,
+  origin, companyId, otherCompanyId, owner, reviewer, reviewerCookies, outsiderCookies, password,
   reportId, otherReportId, otherTitle,
 }) {
   const title = page.getByLabel('Report title', { exact: true });
@@ -32,7 +32,10 @@ export async function verifyReportDraftRecovery(page, {
   }
 
   const expectPoll = expect.configure({ timeout: 12000 });
-  const notice = page.getByRole('status');
+  const readNotice = page.locator('#claim-report-read-feedback');
+  const actionNotice = page.locator('#claim-report-action-feedback');
+  const connectionError = 'Could not connect to Claim. Check your connection and try again.';
+  const ownerList = request => matchesRead(request, null, owner.memberId);
   const ownerDetail = request => matchesRead(request, reportId, owner.memberId);
 
   async function checkDetailFailure(respond, verify) {
@@ -43,7 +46,7 @@ export async function verifyReportDraftRecovery(page, {
     } finally {
       await page.unroute(endpoint, handle);
     }
-    await expectPoll(notice).toHaveCount(0);
+    await expectPoll(readNotice).toHaveCount(0);
     await expectDraftsRestored();
   }
 
@@ -84,34 +87,68 @@ export async function verifyReportDraftRecovery(page, {
   await comment.fill(draftComment);
 
   await checkDetailFailure(route => route.abort('timedout'), async () => {
-    await expectPoll(notice).toHaveText('Could not connect to Claim. Check your connection and try again.');
+    await expectPoll(readNotice).toHaveText(connectionError);
     await expectDraftsRestored();
   });
   console.info('PASS: a timed-out detail read keeps the report and both drafts open through retry.');
 
   const policyError = 'Open this receipt or report from Claim.';
   await checkDetailFailure(route => route.fulfill({ status: 403, json: { error: policyError } }), async () => {
-    await expectPoll(notice).toHaveText(policyError);
+    await expectPoll(readNotice).toHaveText(policyError);
     await expectDraftsRestored();
   });
   console.info('PASS: an unclassified policy response keeps the report open. GET /api/claims 403');
 
-  await checkDetailFailure(route => route.fulfill({
-    status: 404, json: { error: 'Report not found.', access: 'report' },
-  }), async () => {
-    await expectPoll(notice).toHaveText('Report not found or you do not have access to it.');
+  const missingReport = 'Report not found or you do not have access to it.';
+  let detailDenied = true;
+  const failDuringRecovery = async route => {
+    if (detailDenied && ownerDetail(route.request())) {
+      return route.fulfill({ status: 404, json: { error: 'Report not found.', access: 'report' } });
+    }
+    if (!detailDenied && ownerList(route.request())) return route.abort('failed');
+    return route.fallback();
+  };
+  await page.route(endpoint, failDuringRecovery);
+  try {
+    await expectPoll(readNotice).toHaveText(missingReport);
     await expectEditorsClosed();
-  });
-  console.info('PASS: a confirmed missing report hides both editors and recovers on the same link. GET /api/claims 404');
+    const detailRecovered = page.waitForResponse(response => ownerDetail(response.request()) && response.ok());
+    const listFailed = page.waitForEvent('requestfailed', { predicate: ownerList });
+    detailDenied = false;
+    await Promise.all([detailRecovered, listFailed]);
+    await expectPoll(readNotice).toHaveText(connectionError);
+    await expect(page).toHaveURL(origin + targetPath);
+  } finally {
+    await page.unroute(endpoint, failDuringRecovery);
+  }
+  await expectPoll(readNotice).toHaveCount(0);
+  await expectDraftsRestored();
+  console.info('PASS: an authorized detail read clears a prior GET /api/claims 404 even when the list request fails.');
 
   const companyError = 'You do not have access to this company.';
-  await checkDetailFailure(route => route.fulfill({
-    status: 403, json: { error: companyError, access: 'company' },
-  }), async () => {
-    await expectPoll(notice).toHaveText(companyError);
-    await expectEditorsClosed();
-  });
-  console.info('PASS: confirmed company denial hides both editors until an authorized refresh. GET /api/claims 403');
+  const workspacePath = origin + '/api/me';
+  const workspaceWithoutCompany = async route => {
+    const response = await route.fetch();
+    await expect(response).toBeOK();
+    const workspace = await response.json();
+    workspace.companies = workspace.companies.filter(membership => membership.company_id !== companyId);
+    await route.fulfill({ json: workspace });
+  };
+  await page.route(workspacePath, workspaceWithoutCompany);
+  try {
+    await checkDetailFailure(route => route.fulfill({
+      status: 403, json: { error: companyError, access: 'company' },
+    }), async () => {
+      const revalidated = page.waitForResponse(response => response.url() === workspacePath && response.ok());
+      await expectPoll(readNotice).toHaveText(companyError);
+      await expectEditorsClosed();
+      await revalidated;
+    });
+  } finally {
+    await page.unroute(workspacePath, workspaceWithoutCompany);
+  }
+  await expect(company).toHaveValue(companyId);
+  console.info('PASS: the same account recovers the open report after a company denial. GET /api/claims 403');
 
   const [expired] = await Promise.all([
     page.waitForResponse(response => endpoint(new URL(response.url())) && response.status() === 401),
@@ -143,6 +180,19 @@ export async function verifyReportDraftRecovery(page, {
   console.info('PASS: switching accounts on the open report hides the previous account’s drafts.');
 
   await expect(await signIn()).toBeOK();
+  await page.goto(origin + targetPath);
+  await expectDraftsRestored();
+  const companyDenial = page.waitForResponse(response => ownerDetail(response.request()) && response.status() === 403);
+  await page.context().addCookies(outsiderCookies);
+  expect((await (await companyDenial).json()).access).toBe('company');
+  await expectPoll(company).toHaveValue(otherCompanyId);
+  await expect(company.locator('option')).toHaveCount(1);
+  await expectPoll(readNotice).toHaveText(missingReport);
+  await expectEditorsClosed();
+  await expect(page).toHaveURL(origin + targetPath);
+  console.info('PASS: an account outside the selected company gets its own picker without reloading. GET /api/claims 403');
+
+  await expect(await signIn()).toBeOK();
   await page.goto(origin + reportPath(otherReportId));
   await expect(title).toHaveValue(otherTitle);
   await expect(comment).toHaveValue('');
@@ -156,7 +206,7 @@ export async function verifyReportDraftRecovery(page, {
   ]);
   expect(denied.status()).toBe(404);
   console.info('GET /api/claims 404');
-  await expect(page.getByRole('status')).toHaveText('Report not found or you do not have access to it.');
+  await expect(readNotice).toHaveText(missingReport);
   await expectEditorsClosed();
   await company.selectOption(companyId);
   await page.waitForURL(origin + '/claims');
@@ -170,9 +220,9 @@ export async function verifyReportDraftRecovery(page, {
 
   await title.fill('');
   await rename.click();
-  await expect(notice).toContainText('Report title is required');
+  await expect(actionNotice).toContainText('Report title is required');
   await waitForListRefresh();
-  await expect(notice).toContainText('Report title is required');
+  await expect(actionNotice).toContainText('Report title is required');
   await expect(title).toHaveValue('');
   console.info('PASS: save validation feedback and the unsaved input survive a successful poll.');
 
@@ -180,7 +230,7 @@ export async function verifyReportDraftRecovery(page, {
   await Promise.all([waitForListRefresh(), rename.click()]);
   await expect(page.getByRole('heading', { name: draftTitle.trim(), exact: true })).toBeVisible();
   await waitForListRefresh();
-  await expect(notice).toHaveText('Saved.');
+  await expect(actionNotice).toHaveText('Saved.');
   console.info('PASS: save feedback remains visible across the immediate refresh and a successful poll.');
 
   await page.getByRole('button', { name: 'Post comment', exact: true }).click();
@@ -189,4 +239,42 @@ export async function verifyReportDraftRecovery(page, {
   await expect(title).toHaveValue(draftTitle.trim());
   await expect(comment).toHaveValue('');
   console.info('PASS: successful saves clear both drafts after reload.');
+
+  await page.goto(origin + '/claims');
+  const newTitle = 'Fictional trip for save feedback';
+  const attemptedTitle = 'Fictional trip with revised title';
+  await page.getByLabel('New report title', { exact: true }).fill(newTitle);
+  await page.getByRole('button', { name: 'Create draft', exact: true }).click();
+  await page.waitForURL(url => url.pathname === '/claims' && url.searchParams.has('id'));
+  await expect(page.getByRole('heading', { name: newTitle, exact: true })).toBeVisible();
+  await expect(actionNotice).toHaveText('Saved.');
+  const createdId = new URL(page.url()).searchParams.get('id');
+  await title.fill(attemptedTitle);
+  const failRename = route => route.request().method() === 'POST' ? route.abort('failed') : route.fallback();
+  await page.route(endpoint, failRename);
+  try {
+    await rename.click();
+    await expect(actionNotice).toHaveText(connectionError);
+    await waitForListRefresh();
+    await expect(actionNotice).toHaveText(connectionError);
+    await expect(title).toHaveValue(attemptedTitle);
+  } finally {
+    await page.unroute(endpoint, failRename);
+  }
+  console.info('PASS: a failed rename replaces draft creation feedback and preserves the title through polling.');
+
+  const createdDetail = request => matchesRead(request, createdId, owner.memberId);
+  const failDetail = route => createdDetail(route.request()) ? route.abort('failed') : route.fallback();
+  await page.route(endpoint, failDetail);
+  try {
+    await rename.click();
+    await expect(actionNotice).toHaveText('Saved.');
+    await expectPoll(readNotice).toHaveText(connectionError);
+    await expect(actionNotice).toHaveText('Saved.');
+  } finally {
+    await page.unroute(endpoint, failDetail);
+  }
+  await expectPoll(page.getByRole('heading', { name: attemptedTitle, exact: true })).toBeVisible();
+  console.info('PASS: an acknowledged rename stays visible alongside a failed follow-up detail read.');
+
 }
