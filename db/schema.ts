@@ -75,3 +75,8 @@ export const exportBatches = pgTable('export_batches', {
 },t=>[unique('export_batch_version').on(t.companyId,t.version), unique('export_batch_company_id').on(t.companyId,t.id), foreignKey({columns:[t.companyId],foreignColumns:[companies.id]})]);
 
 export const reportAuditLinks = pgTable('report_audit_links',{id:uuid('id').primaryKey(),companyId:uuid('company_id').notNull(),reportId:uuid('report_id').notNull(),fromRevision:integer('from_revision').notNull(),toRevision:integer('to_revision').notNull(),action:text('action').notNull(),actorId:text('actor_id').notNull().references(()=>user.id),detail:text('detail').notNull(),createdAt:time('created_at')},t=>[foreignKey({columns:[t.companyId,t.reportId],foreignColumns:[reports.companyId,reports.id]})]);
+
+export const commentNoticeCoverage = pgTable('comment_notice_coverage', {
+ jobId: uuid('job_id').notNull().references(()=>deliveryJobs.id,{onDelete:'cascade'}),
+ commentId: uuid('comment_id').notNull().references(()=>reportComments.id,{onDelete:'cascade'}),
+},t=>[primaryKey({columns:[t.jobId,t.commentId]})]);
