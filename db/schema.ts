@@ -25,6 +25,14 @@ export const backupLeases = pgTable('backup_leases', {
  userId: text('user_id').notNull().unique(),
  expiresAt: timestamp('expires_at', { withTimezone:true }).notNull(),
 });
+export const ocrWorkerSlots = pgTable('ocr_worker_slots', {
+ id: integer('id').primaryKey(),
+ leaseToken: uuid('lease_token'),
+ expiresAt: timestamp('expires_at', { withTimezone:true }),
+}, t=>[
+ check('ocr_worker_slot_id', sql`${t.id} IN (1,2)`),
+ check('ocr_worker_slot_lease', sql`(${t.leaseToken} IS NULL) = (${t.expiresAt} IS NULL)`),
+]);
 
 // Legacy encrypted outbox retained for explicit upgrade; dispatch reads delivery_jobs only.
 export const outbox = pgTable('email_outbox', { id: uuid('id').primaryKey(), companyId: uuid('company_id').references(() => companies.id), encryptedMessage: text('encrypted_message').notNull(), attempts: integer('attempts').notNull().default(0), availableAt: time('available_at'), leasedUntil: timestamp('leased_until', { withTimezone: true }), sentAt: timestamp('sent_at', { withTimezone: true }), lastError: text('last_error'), createdAt: time('created_at') });

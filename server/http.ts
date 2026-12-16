@@ -32,19 +32,29 @@ export async function actor(request: Request, roles?: string[]): Promise<Actor> 
   if (request.method !== 'GET') { sameOrigin(request); await limit(`member:${member.id}`); }
   return member;
 }
-export async function boundedText(request: Request, max = 16000) {
+export async function boundedText(request: Request, max = 16000, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (Number(request.headers.get('content-length')) > max) throw new HttpError(413,'Request too large.');
   const reader = request.body?.getReader();
   if (!reader) return '';
+  // Cancelling settles a pending read even if the underlying stream's cleanup
+  // takes longer. The signal check below rejects any partially read body.
+  const cancel = () => { void reader.cancel(signal?.reason).catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   const chunks: Uint8Array[] = []; let size=0;
   try {
     while (true) {
-      const {done,value}=await reader.read(); if (done) break;
+      const {done,value}=await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
       size+=value.byteLength;
-      if (size>max) {await reader.cancel(); throw new HttpError(413,'Request too large.');}
+      if (size>max) {cancel(); throw new HttpError(413,'Request too large.');}
       chunks.push(value);
     }
-  } finally {reader.releaseLock();}
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
+  }
   return Buffer.concat(chunks).toString('utf8');
 }
 export async function jsonBody(request: Request, max = 16000): Promise<Record<string, unknown>> {

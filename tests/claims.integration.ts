@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile, type ChildProcess } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -335,6 +336,166 @@ test('an aborted backup stops waiting in PostgreSQL before the backup slot reope
  assert.fail('The original company did not recover its backup slot after PostgreSQL stopped the query');
 });
 
+const companyCount=async ()=>(await query<{n:number}>('SELECT count(*)::int AS n FROM companies')).rows[0].n;
+const restoreBusy='Company restores are busy. Try again shortly.';
+
+async function holdRestore(who:string,controller:AbortController,retryBusy=false){
+ for(let attempt=0;;attempt++){
+  const started=Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+  const cancelled=Promise.withResolvers<void>();
+  const body=new ReadableStream<Uint8Array>({
+   pull(stream){started.resolve(stream);},
+   cancel(){cancelled.resolve();return new Promise<void>(()=>{});},
+  },{highWaterMark:0});
+  const options={method:'POST',headers:request('/api/recovery',who).headers,body,signal:controller.signal,duplex:'half' as const};
+  const response=restorePOST(new Request(origin+'/api/recovery',options));
+  const outcome=await Promise.race([started.promise,response]);
+  if(!(outcome instanceof Response))return {response,cancelled:cancelled.promise,close:()=>outcome.close()};
+  assert.ok(retryBusy&&attempt<40,'Expected the restore to start reading');
+  assert.equal((await result(outcome,503)).error,restoreBusy);
+  // PostgreSQL releases transaction locks as it closes the cancelled session.
+  await delay(25);
+ }
+}
+
+test('restore admission rejects unread bodies across app processes and frees both slots',{timeout:20000},async()=>{
+ const third=randomUUID(),membership=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Restore admission fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",[membership,third,people.foreignAdmin.userId]);
+ const controllers=Array.from({length:4},()=>new AbortController());
+ const pending:Promise<Response>[]=[];
+ try {
+  const count=await companyCount();
+  const backup=await result(await backupGET(request('/api/recovery','admin')));
+  const first=await holdRestore('admin',controllers[0]);
+  pending.push(first.response);
+  let pulls=0;
+  const body=new ReadableStream<Uint8Array>({pull(stream){pulls++;stream.close();}},{highWaterMark:0});
+  const options={method:'POST',headers:request('/api/recovery','adminPeer').headers,body,duplex:'half' as const};
+  const sameCompany=new Request(origin+'/api/recovery',options);
+  assert.equal((await result(await restorePOST(sameCompany),503)).error,restoreBusy);
+  assert.equal(pulls,0);
+  assert.equal(sameCompany.bodyUsed,false);
+  const second=await holdRestore('foreignAdmin',controllers[1]);
+  pending.push(second.response);
+  const runner=`
+   import {POST} from './app/api/recovery/route.ts';
+   import {getPool} from './db/client.ts';
+   try {
+    const {cookie,tenant}=JSON.parse(process.env.CLAIM_RESTORE_TEST_CASE);
+    let pulls=0;
+    const body=new ReadableStream({pull(stream){pulls++;stream.close();}},{highWaterMark:0});
+    const incoming=new Request('http://127.0.0.1:3000/api/recovery',{
+     method:'POST',duplex:'half',body,
+     headers:{Cookie:cookie,'x-claim-company':tenant,Origin:'http://127.0.0.1:3000'},
+    });
+    const response=await POST(incoming);
+    const {error}=await response.json();
+    console.log(JSON.stringify({status:response.status,error,pulls,bodyUsed:incoming.bodyUsed}));
+   } finally { await getPool().end(); }
+  `;
+  const {stdout}=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',runner],{
+   env:{...process.env,CLAIM_RESTORE_TEST_CASE:JSON.stringify({cookie:people.foreignAdmin.cookie,tenant:third})},timeout:12_000,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()),{status:503,error:restoreBusy,pulls:0,bodyUsed:false});
+  assert.equal(await companyCount(),count);
+
+  controllers[0].abort();
+  controllers[1].abort();
+  for(const hold of [first,second]){
+   await result(await hold.response,408);
+   await hold.cancelled;
+  }
+  assert.equal(await companyCount(),count);
+
+  const reopenedFirst=await holdRestore('adminPeer',controllers[2],true);
+  pending.push(reopenedFirst.response);
+  const reopenedSecond=await holdRestore('foreignAdmin',controllers[3],true);
+  pending.push(reopenedSecond.response);
+  for(const hold of [reopenedFirst,reopenedSecond])hold.close();
+  for(const hold of [reopenedFirst,reopenedSecond])await result(await hold.response,400);
+  assert.equal(await companyCount(),count);
+
+  const restored=await result(await restorePOST(request('/api/recovery','adminPeer',backup)));
+  assert.equal(restored.restored,true);
+  assert.equal(await companyCount(),count+1);
+ } finally {
+  for(const controller of controllers)controller.abort();
+  await Promise.allSettled(pending);
+  await query('DELETE FROM memberships WHERE id=$1',[membership]);
+  await query('DELETE FROM companies WHERE id=$1',[third]);
+ }
+});
+test('restore deadline cancels a stalled upload and reopens the same company slot',{timeout:5000},async context=>{
+ const deadline=new AbortController(),upload=new AbortController();
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
+ const count=await companyCount();
+ try {
+  const stalled=await holdRestore('admin',upload);
+  deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
+  const failure=await result(await stalled.response,503);
+  assert.match(failure.error,/restore timed out/i);
+  await stalled.cancelled;
+ } finally {
+  timeout.mock.restore();
+  upload.abort();
+ }
+ assert.equal(await companyCount(),count);
+ const retry=new AbortController();
+ try {
+  const reopened=await holdRestore('admin',retry,true);
+  reopened.close();
+  await result(await reopened.response,400);
+  assert.equal(await companyCount(),count);
+ } finally {
+  retry.abort();
+ }
+});
+
+test('restore returns success when the commit acknowledgement arrives after the request deadline',{timeout:10000},async context=>{
+ const backup=await result(await backupGET(request('/api/recovery','admin')));
+ const count=await companyCount();
+ const deadline=new AbortController();
+ const committed=Promise.withResolvers<void>(),acknowledge=Promise.withResolvers<void>();
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(connect,undefined,args);
+  return connect().then(client=>{
+   const query=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async (statement:unknown,...args:unknown[])=>{
+    const response=await Reflect.apply(query,undefined,[statement,...args]);
+    if(statement==='COMMIT'){
+     committed.resolve();
+     await acknowledge.promise;
+    }
+    return response;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ const response=restorePOST(request('/api/recovery','admin',backup));
+ try {
+  await Promise.race([committed.promise,response.then(()=>assert.fail('Expected the restore commit acknowledgement to be held'))]);
+  assert.equal(await companyCount(),count+1);
+  deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
+  const settled=await Promise.race([response.then(()=>true),delay(0,false)]);
+  assert.equal(settled,false);
+  acknowledge.resolve();
+  const restored=await result(await response);
+  assert.equal(restored.restored,true);
+  assert.equal(await companyCount(),count+1);
+ } finally {
+  acknowledge.resolve();
+  intercepted.mock.restore();
+  timeout.mock.restore();
+  await Promise.allSettled([response]);
+ }
+});
+
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
  assert.equal(exponent('JPY'),0);assert.equal(exponent('EUR'),2);assert.equal(exponent('BHD'),3);
  assert.equal(amountMinor('0.01','EUR'),1n);assert.equal(amountMinor('1.5','EUR'),150n);assert.throws(()=>amountMinor('1.005','EUR'),/EUR allows at most 2 decimal places/);assert.throws(()=>amountMinor('0.5','JPY'),/JPY allows at most 0 decimal places/);
@@ -517,6 +678,104 @@ test('failed/uncertain extraction stays editable, scoped retries are bounded and
  await add(reportId,{lineId,merchant:'Manual entry after failed extraction',amount:'22.00'});assert.equal((await view()).lines[0].merchant,'Manual entry after failed extraction');
  const uncertain=extractReceipt([{text:'Corner Shop',words:[{text:'Corner',confidence:60},{text:'Shop',confidence:60}]}]);assert.equal(uncertain.merchant.state,'uncertain');assert.equal(uncertain.amount.state,'failed');
  const empty=extractReceipt([]);assert.ok(['merchant','date','amount','currency'].every(field=>empty[field as keyof typeof empty]&&typeof empty[field as keyof typeof empty]==='object'));
+});
+
+test('an immediate OCR retry waits without spending an attempt when scheduled workers fill both slots',{timeout:20000},async context=>{
+ const id=await create(),line=(await add(id)).lines[0].id;
+ const image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
+ const receiptIds:string[]=[];
+ for(const width of [341,342,343]){
+  const bytes=await sharp(image).resize(width).png().toBuffer();
+  const receipt=await result(await uploadBytes(id,line,bytes,'image/png',`ocr-slot-${width}.png`),201);
+  receiptIds.push(receipt.id);
+ }
+ const retryId=receiptIds[2];
+ // Put the synthetic jobs ahead of any other scheduled fixtures.
+ await query("UPDATE receipt_jobs SET created_at='2000-01-01' WHERE receipt_id=ANY($1::uuid[])",[receiptIds]);
+ await query("UPDATE receipt_jobs SET status='failed',attempts=1 WHERE receipt_id=$1",[retryId]);
+ const job=async(receiptId:string)=>(await query(
+  'SELECT status,attempts,lease_token,next_at<=now() AS ready FROM receipt_jobs WHERE receipt_id=$1',[receiptId],
+ )).rows[0];
+
+ const candidate={state:'ok',value:'synthetic',confidence:100};
+ const extraction={merchant:candidate,date:candidate,amount:candidate,currency:candidate};
+ const workers:ChildProcess[]=[];
+ const realSpawn=childProcess.spawn;
+ const spawn=context.mock.method(childProcess,'spawn',(file:string,args?:readonly string[],options?:unknown)=>{
+  if(file!==process.execPath||!args?.some(arg=>arg==='server/ocr-task.ts'||arg==='scripts/ocr-task.mjs')){
+   return Reflect.apply(realSpawn,childProcess,[file,args,options]);
+  }
+  const worker=realSpawn(process.execPath,['-e',`
+   process.stdin.resume();
+   process.once('message', result => {
+    process.stdout.write(JSON.stringify(result));
+    process.disconnect();
+   });
+  `],{stdio:['pipe','pipe','pipe','ipc']});
+  workers.push(worker);
+  if(workers.length>2)worker.send(extraction);
+  return worker;
+ });
+ syncBuiltinESMExports();
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let releasedClaims=0;
+ // Close the backend at the end of each claim transaction to exercise
+ // worker admission and release without affinity to that session.
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const release=client.release.bind(client);
+   client.release=()=>{
+    releasedClaims++;
+    release(true);
+   };
+   return client;
+  });
+ });
+ const first=runOcrJobs(1);
+ const second=runOcrJobs(1);
+ const settled=Promise.allSettled([first,second]);
+ try{
+  for(let attempt=0;workers.length<2&&attempt<500;attempt++)await delay(10);
+  assert.equal(workers.length,2);
+  assert.equal(releasedClaims,2);
+  const leased=await query('SELECT lease_token FROM ocr_worker_slots ORDER BY id');
+  assert.equal(leased.rowCount,2);
+  const tokens=new Set(leased.rows.map(row=>row.lease_token));
+  for(const receiptId of receiptIds.slice(0,2)){
+   const state=await job(receiptId);
+   assert.equal(state.status,'running');
+   assert.equal(state.attempts,1);
+   assert.ok(state.lease_token&&tokens.delete(state.lease_token));
+  }
+
+  const path=`/api/receipts/${retryId}/ocr?run=now`;
+  assert.deepEqual(await result(await retry(request(path,'owner',{}),{params:Promise.resolve({id:retryId})})),
+   {queued:true,processed:false});
+  assert.equal(workers.length,2);
+  assert.deepEqual(await job(retryId),{status:'queued',attempts:1,lease_token:null,ready:true});
+  assert.deepEqual(await runOcrJobs(1),{ocr:0});
+  assert.equal(workers.length,2);
+
+  workers[0].send(extraction);
+  // The job whose worker closed releases its slot before its runner returns.
+  assert.deepEqual(await Promise.race([first,second]),{ocr:1});
+  assert.deepEqual(await runOcrJobs(1),{ocr:1});
+  assert.equal(workers.length,3);
+  const completed=await job(retryId);
+  assert.equal(completed.status,'ok');
+  assert.equal(completed.attempts,2);
+  assert.equal(completed.lease_token,null);
+  workers[1].send(extraction);
+  assert.deepEqual(await Promise.all([first,second]),[{ocr:1},{ocr:1}]);
+  assert.equal((await query('SELECT id FROM ocr_worker_slots WHERE lease_token IS NOT NULL')).rowCount,0);
+ }finally{
+  for(const worker of workers)if(worker.exitCode===null&&worker.signalCode===null)worker.kill('SIGKILL');
+  await settled;
+  connect.mock.restore();
+  spawn.mock.restore();
+  syncBuiltinESMExports();
+ }
 });
 
 test('report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles',async()=>{
@@ -914,7 +1173,7 @@ test('three 9.9 MB receipts are backed up once each and restore under the size l
  }
 });
 
-test('the company receipt allowance includes retained originals and concurrent uploads', async () => {
+test('the company receipt allowance includes retained originals and concurrent uploads', async context => {
  const who = 'foreignAdmin';
  const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).png().toBuffer();
  const hash = createHash('sha256').update(bytes).digest('hex');
@@ -950,6 +1209,24 @@ test('the company receipt allowance includes retained originals and concurrent u
  const recipientCurrency=(await view(recipientReport,recipient)).report.currency;
  const recipientLine=(await add(recipientReport,{...fields,categoryId:evidenceCategory,currency:recipientCurrency,amount:'2.00'},recipient)).lines[0].id;
  const line = first.lines[0].id;
+ const pdf = await PDFDocument.create();
+ pdf.addPage();
+ const pdfBytes = Buffer.from(await pdf.save());
+ const loadPdf = PDFDocument.load.bind(PDFDocument);
+ const bothDecoding = Promise.withResolvers<void>(), finishDecoding = Promise.withResolvers<void>();
+ let holdDecodes = false, held = 0;
+ const decode = context.mock.method(PDFDocument,'load',async (...args:Parameters<typeof PDFDocument.load>)=>{
+   if (holdDecodes && held < 2) {
+     if (++held === 2) bothDecoding.resolve();
+     await finishDecoding.promise;
+   }
+   return loadPdf(...args);
+ });
+ const uploadPdf = (id:string,lineId:string,uploader:string,headers:Record<string,string>={}) =>
+   uploadBytes(id,lineId,pdfBytes,'application/pdf','admission.pdf',uploader,headers);
+ const stale = await result(await uploadPdf(report,line,who,{'x-claim-version':String(first.report.version-1)}),409);
+ assert.equal(stale.error,'Report changed. Reload before saving.');
+ assert.equal(decode.mock.callCount(),0);
  const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
    SELECT count(*)::int AS receipts, coalesce(sum(octet_length(original)),0)::int AS bytes,
           (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
@@ -968,17 +1245,18 @@ test('the company receipt allowance includes retained originals and concurrent u
   try {
    const before = await usage();
    assert.ok(before.receipts < 1_000);
-   const denied = await result(await uploadBytes(report,line,bytes,'image/png','limit-check.png',who),413);
+   const denied = await result(await uploadPdf(report,line,who),413);
    assert.equal(denied.error, target === 'member'
      ? 'You have reached your receipt storage limit.'
      : `This ${target} has reached its receipt storage limit.`);
    assert.deepEqual(await usage(),before);
+   assert.equal(decode.mock.callCount(),0);
   } finally {
    await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,ids]);
   }
  };
  await fixtureLimit(Array.from({length:10},()=>({line,size:bytes.length})),'expense');
- await fixtureLimit(Array.from({length:3},()=>({line,size:10_000_000})),'expense');
+ await fixtureLimit([10_000_000,10_000_000,9_999_999].map(size=>({line,size})),'expense');
 
  const companyLines = [retainedLine];
  for(let index=0;index<3;index++) {
@@ -1002,8 +1280,9 @@ test('the company receipt allowance includes retained originals and concurrent u
    RETURNING id
  `, [second,evidenceLine,bytes.length,hash,bytes,people[recipient].userId]);
  try {
-   const denied = await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','member-limit.png',recipient),413);
+   const denied = await result(await uploadPdf(recipientReport,recipientLine,recipient),413);
    assert.equal(denied.error,'You have reached your receipt storage limit.');
+   assert.equal(decode.mock.callCount(),0);
    // The previously submitted original still counts, and a different member can attach a receipt.
    assert.deepEqual(await revision(),frozen);
    const {rows:[quota]}=await query<{count:number}>(
@@ -1030,18 +1309,30 @@ test('the company receipt allowance includes retained originals and concurrent u
  assert.ok(uploaderCounts.every(({count})=>count<499));
  const recipientRaceReport=await create(recipient);
  const recipientRaceLine=(await add(recipientRaceReport,{...fields,currency:recipientCurrency},recipient)).lines[0].id;
- const uploads = await Promise.all([
-  uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'first.png', who),
-  uploadBytes(recipientRaceReport, recipientRaceLine, bytes, 'image/png', 'second.png', recipient),
- ]);
+ // Both requests pass preflight while there is room for only one original.
+ holdDecodes = true;
+ const pending = [uploadPdf(report,line,who),uploadPdf(recipientRaceReport,recipientRaceLine,recipient)];
+ try {
+  await Promise.race([bothDecoding.promise,...pending.map(async response=>
+    assert.fail(`Upload returned ${(await response).status} before both decodes started`))]);
+  const busy = await result(await uploadPdf(recipientReport,recipientLine,recipient),503);
+  assert.equal(busy.error,'Receipt processing is busy. Try again shortly.');
+  assert.equal(decode.mock.callCount(),2);
+  assert.deepEqual(await usage(),before);
+ } finally {
+  finishDecoding.resolve();
+  await Promise.allSettled(pending);
+ }
+ const uploads = await Promise.all(pending);
  assert.deepEqual(uploads.map(response => response.status).sort(), [201, 413]);
  const blockedUpload = uploads.find(response=>response.status===413)!;
  assert.equal((await blockedUpload.json()).error,'This company has reached its receipt storage limit.');
- const full = { receipts: 1000, bytes: before.bytes + bytes.length, jobs: before.jobs + 1 };
+ const full = { receipts: 1000, bytes: before.bytes + pdfBytes.length, jobs: before.jobs + 1 };
  assert.deepEqual(await usage(), full);
  await result(await uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'next.png', who), 413);
  assert.deepEqual(await usage(), full);
- await result(await uploadBytes(recipientReport,recipientLine,bytes,'image/png','blocked.png',recipient),413);
+ await result(await uploadPdf(recipientReport,recipientLine,recipient),413);
+ assert.equal(decode.mock.callCount(),2);
  const reclaimedAction={action:'reclaimDraftReceipts',confirm:true};
  assert.equal((await settingsPOST(request('/api/settings',recipient,reclaimedAction))).status,403);
  assert.equal((await settingsPOST(request('/api/settings',who,{action:'reclaimDraftReceipts'}))).status,400);
@@ -1247,12 +1538,20 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  let metadataFetches=0,statements=0;
  const byteFetches:number[]=[];
  const evidencePageSizes:number[]=[];
+ const restoreEvidenceReports:string[]=[];
+ let restoring=false;
  const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
   if(args.length)return Reflect.apply(realConnect,undefined,args);
   return realConnect().then(client=>{
    const query=client.query.bind(client);
    const release=client.release.bind(client);
    const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
+    if(restoring){
+     if(typeof text==='string'&&text.startsWith('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL')){
+      restoreEvidenceReports.push((args[0] as string[])[1]);
+     }
+     return Reflect.apply(query,undefined,[text,...args]);
+    }
     if(typeof text==='string'&&text.endsWith('FROM backup_rows'))metadataFetches++;
     statements++;
     await delay(12);
@@ -1271,7 +1570,6 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
   });
  });
  const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
- connect.mock.restore();
  assert.ok(metadataFetches>0&&metadataFetches<300,`expected bounded metadata fetches, saw ${metadataFetches}`);
  assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
  assert.ok(byteFetches.length>1&&byteFetches.length<60);
@@ -1279,10 +1577,15 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
  assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
  assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
- assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);
+ restoring=true;
+ const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;
+ connect.mock.restore();
+ assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
  const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
    JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
    WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);
+ assert.deepEqual(restoreEvidenceReports,[restoredDecision.report_id]);
  const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
  assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
  console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);

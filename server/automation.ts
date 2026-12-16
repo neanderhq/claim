@@ -12,6 +12,7 @@ import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
 import { assertInvitationCapacity } from './invitation-budget';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
+import { refreshSignupPublisher } from './signup-publisher';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; releaseReservation?:boolean; retryAfterSeconds?:number};
 type Job = {
@@ -618,7 +619,7 @@ export async function runManagedTick() {
   // Database claims and leases deduplicate work across overlapping invocations.
   await classifyLegacyAccountMail();
   const [,due,...delivery]=await Promise.all([
-    pruneRequestLimits(),queueDueReminders(20),
+    Promise.all([pruneRequestLimits(),refreshSignupPublisher()]),queueDueReminders(20),
     runJobs(undefined,2,'account-receipt'),
     runJobs(undefined,2,'account-reset'),
     runJobs(undefined,2,'account-enrollment'),

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 const companyId = '00000000-0000-4000-8000-000000000001';
 const reportId = '00000000-0000-4000-8000-000000000002';
 
-const company = { company_id: companyId, name: 'Browser test company', currency: 'EUR', role: 'admin' };
+const company = { id: 'member-1', company_id: companyId, name: 'Browser test company', currency: 'EUR', role: 'admin' };
 const user = { name: 'Browser Tester', email: 'browser@example.test', emailVerified: true };
 const report = { id: reportId, owner_id: 'member-1', title: 'Travel draft', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null, total_minor: '0' };
 
