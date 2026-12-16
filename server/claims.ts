@@ -8,6 +8,7 @@ import { inspectReceipt, receiptBody } from './receipts';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
+import { commentNoticeCapacity, pendingCommentNotices } from './comment-notices';
 
 const RECEIPT_LINE_COUNT_LIMIT = 10;
 const RECEIPT_LINE_BYTE_LIMIT = 30_000_000;
@@ -19,7 +20,7 @@ type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
   const expectedMember=request.headers.get('x-claim-member');
-  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Claim account has changed.');
+  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Claim account has changed.', 'account');
   if(request.method==='GET'){
     const origin=request.headers.get('origin');
     if(origin) sameOrigin(request);
@@ -32,11 +33,11 @@ async function claimActor(request:Request) {
   return a;
 }
 const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-async function current(c:PoolClient,a:Actor){const found=await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active',[a.id,a.company_id,a.user_id]);if(!found.rowCount)throw new HttpError(403,'Company access is no longer active.');return {...a,role:found.rows[0].role} as Actor;}
+async function current(c:PoolClient,a:Actor){const found=await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active',[a.id,a.company_id,a.user_id]);if(!found.rowCount)throw new HttpError(403,'Company access is no longer active.', 'company');return {...a,role:found.rows[0].role} as Actor;}
 async function companyLock(c:PoolClient,a:Actor){await c.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[a.company_id]);return current(c,a);}
 export async function scopedReport(c:PoolClient,a:Actor,id:string,edit=false) {
   const result=await c.query(`SELECT r.* FROM expense_reports r WHERE r.company_id=$1 AND r.id=$2 AND ${reportVisibility('$3','$4')}`,[a.company_id,id,a.id,a.role]);
-  const report=result.rows[0];if(!report)throw new HttpError(404,'Report not found.');
+  const report=result.rows[0];if(!report)throw new HttpError(404,'Report not found.', 'report');
   if(edit && (report.owner_id!==a.id || report.state!=='draft'))throw new HttpError(403,'Only the owner can edit a draft report.');
   return report;
 }
@@ -218,8 +219,36 @@ export async function mutateReport(request:Request){
       const comment=text(body.body,'Comment',4000),commentId=randomUUID();
       await c.query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[commentId,a.company_id,report.id,a.id,comment]);
       const recipientVisibility=reportVisibility('m.id','m.role');
-      const recipients=(await c.query(`SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4 WHERE m.company_id=$1 AND m.active AND m.id<>$3 AND (m.id=$2 OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked')) OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4)) AND ${recipientVisibility}`,[a.company_id,report.owner_id,a.id,report.id,report.revision])).rows;
-      for(const recipient of recipients)await queueEmail({report:{id:String(report.id),recipientId:recipient.id},to:String(recipient.email),subject:`Comment on ${report.title} · Claim`,text:`${a.name} added a comment to the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
+      const pending=await pendingCommentNotices(c,a.company_id,String(report.id));
+      const {fresh}=await commentNoticeCapacity(c,a.company_id);
+      const recipients=(await c.query<{id:string;email:string}>(`
+        SELECT id,email FROM (
+          SELECT DISTINCT ON (lower(u.email)) m.id,u.email,(m.id=$2) AS is_owner
+          FROM memberships m JOIN auth_user u ON u.id=m.user_id
+          JOIN expense_reports r ON r.company_id=m.company_id AND r.id=$4
+          WHERE m.company_id=$1 AND m.active AND m.id<>$3 AND (m.id=$2
+            OR m.id IN (SELECT approver_id FROM report_approvals WHERE company_id=$1 AND report_id=$4 AND revision=$5 AND decision NOT IN ('reassigned','revoked'))
+            OR m.id IN (SELECT author_id FROM report_comments WHERE company_id=$1 AND report_id=$4))
+            AND ${recipientVisibility}
+          ORDER BY lower(u.email),is_owner DESC,m.id
+        ) recipients
+        ORDER BY (lower(email)=ANY($6::text[])) DESC,is_owner DESC,id
+        LIMIT $7
+      `,[a.company_id,report.owner_id,a.id,report.id,report.revision,[...pending.keys()],pending.size+fresh])).rows;
+      let remaining=fresh;
+      for(const recipient of recipients){
+        const existing=pending.get(recipient.email.toLowerCase());
+        if(existing){
+          if(existing.accepts_coverage) await c.query('INSERT INTO comment_notice_coverage(job_id,comment_id) VALUES($1,$2)',[existing.id,commentId]);
+        }else if(remaining>0){
+          await queueEmail({
+            report:{id:String(report.id),recipientId:recipient.id},
+            to:recipient.email, subject:`Comment on ${report.title} · Claim`,
+            text:`There is a new comment on the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+          },`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
+          remaining--;
+        }
+      }
       await audit(c,a,'report.comment.created',String(report.id));return Response.json({commentId},{status:201});
     }
     if(body.action==='edit_comment'||body.action==='remove_comment'){

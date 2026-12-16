@@ -183,7 +183,8 @@ async function main(){
   const draftPage=await browser.newPage({ignoreHTTPSErrors:true});
   await verifyReportDraftRecovery(draftPage,{
     origin,companyId:draftCompany,otherCompanyId:companyId,owner:draftOwner,reviewer:draftReviewer,
-    reviewerCookies:(await admin.storageState()).cookies,password,reportId:draftReport,otherReportId:otherReport,otherTitle,
+    reviewerCookies:(await admin.storageState()).cookies,outsiderCookies:(await finance.storageState()).cookies,
+    password,reportId:draftReport,otherReportId:otherReport,otherTitle,
   });
 
   console.info(`PASS: Claim ${localCapture?'standalone build':'production image'} with PostgreSQL/TLS, four roles, managed provider fixtures, private receipt bytes, image/PDF OCR, immutable finance exports, browser gallery and edit/reseed/restart persistence.`);

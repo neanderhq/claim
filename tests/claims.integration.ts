@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
-import { query, getPool } from '../db/client';
+import { query, getPool, getCommentNoticeReservationPool } from '../db/client';
 import { Pool } from 'pg';
 import { completeSyntheticSignup } from '../scripts/synthetic-signup';
 import { GET, POST } from '../app/api/claims/route';
@@ -26,9 +26,10 @@ import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 import { parseCsv } from '../lib/csv';
-import { unseal } from '../server/email';
+import { seal, sealRequest, unseal } from '../server/email';
 import { transaction } from '../server/transaction';
 import { seedSyntheticCompany } from '../scripts/seed-synthetic';
+import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000';
 process.env.BACKUP_SIGNING_KEY??='test-only-backup-signing-key-32-bytes-minimum';
 const stableJson=(value:unknown):string=>value instanceof Date?JSON.stringify(value.toISOString()):Array.isArray(value)?`[${value.map(stableJson).join(',')}]`:value&&typeof value==='object'?`{${Object.entries(value as Record<string,unknown>).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`:JSON.stringify(value)??'null';
@@ -139,7 +140,25 @@ before(async()=>{
  for(const key of ['owner','manager'])await query('INSERT INTO team_members(company_id,team_id,member_id,manager) VALUES($1,$2,$3,$4)',[company,team,people[key].id,key==='manager']);
 });
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
-after(async()=>{await getPool().end();});
+after(async()=>{await Promise.all([getPool().end(),getCommentNoticeReservationPool().end()]);});
+
+async function withCommentMailFixture(
+ run:(aws:Awaited<ReturnType<typeof startAwsFixture>>)=>Promise<void>,
+ options?:Parameters<typeof startAwsFixture>[0],
+) {
+ const aws=await startAwsFixture(options);
+ const environment={...aws.environment,NODE_ENV:'production'};
+ const previous=Object.entries(environment).map(([key,value])=>[key,process.env[key],value] as const);
+ for(const [key,,value] of previous)process.env[key]=value;
+ try { await run(aws); }
+ finally {
+  for(const [key,value] of previous){
+   if(value===undefined)delete process.env[key];
+   else process.env[key]=value;
+  }
+  await aws.close();
+ }
+}
 
 test('another app process shares backup limits and admits an unrelated company',async()=>{
  const crossCompanyMembership=randomUUID();
@@ -938,6 +957,361 @@ test('reviewer access follows the current report assignment',async()=>{
   await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
   await query('UPDATE team_members SET manager=true WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
  }
+});
+
+test('comment notices coalesce, expire and stay within each company budget', async context => {
+ const tenant=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Comment delivery fixtures','EUR')",[tenant]);
+ await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,1000)',[tenant]);
+ for(const [alias,source,role] of [['noticeOwner','owner','employee'],['noticeAdmin','admin','admin']]){
+  const id=randomUUID();
+  people[alias]={...people[source],id,company:tenant};
+  await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,people[source].userId,role]);
+ }
+ const comment=(reportId:string,body:string,who='noticeAdmin')=>mutate({action:'comment',reportId,body},who,201);
+ const notices=(companyId:string,reportId:string)=>query<{id:string;status:string;payload:string;managed_request:string|null}>(`
+   SELECT j.id,j.status,j.payload,j.managed_request FROM delivery_jobs j
+   JOIN report_comments cm ON cm.company_id=j.company_id AND cm.id::text=split_part(j.event_key,':',2)
+   WHERE j.company_id=$1 AND cm.report_id=$2 AND j.event_key LIKE 'report-comment:%'
+ `,[companyId,reportId]);
+ const retryNotice=(id:string)=>settingsPOST(request('/api/settings','noticeAdmin',{action:'retryDelivery',id}));
+ const report=await create('noticeOwner');
+ const first=await comment(report,'Initial note');
+ const {rows:[original]}=await notices(tenant,report);
+ assert.ok(original);
+ for(let index=0;index<12;index++) await comment(report,`Pending note ${index}`);
+ assert.deepEqual((await notices(tenant,report)).rows,[original]);
+ assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1',[original.id])).rowCount,12);
+ const managedRequest=sealRequest(JSON.stringify({to:[unseal(original.payload).to]}));
+ await query("UPDATE delivery_jobs SET status='retry',managed_phase='prepared',managed_request=$2,attempts=1 WHERE id=$1",[original.id,managedRequest]);
+ await comment(report,'Follow-up note');
+ const last=await comment(report,'Another follow-up');
+ const saved=(await view(report,'noticeOwner')).comments as {id:string}[];
+ assert.equal(saved.length,15);
+ assert.deepEqual((await notices(tenant,report)).rows,[{...original,status:'retry',managed_request:managedRequest}]);
+ assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',
+  [original.id,last.commentId])).rowCount,1);
+
+ // Leave only the comment covered after the throttle visible.
+ const coveredBeforeThrottle=saved.filter(({id})=>id!==last.commentId).map(({id})=>id);
+ assert.ok(coveredBeforeThrottle.includes(first.commentId));
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=ANY($1::uuid[])',[coveredBeforeThrottle]);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[original.id]);
+
+ // Save a visible comment after the worker has read eligibility, before cancellation.
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[last.commentId]);
+ const pool=getPool(), realConnect=pool.connect.bind(pool);
+ let checkouts=0;
+ let coveredDuringClaim=false;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length || ++checkouts!==4) return Reflect.apply(realConnect,undefined,args);
+  connect.mock.restore();
+  return (async ()=>{
+   const claimed=(await notices(tenant,report)).rows[0];
+   assert.equal(claimed.status,'processing');
+   const {commentId}=await comment(report,'Comment saved during the delivery claim');
+   coveredDuringClaim=Boolean((await query(
+    'SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',[original.id,commentId],
+   )).rowCount);
+   return realConnect();
+  })();
+ });
+ try { await runJobs(undefined,1,'company'); }
+ finally { connect.mock.restore(); }
+ assert.ok(coveredDuringClaim);
+ assert.deepEqual((await notices(tenant,report)).rows,[{...original,status:'retry',managed_request:managedRequest}]);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[original.id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(tenant,report)).rows[0].status,'qa_blocked');
+
+ await comment(report,'Employee reply','noticeOwner');
+ await comment(report,'Employee follow-up','noticeOwner');
+ const replies=(await notices(tenant,report)).rows.filter(job=>job.id!==original.id);
+ assert.equal(replies.length,1);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[replies[0].id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(tenant,report)).rows.find(job=>job.id===replies[0].id)?.status,'qa_blocked');
+
+ // A newer job for this recipient blocks a manual retry of the earlier one.
+ await query("UPDATE delivery_jobs SET status='failed' WHERE id=$1",[original.id]);
+ await comment(report,'A later note');
+ const replacement=(await notices(tenant,report)).rows.find(job=>job.status==='pending');
+ assert.ok(replacement);
+ assert.equal((await retryNotice(original.id)).status,409);
+
+ const a=await create('noticeOwner'),b=await create('noticeOwner'),failedReport=await create('noticeOwner');
+ await comment(failedReport,'Notice awaiting an administrator retry');
+ const {rows:[failed]}=await notices(tenant,failedReport);
+ assert.ok(failed);
+ await query("UPDATE delivery_jobs SET status='failed' WHERE id=$1",[failed.id]);
+ const fillers=await query<{id:string}>(`
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,status,managed_phase,managed_request,next_at,provider_id)
+   SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@example.test',
+     '','uncertain','unknown',$2,now(),'fixture-provider' FROM generate_series(1,18)
+   RETURNING id
+ `,[tenant,managedRequest]);
+ await Promise.all([comment(a,'First report note'),comment(b,'Second report note')]);
+ assert.equal((await view(a,'noticeOwner')).comments.length,1);
+ assert.equal((await view(b,'noticeOwner')).comments.length,1);
+ const admitted=[...(await notices(tenant,a)).rows,...(await notices(tenant,b)).rows];
+ assert.equal(admitted.length,1);
+ assert.equal((await retryNotice(failed.id)).status,409);
+
+ const other=await create('foreign');
+ await comment(other,'Other company note','foreignAdmin');
+ const {rows:[otherNotice]}=await notices(second,other);
+ assert.ok(otherNotice);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherNotice.id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(second,other)).rows[0].status,'qa_blocked');
+
+ const fillerIds=fillers.rows.map(job=>job.id);
+ await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours' WHERE id=ANY($1)",[fillerIds]);
+ await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours' WHERE id=$1",[replacement.id]);
+ await runJobs(undefined,0);
+ assert.equal((await notices(tenant,report)).rows.find(job=>job.id===replacement.id)?.status,'expired');
+ const reconciled=await query<{status:string;next_at:string;managed_request:string;provider_id:string}>(
+   'SELECT status,next_at::text,managed_request,provider_id FROM delivery_jobs WHERE id=ANY($1)',[fillerIds]);
+ assert.equal(reconciled.rows.length,18);
+ assert.ok(reconciled.rows.every(job=>job.status==='uncertain' && job.next_at!=='infinity'
+   && job.managed_request===managedRequest && job.provider_id==='fixture-provider'));
+ const freshReport=await create('noticeOwner');
+ await comment(freshReport,'A new notice after expiry');
+ assert.equal((await notices(tenant,freshReport)).rows.length,1);
+ await result(await retryNotice(failed.id));
+ assert.equal((await notices(tenant,failedReport)).rows[0].status,'retry');
+
+ await query(`
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,status)
+   SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@example.test','','provider_accepted'
+   FROM generate_series(1,100)
+ `,[tenant]);
+ const dailyReport=await create('noticeOwner');
+ await comment(dailyReport,'Saved after the daily limit');
+ assert.equal((await view(dailyReport,'noticeOwner')).comments.length,1);
+ assert.equal((await notices(tenant,dailyReport)).rows.length,0);
+
+ const legacyReport=await create('noticeOwner');
+ const legacyIds=[randomUUID(),randomUUID(),randomUUID(),randomUUID()];
+ const {to,subject,text}=unseal(original.payload);
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+   SELECT id,$2,$3,$4,'Legacy note' FROM unnest($1::uuid[]) AS comments(id)`,[legacyIds,tenant,legacyReport,people.noticeAdmin.id]);
+ const legacy=(await query<{id:string}>(`INSERT INTO delivery_jobs
+   (id,company_id,event_key,payload,status,managed_phase,managed_request,next_at)
+   SELECT gen_random_uuid(),$1,'report-comment:'||anchor||':'||$2,$3,status,phase,body,due
+   FROM (VALUES ($4::text,'pending',NULL,NULL,'-infinity'::timestamptz),
+     ($5,'pending',NULL,NULL,now()),($6,'queued','receipted',$8,'infinity'),
+     ($7,'retry','unknown',$8,now())) AS jobs(anchor,status,phase,body,due)
+   RETURNING id`,[tenant,to,seal({to,subject,text}),...legacyIds,managedRequest])).rows;
+ const backlog=(await query<{id:string}>(`
+   WITH reports AS (
+     INSERT INTO expense_reports(id,company_id,owner_id,title,currency)
+     SELECT gen_random_uuid(),$1,$2,'Existing comment notice','EUR' FROM generate_series(1,21)
+     RETURNING id
+   ), comments AS (
+     INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+     SELECT gen_random_uuid(),$1,id,$3,'Existing note' FROM reports RETURNING id
+   )
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,status,next_at,managed_phase,managed_request)
+   SELECT gen_random_uuid(),$1,'report-comment:'||id||':'||$4,$5,'retry',now(),'unknown',$6
+   FROM comments RETURNING id
+ `,[tenant,people.noticeOwner.id,people.noticeAdmin.id,to,seal({to,subject,text}),managedRequest])).rows;
+ const otherLegacy=await create('foreign');
+ await comment(otherLegacy,'Other company notice during the upgrade','foreignAdmin');
+ const {rows:[otherLegacyNotice]}=await notices(second,otherLegacy);
+ assert.ok(otherLegacyNotice);
+ const migration=await readFile(new URL('../drizzle/0016_comment_notice_coverage.sql',import.meta.url),'utf8');
+ const [lockComments,lockJobs,,,coalesce]=migration.split('--> statement-breakpoint');
+ await transaction(async client=>{
+  await client.query(lockComments);
+  await client.query(lockJobs);
+  await client.query(coalesce);
+ });
+ const retained=await query<{count:number}>(`
+  SELECT count(*)::int FROM delivery_jobs
+  WHERE company_id=$1 AND event_key LIKE 'report-comment:%' AND status IN ('pending','retry')
+ `,[tenant]);
+ assert.equal(retained.rows[0].count,20);
+ const overflow=await query<{id:string}>(`
+  SELECT id FROM delivery_jobs WHERE id=ANY($1::uuid[])
+    AND status='uncertain' AND comment_notice_receipt_only AND managed_request=$2
+ `,[backlog.map(row=>row.id),managedRequest]);
+ assert.ok(overflow.rowCount);
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[legacyIds[0]]);
+ await runJobs(undefined,1,'company');
+ const afterLegacy=(await notices(tenant,legacyReport)).rows.filter(job=>legacy.some(row=>row.id===job.id));
+ assert.equal(afterLegacy.length,4);
+ assert.deepEqual(afterLegacy.map(job=>job.status).sort(),['cancelled','qa_blocked','queued','uncertain']);
+ assert.equal(afterLegacy.find(job=>job.status==='queued')?.managed_request,managedRequest);
+ const excess=afterLegacy.find(job=>job.status==='uncertain');
+ assert.ok(excess);
+ assert.equal(excess.managed_request,managedRequest);
+ await withCommentMailFixture(async aws=>{
+  // One receipt-only job was interrupted after claiming. It must still look up the receipt.
+  await query("UPDATE delivery_jobs SET status='processing',next_at='-infinity' WHERE id=$1",[excess.id]);
+  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[overflow.rows[0].id]);
+  await runJobs(fetch,2,'company');
+  assert.deepEqual(aws.receiptReads.sort(),['claim-'+excess.id,'claim-'+overflow.rows[0].id].sort());
+  assert.equal(aws.emailRequests.length,0);
+ });
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherLegacyNotice.id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(second,otherLegacy)).rows[0].status,'qa_blocked');
+ await query("UPDATE delivery_jobs SET next_at='infinity' WHERE company_id=$1",[tenant]);
+});
+
+test('comment delivery rechecks access before reserving and reserves with a busy application pool', async context=>{
+ const owner=people.foreignQuota;
+ const report=await create('foreignQuota');
+ const throttleReport=await create('foreignQuota');
+ const backoffReport=await create('foreignQuota');
+ const otherReport=await create('owner');
+ const otherComment=await mutate({action:'comment',reportId:otherReport,body:'Another company notice'},'admin',201);
+ const {rows:[otherNotice]}=await query<{id:string}>(
+  'SELECT id FROM delivery_jobs WHERE event_key LIKE $1',[`report-comment:${otherComment.commentId}:%`],
+ );
+ assert.ok(otherNotice);
+ await query("UPDATE delivery_jobs SET next_at='infinity' WHERE id=$1",[otherNotice.id]);
+ const recipient='comment-reservation@example.invalid';
+ const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[owner.userId]);
+ const addNotice=async(reportId=report)=>{
+  const anchor=randomUUID(), id=randomUUID();
+  await query("INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,'Fixture note')",
+   [anchor,owner.company,reportId,people.foreignAdmin.id]);
+  const payload=seal({to:recipient,subject:'Comment on a report',text:'A new comment was saved.',
+   report:{id:reportId,recipientId:owner.id}});
+  await query("INSERT INTO delivery_jobs(id,company_id,event_key,payload,next_at) VALUES($1,$2,$3,$4,'-infinity')",
+   [id,owner.company,`report-comment:${anchor}:${recipient}`,payload]);
+  return {anchor,id};
+ };
+ const readJob=async(id:string)=>(await query(
+  'SELECT status,managed_phase,managed_request,attempts FROM delivery_jobs WHERE id=$1',[id],
+ )).rows[0];
+ await query('UPDATE auth_user SET email=$1 WHERE id=$2',[recipient,owner.userId]);
+ try {
+  await withCommentMailFixture(async aws=>{
+   const denied=await addNotice();
+   const pool=getPool(), realConnect=pool.connect.bind(pool);
+   let checkouts=0, removed=false;
+   const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+    if(args.length || ++checkouts!==4)return Reflect.apply(realConnect,undefined,args);
+    connect.mock.restore();
+    return (async()=>{
+     removed=Boolean((await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[denied.anchor])).rowCount);
+     return realConnect();
+    })();
+   });
+   try { await runJobs(fetch,1,'company'); }
+   finally { connect.mock.restore(); }
+   assert.ok(removed);
+   assert.deepEqual(await readJob(denied.id),{status:'cancelled',managed_phase:null,managed_request:null,attempts:0});
+   assert.equal(aws.emailRequests.length+aws.receiptReads.length,0);
+
+   const allowed=await addNotice();
+   const occupied=[];
+   try {
+    for(let i=1;i<(pool.options.max??5);i++)occupied.push(await pool.connect());
+    await runJobs(async(input,init)=>{
+     const reservationPool=getCommentNoticeReservationPool();
+     const {rows:[reserved]}=await reservationPool.query(
+      'SELECT managed_phase,managed_request,attempts FROM delivery_jobs WHERE id=$1',[allowed.id],
+     );
+     assert.deepEqual([reserved.managed_phase,Boolean(reserved.managed_request),reserved.attempts],['unknown',true,1]);
+     await assert.rejects(reservationPool.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE NOWAIT',[owner.company]),
+      {code:'55P03'});
+     return fetch(input,init);
+    },1,'company');
+   } finally { for(const client of occupied)client.release(); }
+   assert.equal((await readJob(allowed.id)).status,'queued');
+   assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+allowed.id]);
+
+   const aged=await addNotice(), interrupted=await addNotice();
+   const storedBody=sealRequest(JSON.stringify({to:[recipient],subject:'Comment on a report',text:'Fixture',html:'<p>Fixture</p>'}));
+   await query(`
+    UPDATE delivery_jobs SET created_at=now()-interval '25 hours',managed_phase='unknown',
+      managed_request=$3,attempts=1,status=CASE WHEN id=$1 THEN 'retry' ELSE 'processing' END
+    WHERE id IN ($1,$2)
+   `,[aged.id,interrupted.id,storedBody]);
+   await runJobs(fetch,2,'company');
+   assert.deepEqual(aws.receiptReads.sort(),['claim-'+aged.id,'claim-'+interrupted.id].sort());
+   assert.equal(aws.emailRequests.length,1);
+   for(const {id} of [aged,interrupted]){
+    assert.deepEqual(await readJob(id),{status:'uncertain',managed_phase:'unknown',managed_request:storedBody,attempts:1});
+   }
+   const receiptOnly=await query('SELECT 1 FROM delivery_jobs WHERE id=ANY($1::uuid[]) AND comment_notice_receipt_only',
+    [[aged.id,interrupted.id]]);
+   assert.equal(receiptOnly.rowCount,2);
+   await query(`
+    UPDATE delivery_jobs SET created_at=now()-interval '49 hours',next_at='-infinity'
+    WHERE id=ANY($1::uuid[])
+   `,[[aged.id,interrupted.id]]);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherNotice.id]);
+   await runJobs(fetch,1,'company');
+   assert.equal((await readJob(otherNotice.id)).status,'qa_blocked');
+   assert.equal(aws.receiptReads.length,2);
+   const parked=await query(`
+    SELECT 1 FROM delivery_jobs WHERE id=ANY($1::uuid[]) AND status='uncertain'
+      AND next_at='infinity' AND managed_phase='unknown' AND managed_request=$2
+   `,[[aged.id,interrupted.id],storedBody]);
+   assert.equal(parked.rowCount,2);
+
+   const throttled=await addNotice(throttleReport);
+   let followUpId:string|undefined;
+   let reservedRequest:unknown;
+   const throttleConnect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+    if(args.length || aws.emailRequests.at(-1)?.status!==429)return Reflect.apply(realConnect,undefined,args);
+    throttleConnect.mock.restore();
+    return (async()=>{
+     const inFlight=await readJob(throttled.id);
+     assert.equal(inFlight.status,'processing');
+     assert.equal(inFlight.managed_phase,'unknown');
+     reservedRequest=inFlight.managed_request;
+     const followUp=await mutate({action:'comment',reportId:throttleReport,body:'Saved while the gateway throttle is being finalized'},
+      'foreignAdmin',201);
+     followUpId=followUp.commentId;
+     return realConnect();
+    })();
+   });
+   try { await runJobs(fetch,1,'company'); }
+   finally { throttleConnect.mock.restore(); }
+   assert.ok(followUpId && reservedRequest);
+   assert.deepEqual(await readJob(throttled.id),
+    {status:'retry',managed_phase:'prepared',managed_request:reservedRequest,attempts:1});
+   assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',
+    [throttled.id,followUpId])).rowCount,1);
+   assert.equal((await query('SELECT 1 FROM delivery_jobs WHERE event_key LIKE $1',[`report-comment:${followUpId}:%`])).rowCount,0);
+   await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[throttled.anchor]);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[throttled.id]);
+   await runJobs(fetch,1,'company');
+   assert.equal((await readJob(throttled.id)).status,'queued');
+   const requests=aws.emailRequests.filter(({key})=>key==='claim-'+throttled.id);
+   assert.deepEqual(requests.map(({status})=>status),[429,202]);
+   assert.equal(requests[0].body,requests[1].body);
+   assert.equal((await readJob(throttled.id)).managed_request,reservedRequest);
+
+   const ambiguous=await addNotice(backoffReport);
+   await runJobs(fetch,1,'company');
+   const backedOff=await readJob(ambiguous.id);
+   assert.equal(backedOff.status,'retry');
+   assert.equal(backedOff.managed_phase,'unknown');
+   assert.ok(backedOff.managed_request);
+   const followUp=await mutate({action:'comment',reportId:backoffReport,body:'Saved during notification backoff'},
+    'foreignAdmin',201);
+   assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',
+    [ambiguous.id,followUp.commentId])).rowCount,1);
+   assert.deepEqual(await readJob(ambiguous.id),backedOff);
+   assert.equal((await query('SELECT 1 FROM delivery_jobs WHERE event_key LIKE $1',
+    [`report-comment:${followUp.commentId}:%`])).rowCount,0);
+   await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[ambiguous.anchor]);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[ambiguous.id]);
+   await runJobs(fetch,1,'company');
+   assert.equal((await readJob(ambiguous.id)).status,'queued');
+   const replays=aws.emailRequests.filter(({key})=>key==='claim-'+ambiguous.id);
+   assert.deepEqual(replays.map(({status})=>status),[503,202]);
+   assert.equal(replays[0].body,replays[1].body);
+   assert.equal((await readJob(ambiguous.id)).managed_request,backedOff.managed_request);
+  },{emailResponses:[202,429,202,503]});
+ } finally { await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,owner.userId]); }
 });
 
 test('removed comments and withdrawn reports cancel unsent notices for recipients who still have access', async () => {

@@ -1,6 +1,7 @@
 // Adapted from the named team_esignature automation, delivery schema and tick route.
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { getCommentNoticeReservationPool } from '../db/client';
 import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
@@ -11,6 +12,7 @@ import { runOcrJobs } from './ocr';
 import { appOrigin } from './config';
 import { matchesTick, tickToken } from './scheduling';
 import { assertInvitationCapacity } from './invitation-budget';
+import { canRequeueCommentNotice, commentNoticeWindow, outstandingCommentNotice, recentCommentNotice, unsentCommentNotice } from './comment-notices';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 import { refreshSignupPublisher } from './signup-publisher';
 type Phase = 'prepared' | 'unknown' | 'receipted';
@@ -18,6 +20,7 @@ type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase;
 type Job = {
   id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; created_at_exact:string;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
+  comment_notice_receipt_only:boolean;
 };
 
 const reminderRecipients = `
@@ -40,6 +43,15 @@ const legacyFirstRevisionAt = (queuedAt: string) => `r.revision=1 AND EXISTS (
   SELECT 1 FROM report_revisions revision
   WHERE revision.company_id=r.company_id AND revision.report_id=r.id
     AND revision.revision=1 AND revision.created_at<=${queuedAt}
+)`;
+const isCommentNotice = (eventKey:string) => eventKey.startsWith('report-comment:');
+const hasCoveredComment = (jobId:string, anchorId:string) => `(
+  EXISTS (SELECT 1 FROM report_comments comment WHERE comment.id=${anchorId}
+    AND comment.company_id=r.company_id AND comment.report_id=r.id AND comment.removed_at IS NULL)
+  OR EXISTS (SELECT 1 FROM comment_notice_coverage coverage
+    JOIN report_comments comment ON comment.id=coverage.comment_id
+    WHERE coverage.job_id=${jobId} AND comment.company_id=r.company_id
+      AND comment.report_id=r.id AND comment.removed_at IS NULL)
 )`;
 
 export { emailConfigured };
@@ -161,16 +173,13 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
           AND (r.revision=$10::integer OR ($10::integer IS NULL AND ${legacyFirstRevisionAt('$13')}))
           AND ($10::integer IS NOT NULL OR $11=$12||r.title)
         ))
-        AND ($8::uuid IS NULL OR EXISTS (
-          SELECT 1 FROM report_comments comment WHERE comment.company_id=r.company_id
-            AND comment.report_id=r.id AND comment.id=$8 AND comment.removed_at IS NULL
-        ))
+        AND ($8::uuid IS NULL OR ${hasCoveredComment('$14','$8')})
         AND (($6::uuid IS NULL AND (NOT $7::boolean OR r.owner_id=m.id)) OR EXISTS (
           SELECT 1 FROM report_approvals ap WHERE ap.company_id=r.company_id AND ap.report_id=r.id
             AND ap.approver_id=m.id AND ${pendingApproval} AND ($6::uuid IS NULL OR ap.id=$6)
         ))
     `,[job.company_id,id,recipientId,message.to,role??null,approvalId??null,reminder,reportComment?.[1]??null,
-      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at_exact])).rowCount);
+      reportReminder?.[2]??null,reportReminder?.[4]??null,message.subject,reminderSubject,job.created_at_exact,job.id])).rowCount);
   }
   const legacyApproval = job.event_key.match(/^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i)?.[1];
   if (legacyApproval) {
@@ -211,10 +220,11 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
       JOIN expense_reports r ON r.company_id=comment.company_id AND r.id=comment.report_id
       JOIN memberships m ON m.company_id=comment.company_id
       JOIN auth_user u ON u.id=m.user_id
-      WHERE comment.company_id=$1 AND comment.id=$2 AND comment.removed_at IS NULL
+      WHERE comment.company_id=$1 AND comment.id=$2
+        AND ${hasCoveredComment('$4','$2')}
         AND m.active AND lower(u.email)=lower($3)
         AND ${reportVisibility('m.id','m.role')}
-    `,[job.company_id,commentId,message.to])).rowCount);
+    `,[job.company_id,commentId,message.to,job.id])).rowCount);
   }
   if (!job.event_key.startsWith('invitation:')) {
     // Old report jobs lack a trustworthy recipient binding.
@@ -243,7 +253,7 @@ async function ineligibleEmailReason(c: PoolClient, job: Job, message: Message) 
 async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | null> {
   const key = 'claim-' + job.id;
   const mayHaveSubmitted = job.managed_phase==='unknown' || job.managed_phase==='receipted';
-  let lookup = job.managed_phase==='receipted' || job.prior_status==='uncertain';
+  let lookup = job.comment_notice_receipt_only || job.managed_phase==='receipted' || job.prior_status==='uncertain';
   const message = lookup ? null : unseal(job.payload);
   const reason = message ? await transaction(async c => {
     // Read eligibility and the cancellation reason from the same due-date snapshot.
@@ -264,6 +274,18 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
       : {status:'not_configured',detail:'Neander managed email is unavailable'};
   }
 
+  const commentNotice = Boolean(job.company_id) && isCommentNotice(job.event_key);
+  const reserve = (body:string) => {
+    const sql = `
+    UPDATE delivery_jobs SET managed_request=COALESCE(managed_request,$3),
+      managed_phase='unknown',attempts=attempts+1
+    WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz
+    `;
+    const values=[job.id,job.claim_until,job.managed_request??sealRequest(body)];
+    return commentNotice
+      ? getCommentNoticeReservationPool().query(sql,values)
+      : transaction(c => c.query(sql,values));
+  };
   let body: string | undefined;
   if (!lookup && message) {
     if (job.managed_request) body = unsealRequest(job.managed_request);
@@ -273,12 +295,7 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
     }
     // Save the exact request and reserve one attempt before touching the gateway.
     // A process reaped after this point can replay the same key and bytes.
-    const saved=await transaction(c => c.query(`
-      UPDATE delivery_jobs SET managed_request=COALESCE(managed_request,$3),
-        managed_phase='unknown',attempts=attempts+1
-      WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz
-    `,[job.id,job.claim_until,job.managed_request??sealRequest(body!)]));
-    if (!saved.rowCount) return null;
+    if (!commentNotice && !(await reserve(body)).rowCount) return null;
   }
   const send = (requestBody: string | undefined) => emailRequest(key,requestBody,transport).catch(() => null);
   let res: Response | null;
@@ -291,21 +308,41 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
       const company = await c.query('SELECT id FROM companies WHERE id=$1 FOR SHARE',[job.company_id]);
       const reason = company.rowCount ? await ineligibleEmailReason(c,job,message) : 'Company is unavailable';
       if (reason) return {eligible:false as const,reason};
+      // Keep comment coverage writable until the locked eligibility check.
+      if (commentNotice) {
+        // A notice can age out while waiting for the company lock.
+        const {rows:[notice]}=await c.query<{within_window:boolean}>(
+          `SELECT $1::timestamptz > clock_timestamp() - ${commentNoticeWindow} AS within_window`,[job.created_at_exact],
+        );
+        if (!notice.within_window) return 'comment_window_closed' as const;
+        const reservation=await reserve(body!).catch(() => null);
+        if (!reservation) return 'reservation_unavailable' as const;
+        if (!reservation.rowCount) return 'claim_lost' as const;
+      }
       submissionStarted=true;
       return {eligible:true as const,response:await send(body)};
     }).catch((error: unknown)=>{
       if (!submissionStarted && error && typeof error==='object' && 'code' in error && error.code==='55P03') return 'lock_busy' as const;
       throw error;
     });
+    if (submission==='claim_lost') return null;
+    if (submission==='reservation_unavailable') return {
+      status:'retry',detail:'The delivery attempt could not be reserved',
+    };
     if (submission==='lock_busy') return {
       status:'retry',
-      releaseReservation:true,
+      releaseReservation:!commentNotice,
       detail:'Company access is changing; the gateway was not contacted for this attempt',
     };
-    if (submission.eligible) res=submission.response;
+    if (submission==='comment_window_closed') {
+      if (!mayHaveSubmitted) return {status:'expired',detail:expiredCommentDetail};
+      lookup=true;
+      res=await send(undefined);
+    } else if (submission.eligible) res=submission.response;
     else {
       if (submission.reason==='deferred') return {status:'retry',detail:'Password update is in progress',retryAfterSeconds:60,releaseReservation:true};
       if (!mayHaveSubmitted) {
+        if (commentNotice) return {status:'cancelled',detail:submission.reason};
         return submission.reason===reminderDateChanged
           ? {status:'cancelled',detail:submission.reason,releaseReservation:true}
           : {status:'cancelled',detail:submission.reason,phase:'prepared'};
@@ -353,6 +390,8 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   )).rows[0];
   if (!row || !canRetryDelivery(row.status,row.attempts,row.managed_phase,row.has_payload)) return 0;
   if (row.status==='failed' && row.event_key.startsWith('invitation:')) await assertInvitationCapacity(client,companyId,0,1);
+  if (row.event_key.startsWith('report-comment:') &&
+    !await canRequeueCommentNotice(client,companyId,id,row.status==='not_configured')) return 0;
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
@@ -366,12 +405,20 @@ const overdueInvitationReceipt = `COALESCE(managed_phase IN ('unknown','receipte
     AND delivery_jobs.event_key='invitation:' || i.id::text AND i.expires_at<now()-interval '1 day'
 )`;
 const expiredReceiptDetail = 'The invitation expired and the automatic receipt lookup window ended without confirmation';
+const overdueCommentNotice = `event_key LIKE 'report-comment:%'
+  AND (${unsentCommentNotice}) AND NOT (${recentCommentNotice})`;
+const expiredCommentDetail = 'The comment notification window expired';
+// Allow another day for receipts after the 24-hour submission window closes.
+const overdueCommentReceipt = `event_key LIKE 'report-comment:%'
+  AND managed_phase IN ('unknown','receipted') AND created_at <= now() - interval '48 hours'`;
+const expiredCommentReceiptDetail = 'The automatic comment receipt lookup window ended without confirmation';
 
 export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
-      SET status=CASE WHEN managed_phase IN ('prepared','unknown') AND attempts<5 THEN 'retry' ELSE 'uncertain' END,
+      SET status=CASE WHEN NOT comment_notice_receipt_only AND attempts<5 AND (managed_phase IN ('prepared','unknown')
+        OR (event_key LIKE 'report-comment:%' AND (${unsentCommentNotice}))) THEN 'retry' ELSE 'uncertain' END,
         last_error='Email worker was interrupted before it recorded the outcome'
       WHERE status='processing' AND next_at<now() RETURNING id,status
     `);
@@ -379,13 +426,21 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
     const overdue=await client.query(`
       WITH overdue AS (
         SELECT id FROM delivery_jobs
-        WHERE next_at<>'infinity' AND status IN ('queued','uncertain','retry') AND ${overdueInvitationReceipt}
+        WHERE next_at<>'infinity' AND (
+          (status IN ('queued','uncertain','retry') AND ${overdueInvitationReceipt})
+          OR (status<>'processing' AND ${outstandingCommentNotice} AND (${overdueCommentReceipt}))
+          OR (status<>'processing' AND ${outstandingCommentNotice} AND ${overdueCommentNotice})
+        )
         ORDER BY next_at,id LIMIT 100 FOR UPDATE SKIP LOCKED
       )
-      UPDATE delivery_jobs SET status='uncertain',next_at='infinity',last_error=$1
-      FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id
-    `,[expiredReceiptDetail]);
-    for (const row of overdue.rows) await attempt(client,row.id,{status:'uncertain',detail:expiredReceiptDetail});
+      UPDATE delivery_jobs SET
+        status=CASE WHEN managed_phase IN ('unknown','receipted') THEN 'uncertain' ELSE 'expired' END,
+        next_at='infinity',
+        last_error=CASE WHEN (${overdueCommentReceipt}) THEN $3
+          WHEN event_key LIKE 'report-comment:%' THEN $2 ELSE $1 END
+      FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id,status,last_error
+    `,[expiredReceiptDetail,expiredCommentDetail,expiredCommentReceiptDetail]);
+    for (const row of overdue.rows) await attempt(client,row.id,{status:row.status,detail:row.last_error});
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
@@ -396,7 +451,8 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         WHERE next_at<=now() AND (
           (status IN ('pending','retry','not_configured','disabled') AND attempts<5)
           OR (status IN ('queued','uncertain') AND managed_phase IN ('unknown','receipted'))
-        ) AND NOT (${overdueInvitationReceipt})
+        ) AND NOT (${overdueInvitationReceipt}) AND NOT (${overdueCommentNotice})
+          AND NOT COALESCE((${overdueCommentReceipt}),false)
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
@@ -425,7 +481,11 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           ELSE 2
         END,(event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
-      UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes'
+      UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes',
+        comment_notice_receipt_only=j.comment_notice_receipt_only OR (
+          j.event_key LIKE 'report-comment:%' AND j.managed_phase IS NOT DISTINCT FROM 'unknown'
+          AND (due.status='uncertain' OR NOT (j.${recentCommentNotice}))
+        )
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,j.created_at::text AS created_at_exact,
         (SELECT name FROM companies WHERE id=j.company_id) AS company_name
@@ -438,9 +498,17 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
       result={status:'uncertain',detail:'Claim could not read or finalize the queued request'};
     }
     if (!result) continue;
-    const delivery = result;
-    const delay = result.retryAfterSeconds ?? (result.status==='queued' ? 60 : result.status==='uncertain' ? 300 : 120*2**job.attempts);
+    let delivery = result;
     const finalized = await transaction(async client => {
+      if (delivery.status==='cancelled' && job.company_id && isCommentNotice(job.event_key)) {
+        // Comment writers take an exclusive company lock before adding coverage.
+        // Hold the shared lock from the last eligibility check through cancellation.
+        await client.query('SELECT id FROM companies WHERE id=$1 FOR SHARE',[job.company_id]);
+        if (!await ineligibleEmailReason(client,job,unseal(job.payload))) {
+          delivery={status:'retry',detail:'Comment notification is eligible again',retryAfterSeconds:0};
+        }
+      }
+      const delay = delivery.retryAfterSeconds ?? (delivery.status==='queued' ? 60 : delivery.status==='uncertain' ? 300 : 120*2**job.attempts);
       const updated=await client.query(`
         UPDATE delivery_jobs SET status=$3,last_error=$4,provider_id=$5,
           managed_phase=CASE WHEN $8 THEN $9 ELSE COALESCE($6,managed_phase) END,
