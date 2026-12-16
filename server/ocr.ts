@@ -6,6 +6,7 @@ import { transaction } from './transaction';
 import { query } from '../db/client';
 import type { Extraction } from './ocr-extract';
 class ExtractionTimedOut extends Error {}
+const shortScheduleTimeout='This receipt needs more time. Choose Retry local extraction to run it now.';
 const maxWorkerMs=60_000;
 const maxStartDelayMs=30_000;
 const leaseMs=maxStartDelayMs+maxWorkerMs+30_000; // Include time for worker teardown.
@@ -59,12 +60,13 @@ async function claimOcrJob(token:string,receiptId:string|null){
     }
     const {rows:[job]}=await c.query<{id:string;receipt_id:string;company_id:string;locale:string}>(`
       UPDATE receipt_jobs SET status='running',attempts=attempts+1,lease_token=$1,
-        next_at=now()+$3::int*interval '1 millisecond'
-      WHERE id=(SELECT id FROM receipt_jobs WHERE kind='ocr' AND status='queued' AND attempts<3
+        last_error=NULL,next_at=now()+$3::int*interval '1 millisecond'
+      WHERE id=(SELECT id FROM receipt_jobs WHERE kind='ocr' AND attempts<3
+        AND (status='queued' OR (status='failed' AND last_error=$4))
         AND (($2::uuid IS NULL AND next_at<=now()) OR receipt_id=$2)
         ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id,receipt_id,company_id,locale
-    `,[token,receiptId,leaseMs]);
+    `,[token,receiptId,leaseMs,shortScheduleTimeout]);
     if(!job)return;
     await c.query(`
       UPDATE ocr_worker_slots SET lease_token=$1,expires_at=now()+$2::int*interval '1 millisecond'
@@ -97,7 +99,7 @@ export async function runOcrJobs(max=3,{budgetMs=maxWorkerMs,receiptId=null}:{bu
       await query('UPDATE receipt_jobs SET status=$1,result=$2,last_error=NULL,lease_token=NULL WHERE id=$3 AND lease_token=$4',[status,JSON.stringify(result),job.id,token]);
     }catch(error){
       const needsLongerRun=error instanceof ExtractionTimedOut&&budgetMs<maxWorkerMs;
-      const detail=needsLongerRun?'This receipt needs more time. Choose Retry local extraction to run it now.':error instanceof Error?error.message:'Extraction failed.';
+      const detail=needsLongerRun?shortScheduleTimeout:error instanceof Error?error.message:'Extraction failed.';
       await query("UPDATE receipt_jobs SET status='failed',last_error=$1,lease_token=NULL,attempts=attempts-$4 WHERE id=$2 AND lease_token=$3",[detail,job.id,token,needsLongerRun?1:0]);
     }finally{
       await query('UPDATE ocr_worker_slots SET lease_token=NULL,expires_at=NULL WHERE id=$1 AND lease_token=$2',[slotId,token]);
