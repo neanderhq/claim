@@ -8,6 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
+import { GoogleAuth, IdTokenClient } from 'google-auth-library';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -140,14 +141,20 @@ test('auth rate limits use canonical action buckets and prune expired rows', asy
     SELECT lpad(to_hex(n), 64, '0'), 1, now() - interval '1 minute'
     FROM generate_series(1, 4097) AS fixture(n)
   `);
-  await runManagedTick();
-  const remaining = await counts();
-  for (const key of activeKeys) assert.equal(remaining.get(key), 1);
-  assert.equal(remaining.size, activeKeys.length + 1);
-  assert.equal((await query('SELECT key FROM request_limits WHERE expires_at < now()')).rowCount, 1);
+  const publisherUrl = process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
+  delete process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
+  try {
+    await runManagedTick();
+    const remaining = await counts();
+    for (const key of activeKeys) assert.equal(remaining.get(key), 1);
+    assert.equal(remaining.size, activeKeys.length + 1);
+    assert.equal((await query('SELECT key FROM request_limits WHERE expires_at < now()')).rowCount, 1);
 
-  await runManagedTick();
-  assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
+    await runManagedTick();
+    assert.deepEqual(await counts(), new Map(activeKeys.map(key => [key, 1])));
+  } finally {
+    if (publisherUrl !== undefined) process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL = publisherUrl;
+  }
 });
 test('empty-install migrations, real authentication, company administration and isolation',async()=>{
   assert.equal((await query('SELECT count(*)::int AS n FROM claim_migrations')).rows[0].n,2);
@@ -2646,5 +2653,83 @@ test('deferred enrollment keeps password reset and invitation delivery available
   } finally {
     await clearOutbox();
     await query("DELETE FROM auth_verification WHERE value LIKE 'enrollment-fixture-%@example.invalid'");
+  }
+});
+
+test('publisher signup keeps reserved queue capacity when public lookup is full and a refresh is skipped',async t=>{
+  const email = 'reserved-publisher@example.test';
+  const publisherUrl = 'https://publisher.example.test/cloud/auth/first-publisher';
+  const env = {
+    NEANDER_AUTH_FIRST_PUBLISHER_URL:publisherUrl,
+    NEANDER_AUTH_CREDENTIAL_MODE:'',
+    JOB_TICK_SECRET:'fictional-scheduler-secret-for-tests',
+  };
+  const saved = Object.entries(env).map(([key])=>[key,process.env[key]] as const);
+  Object.assign(process.env,env);
+
+  let verified = false;
+  const fetchToken = t.mock.fn(async()=> 'fixture-token');
+  const tokenClient = new IdTokenClient({targetAudience:publisherUrl,idTokenProvider:{fetchIdToken:fetchToken}});
+  t.mock.method(GoogleAuth.prototype,'getIdTokenClient',async()=>tokenClient);
+  const requestPublisher = t.mock.fn(async()=>verified ? Response.json({email}) : new Response(null,{status:409}));
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
+    if (String(input) !== publisherUrl) return fetch(input,init);
+    assert.equal(init?.method,'POST');
+    assert.equal(new Headers(init?.headers).get('authorization'),'Bearer fixture-token');
+    return requestPublisher();
+  });
+
+  const signupForSetup = (mailbox:string)=>auth('sign-up/email',{email:mailbox,callbackURL:'/setup'});
+  const managedTick = ()=>tick(request('/api/jobs/tick',{},'','',{Authorization:'Bearer '+tickToken(true)}));
+  const hash = (key:string)=>createHash('sha256').update(key).digest('hex');
+  const signupBudget = 'auth:/api/auth/sign-up/email';
+  const lookupKey = hash(signupBudget+':publisher-lookup');
+  const refreshKey = hash('jobs:signup-publisher-refresh');
+  const keys = [lookupKey,refreshKey,hash(signupBudget),hash(signupBudget+':setup'),hash(signupBudget+':setup:'+email)];
+  const assertLookupCalls = (count:number)=>{
+    assert.equal(fetchToken.mock.callCount(),count);
+    assert.equal(requestPublisher.mock.callCount(),count);
+  };
+
+  try {
+    await query('DELETE FROM request_limits WHERE key=ANY($1)',[keys]);
+    await query("DELETE FROM auth_verification WHERE identifier='signup-publisher'");
+    await query(`INSERT INTO request_limits (key,count,expires_at)
+      VALUES ($1,11,now()+interval '1 minute'),($2,400,now()+interval '1 minute')`,[lookupKey,hash(signupBudget)]);
+    assert.equal((await signupForSetup(email)).status,409);
+    assertLookupCalls(1);
+    assert.equal((await signupForSetup('unrelated@example.test')).status,429);
+    assertLookupCalls(1);
+
+    verified = true;
+    assert.equal((await tick(request('/api/jobs/tick',{}))).status,401);
+    assert.equal((await managedTick()).status,200);
+    assertLookupCalls(2);
+
+    // Advance the marker's age past two minutes while keeping the synthetic rate windows open.
+    await query(`UPDATE auth_verification SET expires_at=expires_at-interval '130 seconds'
+      WHERE identifier='signup-publisher'`);
+    assert.equal((await managedTick()).status,200);
+    assertLookupCalls(2);
+    assert.equal((await signupForSetup(email)).status,200);
+    const {enrollmentIdentifier} = await queued(email,'Verify');
+    assert.ok(enrollmentIdentifier);
+    assert.equal((await query('SELECT 1 FROM delivery_jobs WHERE event_key=$1',
+      ['enrollment-setup:'+enrollmentIdentifier])).rowCount,1);
+    assert.equal((await query('SELECT 1 FROM auth_user WHERE email=$1',[email])).rowCount,0);
+    assertLookupCalls(2);
+
+    await query(`UPDATE request_limits SET expires_at=now()-interval '1 second' WHERE key=$1`,[refreshKey]);
+    assert.equal((await managedTick()).status,200);
+    assertLookupCalls(3);
+  } finally {
+    for (const [key,value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await clearOutbox();
+    await query("DELETE FROM auth_verification WHERE identifier='signup-publisher' OR value=$1",[email]);
+    await query('DELETE FROM request_limits WHERE key=ANY($1)',[keys]);
   }
 });

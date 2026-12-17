@@ -10,7 +10,7 @@ import { HttpError, IdentityLockBusy, limit, takeLimit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { TenantPasswordEnrollmentNotStarted } from './tenant-password-enrollment';
 import { transaction } from './transaction';
-import { publisherEmail } from './publisher';
+import { isSignupPublisher } from './signup-publisher';
 
 const identityProvider='neander-identity';
 const sessionCookie='claim-session';
@@ -464,7 +464,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
     const invitationId=await activeEnrollmentInvitation(email,next);
-    const companySetup = next === '/setup' && email === await publisherEmail();
+    const companySetup = next === '/setup' && await isSignupPublisher(email);
     const lane=invitationId
       ? {name:':invited',limit:40,pending:4,prefix:'enrollment-invite:'}
       : companySetup

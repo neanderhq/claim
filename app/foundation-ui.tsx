@@ -7,7 +7,7 @@ import { Button } from '../components/ui/button';
 import { Input as SharedInput } from '../components/ui/input';
 import { Alert, AlertDescription } from '../components/ui/alert';
 import { Card } from '../components/ui/card';
-type Company = { company_id:string; name:string; currency:string; role:string };
+type Company = { id:string; company_id:string; name:string; currency:string; role:string };
 type Person = { id:string; name:string; email:string; role:string; active:boolean; version:number };
 type Named = { id:string; name:string; active:boolean; threshold_minor?:string|null };
 type Invitation = { id:string; email:string; role:string; expires_at:string; accepted_at:string|null; revoked_at:string|null };
@@ -82,23 +82,32 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
     </div>}
     {mode==='sign-up'&&!enrollmentToken&&!authNext && <Link href="/sign-up?next=%2Fsetup">Set up a company</Link>}
     {(mode==='sign-in'||mode==='reset-password'||enrollmentToken) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
-    {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units (EUR 10.00 = 1000)" defaultValue="0" pattern="[0-9]{1,15}"/></>}
+    {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units" aria-describedby="receipt-example" defaultValue="0" pattern="[0-9]{1,15}"/><small id="receipt-example">Example: EUR 10.00 = 1000</small></>}
     {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form>
     {claimError ? <div className="claim-auth-error" ref={setupError} tabIndex={-1}><Notice message={claimError}/></div> : <Notice message={enrollmentEmailError?'':message}/>}
-    {mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')} onClick={()=>{setMessage('');setSubmitFailed(false);}}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
+    {mode!=='invitation' && <div className="claim-links">{mode!=='sign-in' && <Link href={authHref('/sign-in')}>Sign in</Link>}<Link href={authHref('/sign-up')} onClick={()=>{setMessage('');setSubmitFailed(false);}}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
 }
 export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
+type WorkspaceUser = { name:string; email:string; emailVerified:boolean };
+type WorkspaceData = { user:WorkspaceUser; companies:Company[] };
+
 export function useWorkspace() {
-  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<{name:string;email:string;emailVerified:boolean}|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
-  const load=useCallback(async()=>{
-    try { const result=await api('/api/me'); setCompanies(result.companies);setUser(result.user);setMessage(''); const stored=localStorage.getItem('claim-company');setSelected(result.companies.some((c:Company)=>c.company_id===stored)?stored:result.companies[0]?.company_id||''); }
-    catch(error) {
+  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<WorkspaceUser|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
+  const load=useCallback(async(shouldApply?:(workspace?:WorkspaceData)=>boolean)=>{
+    try {
+      const result:WorkspaceData=await api('/api/me');
+      if(shouldApply && !shouldApply(result))return;
+      setCompanies(result.companies);setUser(result.user);setMessage('');
+      const stored=localStorage.getItem('claim-company');
+      setSelected(result.companies.find(c=>c.company_id===stored)?.company_id??result.companies[0]?.company_id??'');
+    }catch(error) {
+      if(shouldApply && !shouldApply())return;
       if (error instanceof ApiError && error.status===401) {
         setUser(null);setCompanies([]);setSelected('');setMessage('You are not signed in. Sign in or create an account to open your workspace.');
       } else setMessage((error as Error).message);
     } finally {setLoaded(true);}
   },[]);
-  useEffect(()=>{ void Promise.resolve().then(load); },[load]);
+  useEffect(()=>{ void Promise.resolve().then(()=>load()); },[load]);
   function choose(value:string) {localStorage.setItem('claim-company',value);setSelected(value);}
   return {companies,selected,choose,user,message,setMessage,loaded,load};
 }

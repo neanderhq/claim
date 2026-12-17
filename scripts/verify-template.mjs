@@ -17,6 +17,7 @@ import { companyId,people,reports } from './template-fixtures.mjs';
 import { startAuthEmulator } from './test-native-auth.mjs';
 import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort } from './test-server.mjs';
+import { verifyReportDraftRecovery } from '../.neander/certify-browser.mjs';
 const exec=promisify(execFile);
 async function json(response,status=200){assert.equal(response.status(),status,await response.text());return status>=400?undefined:response.json();}
 async function main(){
@@ -80,9 +81,15 @@ async function main(){
     assert.equal(migrated.find(row=>row.user_id===person.id&&row.provider_id==='credential').password,null);
   }
   const admin=roles.get('admin'),employee=roles.get('employee'),finance=roles.get('finance');
-  const [schedule]=aws.schedules.values();
-  assert.equal(aws.schedules.size,1);assert.equal(schedule.ScheduleExpression,'rate(1 minute)');
+  const schedules=[...aws.schedules];
+  const schedule=schedules.find(([path])=>path.startsWith('/schedules/claim-jobs-'))?.[1];
+  const ocrSchedule=schedules.find(([path])=>path.startsWith('/schedules/claim-ocr-'))?.[1];
+  assert.equal(schedules.length,2);
+  assert.equal(schedule.Target.Arn,aws.environment.CLAIM_TICK_FUNCTION_ARN);
+  assert.equal(ocrSchedule.Target.Arn,aws.environment.CLAIM_OCR_FUNCTION_ARN);
+  assert.ok(schedules.every(([, {ScheduleExpression}])=>ScheduleExpression==='rate(1 minute)'));
   const callback=JSON.parse(schedule.Target.Input);
+  const ocrCallback=JSON.parse(ocrSchedule.Target.Input);
   const invitee=`image-fixture-${randomUUID()}@claim.example.invalid`;
   await json(await admin.post('/api/settings',{data:{action:'invite',email:invitee,role:'employee'}}));
   await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
@@ -96,9 +103,17 @@ async function main(){
   const receipt=await employee.get('/api/receipts/'+reports[0].receiptId);assert.equal(receipt.status(),200);const expected=(await db.query('SELECT sha256 FROM receipts WHERE id=$1',[reports[0].receiptId])).rows[0].sha256;assert.equal(createHash('sha256').update(await receipt.body()).digest('hex'),expected);
   // Exercise the shipped child-process OCR for a fictional image and PDF.
   await json(await anonymous.post('/api/jobs/tick',{data:{}}),401);
-  await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+process.env.JOB_TICK_SECRET},data:{}}));
-  await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+process.env.JOB_TICK_SECRET},data:{}}));
+  await json(await anonymous.post('/api/jobs/ocr',{headers:{authorization:'Bearer '+callback.token},data:{}}),401);
+  await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+ocrCallback.token},data:{}}),401);
+  await db.query("UPDATE receipt_jobs SET status='failed',last_error=$1 WHERE receipt_id=$2",
+    ['This receipt needs more time. Choose Retry local extraction to run it now.',reports[0].receiptId]);
+  for(let index=0;index<reports.length;index++){
+    const result=await json(await anonymous.post('/api/jobs/ocr',{headers:{authorization:'Bearer '+ocrCallback.token},data:{}}));
+    assert.equal(result.ocr,1);
+  }
   const ocr=(await db.query('SELECT r.mime,j.status,j.result FROM receipt_jobs j JOIN receipts r ON r.id=j.receipt_id WHERE j.result IS NOT NULL')).rows;assert.ok(ocr.some(row=>row.mime==='image/png'&&row.result.amount?.value),'Image OCR must produce candidates');assert.ok(ocr.some(row=>row.mime==='application/pdf'&&row.result.amount?.value),'PDF OCR must produce candidates');
+  const recovered=(await db.query('SELECT status,attempts,last_error FROM receipt_jobs WHERE receipt_id=$1',[reports[0].receiptId])).rows[0];
+  assert.deepEqual(recovered,{status:'ok',attempts:1,last_error:null});
   browser=await chromium.launch();const context=await browser.newContext({viewport:{width:1500,height:1000},ignoreHTTPSErrors:true,storageState:await admin.storageState()});const page=await context.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
   await page.goto(origin+'/claims');await page.getByRole('heading',{name:'Your expenses, with the evidence',exact:true}).waitFor();await page.getByText('6 matching reports',{exact:true}).waitFor();
   if(capture){await mkdir(join(capture,'screenshots'),{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:join(capture,'thumbnail.png'),animations:'disabled',fullPage:true});}
@@ -165,6 +180,21 @@ async function main(){
   await enrollmentPage.waitForURL(url=>url.href===invitationURL.href);
   await expect(enrollmentPage.getByRole('button',{name:'Accept invitation',exact:true})).toBeEnabled();
   assert.equal((await json(await enrollmentPage.request.get(origin+'/api/me'))).user.emailVerified,true);
+
+  const draftCompany=randomUUID(),draftReport=randomUUID(),otherReport=randomUUID();
+  const draftOwner={...people.find(person=>person.email==='sam@claim.test'),memberId:randomUUID()};
+  const draftReviewer={...people.find(person=>person.role==='admin'),memberId:randomUUID()};
+  const otherTitle='Fictional report for a separate trip';
+  await db.query("INSERT INTO companies (id,name,currency) VALUES ($1,'Fictional draft recovery company','EUR')",[draftCompany]);
+  await db.query('INSERT INTO company_policy (company_id) VALUES ($1)',[draftCompany]);
+  await db.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'employee'),($4,$2,$5,'admin')",[draftOwner.memberId,draftCompany,draftOwner.id,draftReviewer.memberId,draftReviewer.id]);
+  await db.query("INSERT INTO expense_reports (id,company_id,owner_id,title,currency) VALUES ($1,$2,$3,'Fictional workshop','EUR'),($4,$2,$3,$5,'EUR')",[draftReport,draftCompany,draftOwner.memberId,otherReport,otherTitle]);
+  const draftPage=await browser.newPage({ignoreHTTPSErrors:true});
+  await verifyReportDraftRecovery(draftPage,{
+    origin,companyId:draftCompany,otherCompanyId:companyId,owner:draftOwner,reviewer:draftReviewer,
+    reviewerCookies:(await admin.storageState()).cookies,outsiderCookies:(await finance.storageState()).cookies,
+    password,reportId:draftReport,otherReportId:otherReport,otherTitle,
+  });
 
   console.info(`PASS: Claim ${localCapture?'standalone build':'production image'} with PostgreSQL/TLS, four roles, managed provider fixtures, private receipt bytes, image/PDF OCR, immutable finance exports, browser gallery and edit/reseed/restart persistence.`);
  }finally{await browser?.close();for(const context of contexts)await context.dispose();if(started)await exec('docker',['rm','--force',name],{timeout:30000});await stopLocal();if(proxy)await new Promise(resolve=>proxy.close(resolve));await aws?.close();await identity?.close();await db.end();await rm(directory,{recursive:true,force:true});}
