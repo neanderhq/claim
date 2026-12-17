@@ -19,7 +19,7 @@ try {
   await page.addInitScript(() => sessionStorage.setItem('claim-line:company-a:report-visible:line-x', JSON.stringify({ currency: 'USD', rate: '1', rateDate: '2026-11-20' })));
   let signedIn = false;
   await page.route('**/api/me', route => route.fulfill(signedIn
-    ? { json: { user: { name: 'Test Member', email: 'member@example.test', emailVerified: true }, companies: [{ company_id: 'company-a', name: 'Company A', currency: 'EUR', role: 'employee' }] } }
+    ? { json: { user: { name: 'Test Member', email: 'member@example.test', emailVerified: true }, companies: [{ id: 'member-a', company_id: 'company-a', name: 'Company A', currency: 'EUR', role: 'employee' }] } }
     : { status: 401, json: { error: 'Not signed in' } }));
   await page.route('**/api/auth/sign-in/email', async route => {
     signedIn = true;
@@ -29,7 +29,7 @@ try {
     const url = new URL(route.request().url());
     if (url.searchParams.has('id')) {
       if (url.searchParams.get('id') === 'report-visible') return route.fulfill({ json: { report: { id: 'report-visible', title: 'Visible email report', owner_id: 'user-a', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null }, lines: [{ id: 'line-x', merchant: 'Coffee', expense_date: '2026-11-20', category_id: null, purpose: 'Meeting', billable: false, cost_center_id: null, notes: '', original_amount: null, original_minor: null, original_currency: 'EUR', company_minor: null, company_currency: 'EUR', rate: '1', rate_date: null, rounding: 'half-even', entered_by: 'user-a' }], receipts: [], comments: [], approvals: [], exceptions: [], totalMinor: '0', totalIncomplete: true, isOwner: true, canEdit: true, canOverride: false, canDecide: false, canStartReview: false, canExport: false, canCorrect: false, canArchive: false, canRestore: false } });
-      return route.fulfill({ status: 404, json: { error: 'Report not found.' } });
+      return route.fulfill({ status: 404, json: { error: 'Report not found.', access: 'report' } });
     }
     return route.fulfill({ json: { reports: [], categories: [], costCenters: [], company: { currency: 'EUR', name: 'Company A' }, count: 0, pages: 1, waitingForMeCount: 0, statusTotals: [] } });
   });
