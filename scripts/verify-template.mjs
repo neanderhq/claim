@@ -247,8 +247,15 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
     await restart();
     await assertSetupDenied(admin,publishedName,503,'The verified Neander publisher is temporarily unavailable.');
     // The running image only sees this fixture through its read-only runtime mount.
-    await writeFile(join(runtimeSecrets,'publisher.cjs'),
-      `exports.requestFirstPublisher = async () => Response.json({email:${JSON.stringify(owner.email)}});\n`,{mode:0o644});
+    await writeFile(join(runtimeSecrets,'publisher-email.json'),JSON.stringify(owner.email),{mode:0o644});
+    await writeFile(join(runtimeSecrets,'publisher.cjs'),`
+const { readFile } = require('node:fs/promises');
+const { join } = require('node:path');
+exports.requestFirstPublisher = async () => {
+  const email = JSON.parse(await readFile(join(__dirname, 'publisher-email.json'), 'utf8'));
+  return Response.json({ email });
+};
+`,{mode:0o644});
     await removeSetupCompany(await assertSetupAdmin(admin,publishedName));
     console.info('PASS: the shipped image loads the mounted app-pass adapter, grants initial admin, and fails closed when it is absent.');
   }
