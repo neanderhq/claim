@@ -9,6 +9,7 @@ export type Message = {
   enrollmentInvitationId?: string; templateOrigin?: string;
   report?: { id: string; recipientId: string; approvalId?: string; role?: 'finance' };
 };
+export const isSyntheticTestRecipient = (address: string) => address.toLowerCase().endsWith('.test');
 function key() {
   const value = process.env.EMAIL_OUTBOX_KEY;
   if (!value || value.length < 32) throw new Error('EMAIL_OUTBOX_KEY must contain at least 32 characters');

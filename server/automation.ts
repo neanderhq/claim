@@ -5,7 +5,7 @@ import { getCommentNoticeReservationPool } from '../db/client';
 import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
-import { queueEmail, seal, sealRequest, unseal, unsealRequest, type Message } from './email';
+import { isSyntheticTestRecipient, queueEmail, seal, sealRequest, unseal, unsealRequest, type Message } from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
@@ -265,7 +265,7 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
     if (!mayHaveSubmitted) return {status:'cancelled',detail:reason};
     lookup = true;
   }
-  if (message?.to.toLowerCase().endsWith('.test')) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
+  if (message && isSyntheticTestRecipient(message.to)) return {status:'qa_blocked',detail:'Synthetic .test recipient'};
   if (!emailConfigured() || process.env.NODE_ENV!=='production') {
     if (lookup) return {status:job.prior_status==='queued'?'queued':'uncertain',detail:'Managed receipt lookup is unavailable'};
     if (mayHaveSubmitted) return {status:'retry',detail:'Managed receipt service is unavailable'};
@@ -395,7 +395,7 @@ export async function retryDelivery(client: PoolClient, id: string, companyId: s
   return (await client.query("UPDATE delivery_jobs SET status='retry',next_at=now() WHERE id=$1",[id])).rowCount;
 }
 
-type DeliveryPreference = 'account-send' | 'account-reset' | 'account-enrollment' | 'account-receipt' | 'company';
+type DeliveryPreference = 'public-enrollment' | 'account-send' | 'account-reset' | 'account-enrollment' | 'account-receipt' | 'company';
 
 const eligibleAccountSend = `company_id IS NULL AND status IN ('pending','retry','not_configured','disabled')
   AND (managed_phase IS NULL OR managed_phase='prepared' OR (status='retry' AND managed_phase='unknown'))`;
@@ -413,7 +413,9 @@ const overdueCommentReceipt = `event_key LIKE 'report-comment:%'
   AND managed_phase IN ('unknown','receipted') AND created_at <= now() - interval '48 hours'`;
 const expiredCommentReceiptDetail = 'The automatic comment receipt lookup window ended without confirmation';
 
-export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
+export async function runJobs(
+  transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send', second:DeliveryPreference='company',
+) {
   await transaction(async client => {
     const stale=await client.query(`
       UPDATE delivery_jobs
@@ -444,7 +446,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
   });
   let processed = 0;
   for (let i=0;i<max;i++) {
-    const preference:DeliveryPreference=i===1?'company':first;
+    const preference:DeliveryPreference=i===1?second:first;
     const job = await transaction(async client => (await client.query<Job>(`
       WITH due AS (
         SELECT id,status FROM delivery_jobs
@@ -455,6 +457,13 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           AND NOT COALESCE((${overdueCommentReceipt}),false)
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
+          WHEN $1::text='public-enrollment' AND (${eligibleAccountSend})
+            AND starts_with(event_key,'enrollment:') AND EXISTS (
+              SELECT 1 FROM auth_verification v
+              WHERE v.identifier=split_part(delivery_jobs.event_key,':',2) AND v.expires_at>now()
+                AND ${enrollmentVersionMatches} AND lower(v.value) NOT LIKE '%.test'
+                AND NOT EXISTS (SELECT 1 FROM auth_user WHERE lower(email)=v.value AND email_verified)
+            ) THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'
             AND EXISTS (
               SELECT 1 FROM auth_verification v
@@ -479,7 +488,9 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
             AND status IN ('queued','uncertain') THEN 0
           WHEN ${eligibleAccountSend} THEN 1
           ELSE 2
-        END,(event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
+        END,
+          CASE WHEN $1::text='public-enrollment' AND starts_with(event_key,'enrollment:') THEN created_at END,
+          (event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes',
         comment_notice_receipt_only=j.comment_notice_receipt_only OR (
@@ -690,7 +701,7 @@ export async function runManagedTick() {
     Promise.all([pruneRequestLimits(),refreshSignupPublisher()]),queueDueReminders(20),
     runJobs(undefined,2,'account-receipt'),
     runJobs(undefined,2,'account-reset'),
-    runJobs(undefined,2,'account-enrollment'),
+    runJobs(undefined,2,'account-enrollment','public-enrollment'),
     runJobs(undefined,2),
   ]);
   return {...due,processed:delivery.reduce((sum,batch)=>sum+batch.processed,0)};

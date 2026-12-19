@@ -57,7 +57,7 @@ function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'
       if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
       if (mode==='sign-up') {
         if (enrollmentToken) { await api('/api/auth/complete-sign-up',{...body,token:enrollmentToken}); router.replace(destination || '/'); }
-        else { await api('/api/auth/sign-up/email',{email:body.email,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for a link to finish creating your account.'); }
+        else { await api('/api/auth/sign-up/email',{email:body.email,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for instructions to continue with Claim.'); }
       }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox.'); }
       if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
