@@ -12,6 +12,7 @@ function publisherScope() {
     process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL,
     process.env.NEANDER_AUTH_CREDENTIAL_MODE,
     process.env.NEANDER_PUBLISHED_RUNTIME_URL,
+    process.env.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER,
     process.env.NEANDER_AUTH_PROJECT_ID,
     process.env.NEANDER_AUTH_TENANT_ID,
     process.env.FIREBASE_AUTH_EMULATOR_HOST,
@@ -39,7 +40,7 @@ export async function isSignupPublisher(email: string) {
 }
 
 export async function refreshSignupPublisher() {
-  if (!process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL) return;
+  if (!process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL && !process.env.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER) return;
   const scope = publisherScope();
   try {
     // Start refreshing while three minutes remain, to cover tick jitter, one skipped tick and lookup latency.
@@ -56,7 +57,7 @@ export async function refreshSignupPublisher() {
     if (email === undefined) console.warn('Claim signup publisher refresh timed out.');
     else await rememberPublisher(scope,email.toLowerCase());
   } catch (error) {
-    if (error instanceof HttpError && (error.status === 409 || error.status === 429)) return;
+    if (error instanceof HttpError && [403,409,429].includes(error.status)) return;
     console.warn('Claim could not refresh signup publisher verification.');
   }
 }
