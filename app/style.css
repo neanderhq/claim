@@ -70,3 +70,6 @@ select:not([multiple]):not([size]):dir(rtl) { background-position: left 12px cen
 }
 
 .claim-card p + .claim-link-button { margin-top: 16px; }
+
+.claim-card > p + .claim-notice { margin-block: 12px; padding-block: 8px; }
+.claim-card > .claim-notice + .claim-form-grid { margin-top: 12px; }

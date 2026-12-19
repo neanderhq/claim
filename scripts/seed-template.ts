@@ -33,7 +33,7 @@ export async function seedTemplate(client:Client,password:string|undefined){
   let bytes=await readFile(new URL('../tests/fixtures/'+report.receipt,import.meta.url));
   const mime=report.receipt.endsWith('.pdf')?'application/pdf':report.receipt.endsWith('.jpg')?'image/jpeg':'image/png';
   // Distinct fictional evidence per report avoids seeding duplicate-receipt flags.
-  if(mime==='application/pdf'){const pdf=await PDFDocument.load(bytes);pdf.setTitle(report.title+' — fictional Claim receipt');bytes=Buffer.from(await pdf.save());}
+  if(mime==='application/pdf'){const pdf=await PDFDocument.load(bytes,{updateMetadata:false});pdf.setTitle(report.title+' — fictional Claim receipt');bytes=Buffer.from(await pdf.save());}
   else bytes=await sharp(bytes).resize({width:1000+index}).toBuffer();
   await client.query('INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[report.receiptId,companyId,report.lineId,report.receipt,mime,bytes.length,createHash('sha256').update(bytes).digest('hex'),bytes,owner.id]);
   await client.query("INSERT INTO receipt_jobs(id,company_id,receipt_id,status,locale) VALUES($1,$2,$3,'queued','en-GB')",[fixtureId('ocr:'+index),companyId,report.receiptId]);

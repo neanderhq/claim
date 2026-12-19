@@ -81,7 +81,7 @@ async function main(){
   assert.ok(schedules.every(([, {ScheduleExpression}])=>ScheduleExpression==='rate(1 minute)'));
   const callback=JSON.parse(schedule.Target.Input);
   const ocrCallback=JSON.parse(ocrSchedule.Target.Input);
-  const invitee=`image-fixture-${randomUUID()}@claim.example.invalid`;
+  const invitee='image-fixture-invite@claim.example.invalid';
   await json(await admin.post('/api/settings',{data:{action:'invite',email:invitee,role:'employee'}}));
   await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
   const invited=aws.inbox.find(mail=>mail.to.includes(invitee));
