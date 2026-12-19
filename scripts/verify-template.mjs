@@ -27,6 +27,7 @@ async function main(){
  assert.ok(['127.0.0.1','localhost'].includes(new URL(database).hostname),'Use a disposable loopback database.');
  if(!localCapture)await exec('pnpm',['exec','playwright','install','--with-deps','chromium'],{timeout:300000,maxBuffer:4*1024*1024});
  const directory=await mkdtemp(join(tmpdir(),'claim-template-')),name='claim-template-'+randomUUID().slice(0,12),contexts=[];
+ const runtimeSecrets=join(directory,'runtime-secrets');
  const db=new Client({connectionString:database});await db.connect();
  const hostPort=Number(new URL(process.env.NEANDER_TEMPLATE_TEST_ORIGIN||'http://127.0.0.1:8080').port||8080);
  let port=localCapture?await freePort():hostPort,browser,proxy,identity,aws,local,config,started=false;
@@ -34,27 +35,42 @@ async function main(){
  async function seed(){await exec('pnpm',['db:seed:template'],{env:{...process.env,DATABASE_URL:database},timeout:120000});}
  function startLocal(){local=spawn(process.execPath,['.next/standalone/server.js'],{env:{...process.env,...config,NODE_ENV:'production',HOSTNAME:'127.0.0.1',PORT:String(port)},stdio:'inherit'});}
  async function stopLocal(){if(local?.exitCode===null){const exited=once(local,'exit');local.kill('SIGTERM');await exited;}}
+ async function restart(){
+  if(localCapture){await stopLocal();startLocal();}
+  else await exec('docker',['restart',name],{timeout:60000});
+  await ready();
+ }
  try{
   const key=join(directory,'key.pem'),cert=join(directory,'cert.pem');await exec('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=localhost','-addext','subjectAltName=IP:127.0.0.1,DNS:localhost'],{timeout:30000});
   // A transparent local TLS terminator preserves real secure-cookie behavior.
   proxy=https.createServer({key:await readFile(key),cert:await readFile(cert)},(incoming,outgoing)=>{const forwarded=http.request({hostname:'127.0.0.1',port,path:incoming.url,method:incoming.method,headers:incoming.headers},response=>{outgoing.writeHead(response.statusCode||502,response.headers);response.pipe(outgoing);});forwarded.on('error',()=>{if(!outgoing.headersSent)outgoing.writeHead(502);outgoing.end('Upstream unavailable');});incoming.pipe(forwarded);});
   await new Promise((resolve,reject)=>{proxy.once('error',reject);proxy.listen(0,'127.0.0.1',resolve);});const origin=`https://127.0.0.1:${proxy.address().port}`;
   const runtimeDatabase=new URL(database);if(!localCapture&&process.platform==='darwin')runtimeDatabase.hostname='host.docker.internal';
-  const bundle=join(directory,'environment');
-  const previewHelper=join(directory,'preview-owner.cjs');
+  await mkdir(runtimeSecrets,{mode:0o755});
+  const bundle=join(runtimeSecrets,'neander_environment');
+  const previewHelper=join(runtimeSecrets,'preview-owner.cjs');
+  const previewOwner=join(runtimeSecrets,'preview-owner.json');
   const mountedPreviewHelper='/run/secrets/preview-owner.cjs';
-  await writeFile(previewHelper,'exports.requestPreviewOwner = async () => null;\n');
+  await writeFile(previewOwner,'null',{mode:0o644});
+  await writeFile(previewHelper,`
+const { readFile } = require('node:fs/promises');
+const { join } = require('node:path');
+exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirname, 'preview-owner.json'), 'utf8'));
+`,{mode:0o644});
   identity=await startAuthEmulator();
   aws=await startAwsFixture();
   config={...(localCapture?identity.environment:identity.containerEnvironment),...(localCapture?aws.environment:aws.containerEnvironment),DATABASE_URL:runtimeDatabase.href,BETTER_AUTH_URL:origin};for(const key of ['BETTER_AUTH_SECRET','EMAIL_OUTBOX_KEY','BACKUP_SIGNING_KEY','JOB_TICK_SECRET']){assert.ok(process.env[key]?.length>=32,'Supply generated '+key);config[key]=process.env[key];}
   config.NEANDER_AUTH_FIRST_PUBLISHER_URL='';
   config.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER=localCapture?previewHelper:mountedPreviewHelper;
-  await writeFile(bundle,Object.entries(config).map(([key,value])=>key+'='+value).join('\n')+'\n',{mode:0o644});
+  async function writeEnvironment(){
+    await writeFile(bundle,Object.entries(config).map(([key,value])=>key+'='+value).join('\n')+'\n',{mode:0o644});
+  }
+  await writeEnvironment();
   const networking=process.platform==='linux'?['--network','host','--env',`PORT=${hostPort}`]:['--publish','127.0.0.1::8080'];
   if(localCapture)startLocal();
   else {
-    await exec('docker',['run','--detach','--name',name,'--mount',`type=bind,src=${bundle},dst=/run/secrets/neander_environment,readonly`,
-      '--mount',`type=bind,src=${previewHelper},dst=${mountedPreviewHelper},readonly`,...networking,image],{timeout:60000});started=true;
+    await exec('docker',['run','--detach','--name',name,
+      '--mount',`type=bind,src=${runtimeSecrets},dst=/run/secrets,readonly`,...networking,image],{timeout:60000});started=true;
   }
   await ready();
   if(!localCapture)assert.equal((await exec('docker',['exec',name,'id','-u'])).stdout.trim(),'1000');
@@ -142,9 +158,7 @@ async function main(){
   } finally {await financeBrowser.close();}
   await json(await employee.post('/api/claims',{data:{action:'comment',reportId:reports[0].id,body:'Verified persistent template edit'}}),201);
   await seed();
-  if(localCapture){await stopLocal();startLocal();}
-  else await exec('docker',['restart',name],{timeout:60000});
-  await ready();
+  await restart();
   const edited=await json(await employee.get(`/api/claims?id=${reports[0].id}`));assert.ok(edited.comments.some(comment=>comment.body==='Verified persistent template edit'));assert.deepEqual((await db.query('SELECT id,user_id,provider_id,account_id,password FROM auth_account ORDER BY id')).rows,migrated);
 
   browser=await chromium.launch();
@@ -182,6 +196,62 @@ async function main(){
   await enrollmentPage.waitForURL(url=>url.href===invitationURL.href);
   await expect(enrollmentPage.getByRole('button',{name:'Accept invitation',exact:true})).toBeEnabled();
   assert.equal((await json(await enrollmentPage.request.get(origin+'/api/me'))).user.emailVerified,true);
+
+  const owner=(await json(await admin.get('/api/me'))).user;
+  const outsider=(await json(await employee.get('/api/me'))).user;
+  assert.equal(owner.emailVerified,true);
+  assert.equal(outsider.emailVerified,true);
+  assert.notEqual(owner.email,outsider.email);
+  const setupCompany=(session,name)=>session.post('/api/setup',{data:{name,currency:'USD'}});
+  async function assertSetupDenied(session,name,status,message){
+    const response=await setupCompany(session,name);
+    assert.equal(response.status(),status,await response.text());
+    assert.equal((await response.json()).error,message);
+    assert.equal((await db.query('SELECT id FROM companies WHERE name=$1',[name])).rowCount,0);
+  }
+  async function assertSetupAdmin(session,name){
+    const {companyId:created}=await json(await setupCompany(session,name),201);
+    assert.ok(created && created!==companyId);
+    const settings=await json(await session.get('/api/settings',{headers:{'x-claim-company':created}}));
+    assert.equal(settings.role,'admin');
+    assert.equal(settings.company.name,name);
+    return created;
+  }
+  async function removeSetupCompany(id){
+    await db.query('BEGIN');
+    try{
+      await db.query('DELETE FROM foundation_audit WHERE company_id=$1',[id]);
+      await db.query('DELETE FROM memberships WHERE company_id=$1',[id]);
+      await db.query('DELETE FROM company_policy WHERE company_id=$1',[id]);
+      await db.query('DELETE FROM companies WHERE id=$1',[id]);
+      await db.query('COMMIT');
+    }catch(error){
+      await db.query('ROLLBACK');
+      throw error;
+    }
+  }
+
+  const previewName='Fictional Preview setup '+randomUUID();
+  await assertSetupDenied(admin,previewName,403,'Only the verified project owner can set up a company in Preview.');
+  await writeFile(previewOwner,JSON.stringify(owner.email));
+  await assertSetupDenied(employee,previewName,403,'Sign in with the email address you published with in Neander.');
+  await removeSetupCompany(await assertSetupAdmin(admin,previewName));
+  console.info('PASS: mounted Preview owner grants initial admin and refuses a null owner or a different verified tenant user.');
+
+  if(!localCapture){
+    const publishedName='Fictional published setup '+randomUUID();
+    config.NEANDER_AUTH_CREDENTIAL_MODE='app-pass';
+    config.NEANDER_PUBLISHED_RUNTIME_URL='https://runtime.example.test';
+    config.NEANDER_AUTH_FIRST_PUBLISHER_URL=config.NEANDER_PUBLISHED_RUNTIME_URL+'/cloud/auth/first-publisher';
+    await writeEnvironment();
+    await restart();
+    await assertSetupDenied(admin,publishedName,503,'The verified Neander publisher is temporarily unavailable.');
+    // The running image only sees this fixture through its read-only runtime mount.
+    await writeFile(join(runtimeSecrets,'publisher.cjs'),
+      `exports.requestFirstPublisher = async () => Response.json({email:${JSON.stringify(owner.email)}});\n`,{mode:0o644});
+    await removeSetupCompany(await assertSetupAdmin(admin,publishedName));
+    console.info('PASS: the shipped image loads the mounted app-pass adapter, grants initial admin, and fails closed when it is absent.');
+  }
 
   const draftCompany=randomUUID(),draftReport=randomUUID(),otherReport=randomUUID();
   const draftOwner={...people.find(person=>person.email==='sam@claim.test'),memberId:randomUUID()};
