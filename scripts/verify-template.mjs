@@ -41,20 +41,31 @@ async function main(){
   await new Promise((resolve,reject)=>{proxy.once('error',reject);proxy.listen(0,'127.0.0.1',resolve);});const origin=`https://127.0.0.1:${proxy.address().port}`;
   const runtimeDatabase=new URL(database);if(!localCapture&&process.platform==='darwin')runtimeDatabase.hostname='host.docker.internal';
   const bundle=join(directory,'environment');
+  const previewHelper=join(directory,'preview-owner.cjs');
+  const mountedPreviewHelper='/run/secrets/preview-owner.cjs';
+  await writeFile(previewHelper,'exports.requestPreviewOwner = async () => null;\n');
   identity=await startAuthEmulator();
   aws=await startAwsFixture();
   config={...(localCapture?identity.environment:identity.containerEnvironment),...(localCapture?aws.environment:aws.containerEnvironment),DATABASE_URL:runtimeDatabase.href,BETTER_AUTH_URL:origin};for(const key of ['BETTER_AUTH_SECRET','EMAIL_OUTBOX_KEY','BACKUP_SIGNING_KEY','JOB_TICK_SECRET']){assert.ok(process.env[key]?.length>=32,'Supply generated '+key);config[key]=process.env[key];}
+  config.NEANDER_AUTH_FIRST_PUBLISHER_URL='';
+  config.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER=localCapture?previewHelper:mountedPreviewHelper;
   await writeFile(bundle,Object.entries(config).map(([key,value])=>key+'='+value).join('\n')+'\n',{mode:0o644});
   const networking=process.platform==='linux'?['--network','host','--env',`PORT=${hostPort}`]:['--publish','127.0.0.1::8080'];
   if(localCapture)startLocal();
   else {
-    await exec('docker',['run','--detach','--name',name,'--mount',`type=bind,src=${bundle},dst=/run/secrets/neander_environment,readonly`,...networking,image],{timeout:60000});started=true;
+    await exec('docker',['run','--detach','--name',name,'--mount',`type=bind,src=${bundle},dst=/run/secrets/neander_environment,readonly`,
+      '--mount',`type=bind,src=${previewHelper},dst=${mountedPreviewHelper},readonly`,...networking,image],{timeout:60000});started=true;
   }
   await ready();
   if(!localCapture)assert.equal((await exec('docker',['exec',name,'id','-u'])).stdout.trim(),'1000');
   async function client(company=true){const context=await request.newContext({baseURL:origin,ignoreHTTPSErrors:true,extraHTTPHeaders:{origin,...(company?{'x-claim-company':companyId}:{})}});contexts.push(context);return context;}
   const hashes=(await db.query('SELECT id,password FROM auth_account WHERE user_id=ANY($1::text[]) ORDER BY id',[people.map(person=>person.id)])).rows;assert.equal(hashes.length,6);await seed();assert.deepEqual((await db.query('SELECT id,password FROM auth_account WHERE user_id=ANY($1::text[]) ORDER BY id',[people.map(person=>person.id)])).rows,hashes);
   const anonymous=await client();await json(await anonymous.get('/api/me'),401);
+  const previewSignup=await anonymous.post('/api/auth/sign-up/email',{
+    data:{email:'unverified-preview-owner@claim.example.invalid',callbackURL:'/setup'},
+  });
+  assert.equal(previewSignup.status(),403);
+  assert.equal((await previewSignup.json()).error,'Only the verified project owner can set up a company in Preview.');
   const roles=new Map();
   for(const role of ['admin','manager','finance','employee']){
     const person=people.find(p=>p.role===role),context=await client();

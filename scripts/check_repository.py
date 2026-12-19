@@ -21,6 +21,19 @@ else:
 package = json.loads((ROOT / 'package.json').read_text())
 require(package['name'] == 'claim' and package['license'] == 'MIT', 'Keep Claim identity and MIT license')
 require(not set(package['scripts']).intersection(['preinstall', 'install', 'postinstall', 'prepare']), 'Review lifecycle hooks before execution')
+recipe = yaml.safe_load((ROOT / '.neander/compose.yaml').read_text())
+bindings = recipe['x-neander']['environment']
+require(any(binding.get('name') == 'NEANDER_AUTH_FIRST_PUBLISHER_URL' and binding.get('service') == 'web'
+            for binding in bindings), 'Keep the first-publisher endpoint binding on web')
+for endpoint in bindings:
+    if endpoint.get('name') in {'NEANDER_AUTH_FIRST_PUBLISHER_URL', 'NEANDER_AUTH_ACCOUNT_LINK_URL'}:
+        require({
+            'service': endpoint['service'],
+            'name': 'NEANDER_AUTH_CREDENTIAL_MODE',
+            'source': 'provisioned',
+            'provider': 'IdentityPlatform',
+            'required': False,
+        } in bindings, f"{endpoint['service']}: declare the managed credential mode")
 for filename in (ROOT / '.github/workflows').glob('*.yml'):
     raw = filename.read_text()
     data = yaml.load(raw, Loader=yaml.BaseLoader)

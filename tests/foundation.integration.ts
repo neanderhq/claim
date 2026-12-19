@@ -3,12 +3,11 @@ import { test, before, after } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import crypto, { createHash, createHmac, randomUUID } from 'node:crypto';
-import { syncBuiltinESMExports } from 'node:module';
+import Module, { syncBuiltinESMExports } from 'node:module';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hashPassword } from 'better-auth/crypto';
-import { GoogleAuth, IdTokenClient } from 'google-auth-library';
 import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPool, getPool, query } from '../db/client';
 import { GET as authGET, POST as authPOST } from '../app/api/auth/[...all]/route';
 import { GET as me } from '../app/api/me/route';
@@ -2551,26 +2550,24 @@ test('deferred enrollment keeps password reset and invitation delivery available
 
 test('publisher signup keeps reserved queue capacity when public lookup is full and a refresh is skipped',async t=>{
   const email = 'reserved-publisher@example.test';
-  const publisherUrl = 'https://publisher.example.test/cloud/auth/first-publisher';
+  const runtimeOrigin = 'https://publisher.example.test';
   const env = {
-    NEANDER_AUTH_FIRST_PUBLISHER_URL:publisherUrl,
-    NEANDER_AUTH_CREDENTIAL_MODE:'',
+    NEANDER_AUTH_FIRST_PUBLISHER_URL:runtimeOrigin+'/cloud/auth/first-publisher',
+    NEANDER_AUTH_CREDENTIAL_MODE:'app-pass',
+    NEANDER_PUBLISHED_RUNTIME_URL:runtimeOrigin,
     JOB_TICK_SECRET:'fictional-scheduler-secret-for-tests',
   };
   const saved = Object.entries(env).map(([key])=>[key,process.env[key]] as const);
   Object.assign(process.env,env);
 
   let verified = false;
-  const fetchToken = t.mock.fn(async()=> 'fixture-token');
-  const tokenClient = new IdTokenClient({targetAudience:publisherUrl,idTokenProvider:{fetchIdToken:fetchToken}});
-  t.mock.method(GoogleAuth.prototype,'getIdTokenClient',async()=>tokenClient);
   const requestPublisher = t.mock.fn(async()=>verified ? Response.json({email}) : new Response(null,{status:409}));
-  const fetch = globalThis.fetch;
-  t.mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
-    if (String(input) !== publisherUrl) return fetch(input,init);
-    assert.equal(init?.method,'POST');
-    assert.equal(new Headers(init?.headers).get('authorization'),'Bearer fixture-token');
-    return requestPublisher();
+  const originalRequire = Module.prototype.require;
+  t.mock.method(Module.prototype,'require',function(this: NodeModule, name: string) {
+    if (this.filename === '/run/secrets/package.json' && name === './publisher.cjs') {
+      return { requestFirstPublisher: requestPublisher };
+    }
+    return originalRequire.call(this,name);
   });
 
   const signupForSetup = (mailbox:string)=>auth('sign-up/email',{email:mailbox,callbackURL:'/setup'});
@@ -2580,10 +2577,7 @@ test('publisher signup keeps reserved queue capacity when public lookup is full 
   const lookupKey = hash(signupBudget+':publisher-lookup');
   const refreshKey = hash('jobs:signup-publisher-refresh');
   const keys = [lookupKey,refreshKey,hash(signupBudget),hash(signupBudget+':setup'),hash(signupBudget+':setup:'+email)];
-  const assertLookupCalls = (count:number)=>{
-    assert.equal(fetchToken.mock.callCount(),count);
-    assert.equal(requestPublisher.mock.callCount(),count);
-  };
+  const assertLookupCalls = (count:number)=>assert.equal(requestPublisher.mock.callCount(),count);
 
   try {
     await query('DELETE FROM request_limits WHERE key=ANY($1)',[keys]);
