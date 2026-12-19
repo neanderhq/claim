@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { verifyJWT, verifyPassword } from 'better-auth/crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
@@ -6,7 +6,7 @@ import { getPasswordEnrollmentPool, getPasswordMutationPool, getPasswordResetPoo
 import { safeNextPath } from '../app/next-path';
 import { appOrigin } from './config';
 import { queueEmail, unseal } from './email';
-import { HttpError, IdentityLockBusy, limit } from './http';
+import { HttpError, IdentityLockBusy, limit, takeLimit } from './http';
 import { enrollPassword, nativeUser, passwordSignIn, tenantAuth } from './managed-auth';
 import { TenantPasswordEnrollmentNotStarted } from './tenant-password-enrollment';
 import { transaction } from './transaction';
@@ -19,6 +19,27 @@ const tokenAge=60*60*1000;
 type Profile={id:string;name:string;email:string;email_verified:boolean;uid:string|null;legacy_password:string|null;password_version:string|null};
 const digest=(value:string)=>createHash('sha256').update(value).digest('base64url');
 const wireUser=(p:Pick<Profile,'id'|'name'|'email'|'email_verified'>)=>({id:p.id,name:p.name,email:p.email,emailVerified:p.email_verified});
+const publicLimits=new Map([
+  ['sign-in/email',5], ['sign-up/email',5], ['request-password-reset',3], ['reset-password',40],
+]);
+const sessionActions=new Set(['send-verification-email','sign-out','revoke-session','change-password']);
+
+function edgeRequester(request:Request) {
+  const secret=process.env.CLAIM_EDGE_REQUESTER_SECRET;
+  if(!secret&&process.env.NODE_ENV==='production')throw new HttpError(503,'Claim account services are not configured yet.');
+  if(!secret)return;
+  if(secret.length<32)throw new HttpError(503,'Claim account services are not configured yet.');
+  const invalidSignal=new HttpError(403,'Open Claim from its configured address and try again.');
+  // The edge overwrites this header with a stable requester ID and an epoch-second timestamp signed with a dedicated key.
+  const signal=request.headers.get('x-claim-edge-requester')?.match(/^(\d{10})\.([a-f0-9]{64})\.([a-f0-9]{64})$/);
+  if(!signal)throw invalidSignal;
+  const [,timestamp,requester,signature]=signal;
+  if(Math.abs(Date.now()-Number(timestamp)*1000)>60_000)throw invalidSignal;
+  const expected=createHmac('sha256',secret).update(`${timestamp}.${requester}`).digest();
+  if(!timingSafeEqual(expected,Buffer.from(signature,'hex')))throw invalidSignal;
+  return requester;
+}
+
 // Keep public identity requests from queuing for shared database connections.
 const activeIdentityCalls={signIn:0,enrollment:0,priorityEnrollment:0};
 const pendingSignIns=new Set<string>();
@@ -111,7 +132,8 @@ async function queuePasswordReset(email:string) {
     const complete=await transaction(async client=>{
       if(!await reservePasswordMutation(client,email))return false;
       const p=await profile(email,client);
-      if(p)await issueLink(client,p,'reset-password','/reset-password');
+      // A mailbox cooldown limits new mail while leaving issued links usable.
+      if(p&&await takeLimit(`auth:recovery-mail:${p.id}`,3,client))await issueLink(client,p,'reset-password','/reset-password');
       return true;
     });
     if(complete)return;
@@ -238,7 +260,7 @@ async function openSession(client:PoolClient,p:Pick<Profile,'id'|'name'|'email'|
   return Response.json({user:wireUser(p)}, {headers:{'Set-Cookie':cookie(raw)}});
 }
 
-export async function getSession(request:Request) {
+export async function getSession(request:Request,beforeLookup?:(userId:string)=>Promise<void>) {
   const raw=request.headers.get('cookie')?.match(/(?:^|;\s*)claim-session=([\w-]{43})(?:;|$)/)?.[1];
   if(!raw)return null;
   const record=(await query<Profile&{session_id:string;started_at:Date;started_exact:string}>(`SELECT u.id,u.name,u.email,u.email_verified,n.account_id AS uid,s.id AS session_id,
@@ -247,6 +269,7 @@ export async function getSession(request:Request) {
     WHERE s.token=$1 AND s.expires_at>now()`,[digest(raw),identityProvider])).rows[0];
   if(!record?.uid)return null;
   if((await query('SELECT 1 FROM auth_verification WHERE identifier=$1',[recoveryIdentifier(record.id)])).rowCount)return null;
+  await beforeLookup?.(record.id);
   let tenantEmailVerified: boolean;
   try {
     const remote=await tenantAuth().getUser(record.uid);
@@ -427,12 +450,16 @@ const authPostLimits = {
 type AuthPostAction = keyof typeof authPostLimits;
 
 export function resolveAuthPostAction(action: string) {
-  if (!Object.prototype.hasOwnProperty.call(authPostLimits, action)) return;
-  const id = action as AuthPostAction;
-  return { id, limit: authPostLimits[id] };
+  if (Object.prototype.hasOwnProperty.call(authPostLimits, action)) return action as AuthPostAction;
 }
 
 export async function authPost(request:Request,action:AuthPostAction,body:Record<string,unknown>) {
+  const max=publicLimits.get(action);
+  const requester=max===undefined ? undefined : edgeRequester(request);
+  if(max!==undefined&&action!=='sign-up/email') {
+    if(requester)await limit(`auth:requester:${action}:${requester}`,max);
+    await limit(`auth:/api/auth/${action}`,400);
+  }
   if(action==='sign-up/email') {
     const email=validEmail(body.email);
     const next=redirectPath(body.callbackURL,'/account');
@@ -444,6 +471,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       ? {name:':setup',limit:12,pending:4,prefix:'enrollment-setup:'}
       : {name:'',limit:400,pending:16,prefix:'enrollment:'};
     const signupBudget='auth:/api/auth/sign-up/email'+lane.name;
+    if(requester)await limit(`auth:requester:sign-up/email${lane.name}:${requester}`,authPostLimits['sign-up/email']);
     await limit(signupBudget,lane.limit);
     await limit(`${signupBudget}:${email}`,5);
     const emailQueued=await transaction(async client=>{
@@ -564,8 +592,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     return withPublicIdentity('signIn',async()=>{
       const existing=await profile(email);
       if(!existing)throw failedCredentials();
-      if(!existing.uid&&(!existing.legacy_password||!await verifyPassword({hash:existing.legacy_password,password})))
-        throw failedCredentials();
+      if(!existing.uid) {
+        if(!existing.legacy_password)throw failedCredentials();
+        await limit(`auth:legacy-password:${existing.id}`,5);
+        if(!await verifyPassword({hash:existing.legacy_password,password}))throw failedCredentials();
+      }
       const recovery=recoveryIdentifier(existing.id);
       if(existing.uid&&(await query('SELECT id FROM auth_verification WHERE identifier=$1',[recovery])).rowCount)
         throw failedCredentials();
@@ -654,6 +685,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
   }
   const session=await getSession(request);
   if(!session)throw new HttpError(401,'Sign in to continue.');
+  if(sessionActions.has(action))await limit(`auth:session:${action}:${session.user.id}`,40);
   if(action==='send-verification-email') {
     const next=redirectPath(body.callbackURL,'/account');
     if(validEmail(body.email)!==session.user.email.toLowerCase())throw new HttpError(403,'Request verification for your own email address.');
