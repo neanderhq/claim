@@ -1,6 +1,6 @@
 import { randomUUID, createHash, type Hash } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { actor, HttpError, jsonBody, text, uuid, sameOrigin, limit, type Actor } from './http';
+import { actor, expenseNotes, HttpError, jsonBody, optionalText, text, uuid, sameOrigin, limit, type Actor } from './http';
 import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
@@ -16,6 +16,9 @@ const RECEIPT_COMPANY_COUNT_LIMIT = 1_000;
 const RECEIPT_COMPANY_BYTE_LIMIT = 100_000_000;
 const RECEIPT_MEMBER_COUNT_LIMIT = 500;
 const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
+const COMMENT_PAGE_SIZE = 50;
+const REPORT_COMMENT_LIMIT = 500;
+const REPORT_COMMENT_EDIT_LIMIT = 1_000;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -44,7 +47,6 @@ export async function scopedReport(c:PoolClient,a:Actor,id:string,edit=false) {
 function version(report:Row,value:unknown){if(report.version!==value)throw new HttpError(409,'Report changed. Reload before saving.');}
 async function bump(c:PoolClient,id:string){await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE id=$1',[id]);}
 async function audit(c:PoolClient,a:Actor,action:string,target:string){await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,action,target]);}
-function optionalText(value:unknown,label:string,max=500){if(value===undefined||value==='')return '';return text(value,label,max);}
 function date(value:unknown){try{return calendarDate(value);}catch(e){throw new HttpError(400,(e as Error).message);}}
 function money(body:Row,company:string) {
   try{
@@ -141,12 +143,40 @@ async function activeExpenseLines(c:PoolClient,companyId:string,reportId:string,
   signal?.throwIfAborted();
   return (await c.query('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL ORDER BY id',[companyId,reportId])).rows;
 }
-async function details(c:PoolClient,a:Actor,report:Row){
+async function reportReview(c:PoolClient,a:Actor,report:Row,includeReceiptJobs=false){
   const lines=await activeExpenseLines(c,a.company_id,String(report.id));
-  const receipts=(await c.query('SELECT r.id,r.line_id,r.filename,r.mime,r.size,r.sha256,j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id LEFT JOIN receipt_jobs j ON j.company_id=r.company_id AND j.receipt_id=r.id WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at',[a.company_id,report.id])).rows;
+  const jobColumns=includeReceiptJobs?',j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale':'';
+  const jobJoin=includeReceiptJobs?'LEFT JOIN receipt_jobs j ON j.company_id=r.company_id AND j.receipt_id=r.id':'';
+  const receipts=(await c.query(`SELECT r.id,r.line_id,r.filename,r.mime,r.size,r.sha256${jobColumns}
+    FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id ${jobJoin}
+    WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at`,[a.company_id,report.id])).rows;
   const review=await exceptions(c,a,report,lines,receipts);
+  return {lines,receipts,...review};
+}
+async function commentPage(c:PoolClient,a:Actor,report:Row,before:string|null){
+  // Resolve the cursor in SQL to keep the database timestamp's full precision.
+  const cursor=before===null?'':`AND (cm.created_at,cm.id) < (
+    SELECT anchor.created_at,anchor.id FROM report_comments anchor
+    WHERE anchor.company_id=$1 AND anchor.report_id=$2 AND anchor.id=$6
+  )`;
+  const {rows}=await c.query<{id:string}>(`WITH page AS MATERIALIZED (
+    SELECT cm.* FROM report_comments cm WHERE cm.company_id=$1 AND cm.report_id=$2 ${cursor}
+    ORDER BY cm.created_at DESC,cm.id DESC LIMIT $5
+  )
+  SELECT cm.id,CASE WHEN cm.removed_at IS NULL THEN cm.body ELSE NULL END AS body,
+    cm.removed_at,cm.created_at,u.name AS author,cm.author_id,(cm.author_id=$3 OR $4='admin') AS "canManage",
+    EXISTS(SELECT 1 FROM report_comment_history h WHERE h.company_id=cm.company_id
+      AND h.report_id=cm.report_id AND h.action='edited' AND h.comment_id=cm.id) AS edited
+  FROM page cm JOIN memberships m ON m.company_id=cm.company_id AND m.id=cm.author_id
+  JOIN auth_user u ON u.id=m.user_id ORDER BY cm.created_at DESC,cm.id DESC`,
+  [a.company_id,report.id,a.id,a.role,COMMENT_PAGE_SIZE+1,...(before===null?[]:[before])]);
+  const comments=rows.slice(0,COMMENT_PAGE_SIZE).reverse();
+  return {comments,olderCommentsBefore:rows.length>COMMENT_PAGE_SIZE?comments[0].id:null};
+}
+async function details(c:PoolClient,a:Actor,report:Row,before:string|null){
+  const {lines,receipts,...review}=await reportReview(c,a,report,true);
   const approvals=(await c.query('SELECT ap.*,m.user_id,m.active FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage',[a.company_id,report.id,report.revision])).rows;
-  const comments=(await c.query("SELECT cm.id,CASE WHEN cm.removed_at IS NULL THEN cm.body ELSE NULL END AS body,cm.removed_at,cm.created_at,u.name AS author,cm.author_id,(cm.author_id=$3 OR $4='admin') AS \"canManage\",EXISTS(SELECT 1 FROM report_comment_history h WHERE h.company_id=cm.company_id AND h.comment_id=cm.id AND h.action='edited') AS edited FROM report_comments cm JOIN memberships m ON m.company_id=cm.company_id AND m.id=cm.author_id JOIN auth_user u ON u.id=m.user_id WHERE cm.company_id=$1 AND cm.report_id=$2 ORDER BY cm.created_at,cm.id",[a.company_id,report.id,a.id,a.role])).rows;
+  const thread=await commentPage(c,a,report,before);
   const managerApprover=approvals.find(x=>x.stage==='manager')?.approver_id;
   const hasFinance=((await c.query("SELECT 1 FROM memberships WHERE company_id=$1 AND active AND role='finance' LIMIT 1",[a.company_id])).rowCount??0)>0;
   const canFinanceDecide=report.state==='finance_review'&&a.role==='finance'&&a.id!==report.owner_id&&a.id!==managerApprover;
@@ -156,9 +186,9 @@ async function details(c:PoolClient,a:Actor,report:Row){
     "SELECT id,version FROM export_batches WHERE company_id=$1 AND report_revision_ids @> jsonb_build_array(jsonb_build_object('reportId',$2::text)) ORDER BY version DESC",
     [a.company_id,report.id],
   )).rows : [];
-  return {report,lines,receipts,approvals,comments,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner:report.owner_id===a.id,canEdit:report.owner_id===a.id&&report.state==='draft',canOverride:report.owner_id!==a.id&&['admin','manager','finance'].includes(a.role),canStartReview:report.state==='submitted'&&approvals.some(x=>x.approver_id===a.id&&x.active&&x.stage==='manager'&&x.decision==='pending')&&['manager','admin'].includes(a.role)&&report.owner_id!==a.id,canDecide:approvals.some(x=>x.approver_id===a.id&&x.active&&x.decision==='pending'&&x.stage==='manager'&&report.state==='manager_review'&&['manager','admin'].includes(a.role))||canFinanceDecide||canAdminFallback,canExport,canCorrect:['finance','admin'].includes(a.role)&&['approved','exported'].includes(String(report.state)),canArchive:['finance','admin'].includes(a.role)&&report.state==='exported',canRestore:['finance','admin'].includes(a.role)&&report.state==='archived'};
+  return {report,lines,receipts,approvals,...thread,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner:report.owner_id===a.id,canEdit:report.owner_id===a.id&&report.state==='draft',canOverride:report.owner_id!==a.id&&['admin','manager','finance'].includes(a.role),canStartReview:report.state==='submitted'&&approvals.some(x=>x.approver_id===a.id&&x.active&&x.stage==='manager'&&x.decision==='pending')&&['manager','admin'].includes(a.role)&&report.owner_id!==a.id,canDecide:approvals.some(x=>x.approver_id===a.id&&x.active&&x.decision==='pending'&&x.stage==='manager'&&report.state==='manager_review'&&['manager','admin'].includes(a.role))||canFinanceDecide||canAdminFallback,canExport,canCorrect:['finance','admin'].includes(a.role)&&['approved','exported'].includes(String(report.state)),canArchive:['finance','admin'].includes(a.role)&&report.state==='exported',canRestore:['finance','admin'].includes(a.role)&&report.state==='archived'};
 }
-export async function refreshExceptionEvidence(c:PoolClient,a:Actor,report:Row){const view=await details(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4',[item.evidence,a.company_id,item.lineId,item.type]);}
+export async function refreshExceptionEvidence(c:PoolClient,a:Actor,report:Row){const view=await reportReview(c,a,report);for(const item of view.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4',[item.evidence,a.company_id,item.lineId,item.type]);}
 async function reviewDecidedLines(c:PoolClient,a:Actor,report:{id:string;owner_id:string},signal?:AbortSignal){
   const lines=await activeExpenseLines(c,a.company_id,report.id,signal);
   signal?.throwIfAborted();
@@ -177,11 +207,14 @@ export async function refreshExceptionEvidenceForDecisions(c:PoolClient,a:Actor,
   for(const item of review.exceptions)await c.query('UPDATE expense_exception_decisions SET evidence=$1 WHERE company_id=$2 AND line_id=$3 AND type=$4 AND id=ANY($5::uuid[])',[item.evidence,a.company_id,item.lineId,item.type,decisionIds]);
 }
 export async function listReports(request:Request){
-  const a=await claimActor(request);const id=new URL(request.url).searchParams.get('id');
+  const a=await claimActor(request),params=new URL(request.url).searchParams,id=params.get('id');
   return transaction(async c=>{
     const member=await current(c,a);
-    if(id)return Response.json(await details(c,member,await scopedReport(c,member,uuid(id))));
-    const params=new URL(request.url).searchParams,page=Number(params.get('page')??'0'),size=Number(params.get('size')??'50');if(!Number.isSafeInteger(page)||page<0||page>100000||!Number.isSafeInteger(size)||size<1||size>100)throw new HttpError(400,'Choose a valid report page and page size.');
+    if(id){
+      const report=await scopedReport(c,member,uuid(id)),before=params.get('commentsBefore');
+      return Response.json(await details(c,member,report,before===null?null:uuid(before)));
+    }
+    const page=Number(params.get('page')??'0'),size=Number(params.get('size')??'50');if(!Number.isSafeInteger(page)||page<0||page>100000||!Number.isSafeInteger(size)||size<1||size>100)throw new HttpError(400,'Choose a valid report page and page size.');
     const status=params.get('status')||'',search=params.get('q')?.trim()||'',category=params.get('category')||'',from=params.get('from')||'',to=params.get('to')||'',queue=params.get('queue')||'';
     if(queue&&!['mine'].includes(queue))throw new HttpError(400,'Choose a valid approval queue.');
     if(status&&!['draft','submitted','manager_review','finance_review','changes_requested','approved','exported','archived'].includes(status))throw new HttpError(400,'Choose a valid report status.');
@@ -217,6 +250,9 @@ export async function mutateReport(request:Request){
     await c.query('SELECT id FROM expense_reports WHERE company_id=$1 AND id=$2 FOR UPDATE',[a.company_id,report.id]);
     if(body.action==='comment'){
       const comment=text(body.body,'Comment',4000),commentId=randomUUID();
+      const full=await c.query('SELECT 1 FROM report_comments WHERE company_id=$1 AND report_id=$2 LIMIT 1 OFFSET $3',
+        [a.company_id,report.id,REPORT_COMMENT_LIMIT-1]);
+      if(full.rowCount)throw new HttpError(409,'This report has reached its comment limit.');
       await c.query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[commentId,a.company_id,report.id,a.id,comment]);
       const recipientVisibility=reportVisibility('m.id','m.role');
       const pending=await pendingCommentNotices(c,a.company_id,String(report.id));
@@ -258,6 +294,12 @@ export async function mutateReport(request:Request){
       if(comment.author_id!==a.id&&a.role!=='admin')throw new HttpError(403,'Only the comment author or a company administrator can change this comment.');
       if(comment.removed_at)throw new HttpError(409,'Removed comments cannot be changed.');
       const action=body.action==='edit_comment'?'edited':'removed';
+      // Edits share a report budget. A comment always retains its one audited removal.
+      if(action==='edited'){
+        const full=await c.query("SELECT 1 FROM report_comment_history WHERE company_id=$1 AND report_id=$2 AND action='edited' LIMIT 1 OFFSET $3",
+          [a.company_id,report.id,REPORT_COMMENT_EDIT_LIMIT-1]);
+        if(full.rowCount)throw new HttpError(409,'This report has reached its comment edit history limit.');
+      }
       await c.query('INSERT INTO report_comment_history(id,company_id,report_id,comment_id,actor_id,action,body) VALUES($1,$2,$3,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,commentId,a.id,action,comment.body]);
       if(action==='edited')await c.query('UPDATE report_comments SET body=$1 WHERE company_id=$2 AND report_id=$3 AND id=$4',[text(body.body,'Comment',4000),a.company_id,report.id,commentId]);
       else await c.query('UPDATE report_comments SET removed_at=now() WHERE company_id=$1 AND report_id=$2 AND id=$3',[a.company_id,report.id,commentId]);
@@ -286,7 +328,7 @@ export async function mutateReport(request:Request){
     if(body.action==='reassign')return reassignLocked(c,a,report,body);
     if(body.action==='override'){
       if(report.owner_id===a.id||!['admin','manager','finance'].includes(a.role))throw new HttpError(403,'A different authorized administrator, manager or finance reviewer must decide.');
-      const view=await details(c,a,report),item=view.exceptions.find(e=>e.lineId===body.lineId&&e.type===body.type&&e.evidence===body.evidence);
+      const view=await reportReview(c,a,report),item=view.exceptions.find(e=>e.lineId===body.lineId&&e.type===body.type&&e.evidence===body.evidence);
       if(!item||!item.overridable)throw new HttpError(409,'Exception evidence changed or cannot be overridden. Reload the report.');
       await c.query('INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id) VALUES($1,$2,$3,$4,$5,$6,$7)',[randomUUID(),a.company_id,item.lineId,item.type,item.evidence,text(body.reason,'Override reason',2000),a.id]);
       await audit(c,a,'exception.overridden',item.lineId);return Response.json({saved:true});
@@ -320,7 +362,7 @@ export async function mutateReport(request:Request){
       const currencyChanged=Boolean(existing)&&String(body.currency)!==existing.original_currency;
       if(currencyChanged&&existing.original_currency===report.currency&&existing.rate==='1'&&String(body.rate)==='1'&&body.rateConfirmed!==true&&body.rateConfirmed!=='true')throw new HttpError(400,'Enter an exchange rate for the changed currency.');
       const m=money(body,report.currency),merchant=optionalText(body.merchant,'Merchant',160);
-      const values=[id,a.company_id,report.id,merchant,normalizeMerchant(merchant),date(body.expenseDate),category,optionalText(body.purpose,'Business purpose',2000),body.billable??false,costCenter,optionalText(body.notes,'Notes',4000),m.minor,m.currency,m.originalExponent,m.companyMinor,report.currency,m.companyExponent,m.rate,m.scaled,m.rateDate,a.user_id,m.originalAmount];
+      const values=[id,a.company_id,report.id,merchant,normalizeMerchant(merchant),date(body.expenseDate),category,optionalText(body.purpose,'Business purpose',2000),body.billable??false,costCenter,expenseNotes(body.notes),m.minor,m.currency,m.originalExponent,m.companyMinor,report.currency,m.companyExponent,m.rate,m.scaled,m.rateDate,a.user_id,m.originalAmount];
       await c.query(`INSERT INTO expense_lines(id,company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,billable,cost_center_id,notes,original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,rate,rate_scaled,rate_date,entered_by,original_amount,edited_fields) VALUES(${values.map((_,i)=>'$'+(i+1)).join(',')},'{}') ON CONFLICT(id) DO UPDATE SET merchant=EXCLUDED.merchant,normalized_merchant=EXCLUDED.normalized_merchant,expense_date=EXCLUDED.expense_date,category_id=EXCLUDED.category_id,purpose=EXCLUDED.purpose,billable=EXCLUDED.billable,cost_center_id=EXCLUDED.cost_center_id,notes=EXCLUDED.notes,original_minor=EXCLUDED.original_minor,original_currency=EXCLUDED.original_currency,original_exponent=EXCLUDED.original_exponent,company_minor=EXCLUDED.company_minor,rate=EXCLUDED.rate,rate_scaled=EXCLUDED.rate_scaled,rate_date=EXCLUDED.rate_date,entered_by=EXCLUDED.entered_by,original_amount=EXCLUDED.original_amount,updated_at=now()`,values);
       const confirmed=JSON.stringify({merchant,expenseDate:date(body.expenseDate),amount:body.amount??'',currency:m.currency,actor:a.user_id,at:new Date().toISOString()});
       await c.query('UPDATE expense_lines SET edited_fields=$1 WHERE id=$2 AND company_id=$3',[confirmed,id,a.company_id]);
@@ -331,7 +373,7 @@ export async function mutateReport(request:Request){
 }
 
 async function revisionSnapshot(c:PoolClient,a:Actor,report:Row,enforceBlocking=true){
- const view=await details(c,a,report);
+ const view=await reportReview(c,a,report);
  const blocked=view.exceptions.filter(e=>e.severity==='block'&&!e.decision);
  if(enforceBlocking&&blocked.length)throw new HttpError(409,'Resolve or record reasons for blocking review flags before submission.');
  const policy=(await c.query('SELECT version,receipt_threshold_minor FROM company_policy WHERE company_id=$1',[a.company_id])).rows[0];

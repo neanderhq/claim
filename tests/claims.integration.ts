@@ -648,6 +648,37 @@ test('expense CSV preview ignores a removed line when checking possible duplicat
  const preview=()=>importPOST(request('/api/import','owner',{action:'preview',type:'expenses',csv},{'Idempotency-Key':randomUUID()}));let rows=await result(await preview());assert.equal(rows.errorCount,0);assert.ok(rows.rows[0].duplicates.length>0);await mutate({action:'remove_line',reportId:id,version:initial.report.version,lineId:initial.lines[0].id});rows=await result(await preview());assert.equal(rows.errorCount,0);assert.deepEqual(rows.rows[0].duplicates,[]);
 });
 
+test('expense CSV import enforces the note limit in preview and apply',async()=>{
+ const id=await create();
+ const notes='Synthetic client travel note'.padEnd(4000,'.');
+ const csv=(value:string)=>[
+  'report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes',
+  `${id},Boundary Rail,2026-11-23,${category},Client travel,4.61,EUR,,,false,,${value}`,
+ ].join('\n');
+ const importNotes=(action:'preview'|'apply',value:string)=>importPOST(request('/api/import','owner',
+  {action,type:'expenses',csv:csv(value)},{'Idempotency-Key':randomUUID()}));
+
+ const oversized=notes+'.';
+ const rejected=await result(await importNotes('preview',oversized));
+ assert.equal(rejected.errorCount,1);
+ assert.match(rejected.rows[0].errors.join(' '),/Notes.*maximum 4000 characters/);
+ await result(await importNotes('apply',oversized),409);
+ assert.equal((await query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2',[company,id])).rowCount,0);
+
+ const accepted=await result(await importNotes('preview',notes));
+ assert.equal(accepted.errorCount,0);
+ const applied=await result(await importNotes('apply',notes));
+ assert.equal(applied.appliedCount,1);
+ const draft=await view(id);
+ const submitted=await mutate({action:'submit',reportId:id,version:draft.report.version});
+ const review=await view(id,'manager');
+ assert.equal(review.lines[0].notes,notes);
+ const revision=await query<{snapshot:{lines:{notes:string}[]}}>(
+  'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=$3',
+  [company,id,submitted.revision]);
+ assert.equal(revision.rows[0].snapshot.lines[0].notes,notes);
+});
+
 test('real local OCR extracts expected fields from PNG, JPEG, scanned PDF and text PDF; late jobs never replace edits', {timeout:240000},async()=>{
  // Prior duplicate tests queued other receipts; isolate the worker fixture batch.
  await query("UPDATE receipt_jobs SET status='failed',attempts=3 WHERE company_id=$1",[company]);
@@ -1546,7 +1577,7 @@ test('reminder queue survives overdue backlog, approval queue and date filters s
 });
 
 test('migrated relational names match the generated Drizzle snapshot',async()=>{
- const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0009_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
+ const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0017_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
  for(const tableName of ['companies','csv_import_batches','report_comments','report_comment_history','report_due_reminders']){const table=snapshot.tables[`public.${tableName}`];assert.ok(table,`snapshot missing ${tableName}`);const expectedConstraints=[...Object.keys(table.foreignKeys),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...Object.keys(table.checkConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualConstraints=(await query<{name:string}>('SELECT conname AS name FROM pg_constraint WHERE conrelid=$1::regclass ORDER BY conname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualConstraints,expectedConstraints,`${tableName} constraints`);const expectedIndexes=[...Object.keys(table.indexes),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualIndexes=(await query<{name:string}>('SELECT indexname AS name FROM pg_indexes WHERE schemaname=current_schema() AND tablename=$1 ORDER BY indexname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualIndexes,expectedIndexes,`${tableName} indexes`);}
 });
 
@@ -2073,4 +2104,116 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
  assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
  console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
+});
+
+test('report comment pages preserve order, tombstones and report access',async()=>{
+ const id=await create(),other=await create('peer');
+ // Include equal timestamps and sub-millisecond differences across a page boundary.
+ const {rows:fixtures}=await query<{id:string}>(`
+  INSERT INTO report_comments(id,company_id,report_id,author_id,body,created_at,removed_at)
+  SELECT (lpad(n::text,8,'0') || '-0000-4000-8000-' || right(replace($2::uuid::text,'-',''),12))::uuid,
+    $1,$2,$3,'Synthetic note '||n,
+    '2026-12-01T00:00:00.000001Z'::timestamptz+(CASE WHEN n=1 THEN interval '1 microsecond' ELSE interval '0' END),
+    CASE WHEN n=2 THEN now() END
+  FROM generate_series(1,52) AS fixture(n)
+  RETURNING id`,
+  [company,id,people.owner.id]);
+ const ids=fixtures.map(({id})=>id).sort();
+ const first=await view(id);
+ assert.deepEqual(first.comments.map((item:{id:string})=>item.id),[...ids.slice(3),ids[0]]);
+ assert.equal(first.olderCommentsBefore,ids[3]);
+ const olderPath='/api/claims?'+new URLSearchParams({id,commentsBefore:first.olderCommentsBefore});
+ const older=await result(await GET(request(olderPath)));
+ assert.deepEqual(older.comments.map((item:{id:string})=>item.id),ids.slice(1,3));
+ assert.equal(older.comments[0].body,null);
+ assert.ok(older.comments[0].removed_at);
+ assert.equal(older.olderCommentsBefore,null);
+ assert.equal((await GET(request(olderPath,'peer'))).status,404);
+ const otherPath='/api/claims?'+new URLSearchParams({id:other,commentsBefore:first.olderCommentsBefore});
+ assert.deepEqual((await result(await GET(request(otherPath,'peer')))).comments,[]);
+});
+
+test('report comment and edit limits preserve stored rows and allow audited removal',async()=>{
+ const id=await create();
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body,removed_at)
+  SELECT gen_random_uuid(),$1,$2,$3,'Stored synthetic comment',CASE WHEN n=1 THEN now() END
+  FROM generate_series(1,499) AS fixture(n)`,[company,id,people.owner.id]);
+ const before=await view(id);
+ const responses=await Promise.all(['First new note','Second new note'].map(body=>
+  POST(request('/api/claims','owner',{action:'comment',reportId:id,body}))));
+ assert.deepEqual(responses.map(response=>response.status).sort(),[201,409]);
+ const {commentId}=await responses.find(response=>response.status===201)!.json();
+ assert.match((await responses.find(response=>response.status===409)!.json()).error,/comment limit/);
+ assert.equal((await view(id)).report.version,before.report.version);
+
+ const commentRows=async()=>(await query(
+  'SELECT id,body,removed_at FROM report_comments WHERE company_id=$1 AND report_id=$2 ORDER BY id',[company,id])).rows;
+ const existing=await commentRows();
+ assert.equal(existing.length,500);
+ assert.equal(existing.filter(row=>row.body==='Stored synthetic comment').length,499);
+ assert.equal(existing.filter(row=>row.removed_at!==null).length,1);
+ await query(`INSERT INTO report_comment_history(id,company_id,report_id,comment_id,actor_id,action,body)
+  SELECT gen_random_uuid(),$1,$2,$3,$4,'edited','Synthetic prior edit'
+  FROM generate_series(1,999)`,[company,id,commentId,people.owner.id]);
+ await mutate({action:'edit_comment',reportId:id,commentId,version:before.report.version,body:'Final permitted edit'});
+ const atLimit=await commentRows(),version=(await view(id)).report.version;
+ const edit={action:'edit_comment',reportId:id,commentId,version,body:'Edit beyond the report limit'};
+ assert.match((await mutate(edit,'owner',409)).error,/history limit/);
+ assert.deepEqual(await commentRows(),atLimit);
+ assert.equal((await view(id)).report.version,version);
+ const history=async()=>(await query<{action:string;n:number}>(`
+  SELECT action,count(*)::int AS n FROM report_comment_history WHERE company_id=$1 AND report_id=$2
+  GROUP BY action ORDER BY action`,[company,id])).rows;
+ assert.deepEqual(await history(),[{action:'edited',n:1000}]);
+ await mutate({action:'remove_comment',reportId:id,commentId,version});
+ const tombstone=(await view(id)).comments.find((item:{id:string})=>item.id===commentId);
+ assert.equal(tombstone.body,null);
+ assert.ok(tombstone.removed_at);
+ assert.equal(tombstone.edited,true);
+ assert.deepEqual(await history(),[{action:'edited',n:1000},{action:'removed',n:1}]);
+ assert.match((await mutate({action:'comment',reportId:id,body:'A removed comment still uses capacity'},'owner',409)).error,/comment limit/);
+});
+
+test('report submission and correction freeze revisions without querying the comment thread',async context=>{
+ const id=await create();
+ const draft=await add(id,{amount:'4.00'});
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+  SELECT gen_random_uuid(),$1,$2,$3,'Synthetic submission thread'
+  FROM generate_series(1,51)`,[company,id,people.owner.id]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ const observed:string[]=[];
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const realQuery=client.query.bind(client);
+   const capture=context.mock.method(client,'query',(sql:unknown,...values:unknown[])=>{
+    if(typeof sql==='string'&&/\breport_comments\b|\breport_comment_history\b/i.test(sql))observed.push(sql);
+    return Reflect.apply(realQuery,undefined,[sql,...values]);
+   });
+   const release=client.release.bind(client);
+   client.release=(error?:Error|boolean)=>{capture.mock.restore();release(error);};
+   return client;
+  });
+ });
+ try {
+  const submitted=await mutate({action:'submit',reportId:id,version:draft.report.version});
+  assert.equal(submitted.state,'submitted');
+  // Use mutation responses and stored report versions so reads here do not load comments.
+  const version=async()=>(await query('SELECT version FROM expense_reports WHERE id=$1',[id])).rows[0].version;
+  await mutate({action:'start_review',reportId:id,version:await version(),revision:submitted.revision},'manager');
+  await mutate({action:'decide',reportId:id,version:await version(),revision:submitted.revision,stage:'manager',decision:'approved'},'manager');
+  await mutate({action:'decide',reportId:id,version:await version(),revision:submitted.revision,stage:'finance',decision:'approved'},'finance');
+  const corrected=await mutate({action:'correct',reportId:id,version:await version()},'finance');
+  assert.equal(corrected.state,'draft');
+  const {rows:frozen}=await query<{snapshot:{lines:{id:string}[]}}>(
+   'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision',[company,id]);
+  assert.equal(frozen.length,2);
+  for(const {snapshot} of frozen){
+   assert.equal(snapshot.lines[0].id,draft.lines[0].id);
+   assert.equal(Object.hasOwn(snapshot,'comments'),false);
+  }
+  assert.deepEqual(observed,[]);
+ } finally {
+  connect.mock.restore();
+ }
 });
