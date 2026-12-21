@@ -33,7 +33,7 @@ async function mockWorkspaceApis(page) {
 }
 
 const pages = [
-  ['/sign-in', 'Welcome to Claim'],
+  ['/sign-in', 'Welcome to Expenses'],
   ['/sign-up', 'Create your account'],
   ['/forgot-password', 'Reset your password'],
   ['/reset-password?token=browser-test', 'Choose a new password'],

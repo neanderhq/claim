@@ -94,12 +94,12 @@ test('workspace distinguishes missing account configuration from anonymous acces
       const response=await me(request('/api/me'));
       assert.equal(response.status,503);
       assert.equal(response.headers.get('cache-control'),'no-store');
-      assert.match((await response.json()).error,/Claim account services are not configured yet/);
+      assert.match((await response.json()).error,/Expenses account services are not configured yet/);
     } finally { if(saved===undefined) delete process.env[key]; else process.env[key]=saved; }
   }
   const response=await me(request('/api/me'));
   assert.equal(response.status,401);
-  assert.equal((await response.json()).error,'Sign in to Claim to continue.');
+  assert.equal((await response.json()).error,'Sign in to Expenses to continue.');
 });
 test('auth rate limits use canonical action buckets and prune expired rows', async () => {
   assert.equal((await auth('unknown', {})).status, 404);

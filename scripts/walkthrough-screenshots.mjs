@@ -71,7 +71,7 @@ async function capture(desktopStep, mobileStep, role) {
 async function signIn(role) {
   await page.context().clearCookies();
   await page.goto(new URL('/sign-in', baseURL).href);
-  await page.getByRole('heading', { name: 'Welcome to Claim' }).waitFor();
+  await page.getByRole('heading', { name: 'Welcome to Expenses' }).waitFor();
   await page.getByLabel('Email address').fill(actors[role]);
   await page.getByLabel('Password', { exact: true }).fill(password);
   const signInButton = page.getByRole('button', { name: 'Sign in', exact: true });

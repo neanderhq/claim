@@ -17,7 +17,7 @@ export async function limit(key: string, max = 60) {
 }
 export async function identity(request: Request) {
   const session = await getSession(request);
-  if (!session) throw new HttpError(401, 'Sign in to Claim to continue.');
+  if (!session) throw new HttpError(401, 'Sign in to Expenses to continue.');
   return session;
 }
 export type Actor = { id: string; company_id: string; user_id: string; role: string; email: string; name: string };

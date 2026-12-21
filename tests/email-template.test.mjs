@@ -8,13 +8,13 @@ const queuedKinds = [
   { kind: 'verification', event: 'verification:account', message: { verification: true, subject: 'Verify your email · Expenses', text: `Verify your email: https://claim.example/verify` } },
   { kind: 'reset', event: 'reset:account', message: { resetIdentifier: 'reset-token', subject: 'Reset your password · Expenses', text: 'Reset your password: https://claim.example/reset' } },
   { kind: 'invitation', event: 'invitation:invite', message: { subject: 'Your invitation · Expenses', text: 'Accept your invitation: https://claim.example/invitation' } },
-  { kind: 'manager_review', event: 'approval:manager', message: { subject: 'A Expenses report is ready for review', text: `Assigned for manager review: ${reportUrl}` } },
-  { kind: 'finance_review', event: 'approval:finance', message: { subject: 'A Expenses report is ready for finance review', text: `Assigned for finance review: ${reportUrl}` } },
+  { kind: 'manager_review', event: 'approval:manager', message: { subject: 'An Expenses report is ready for review', text: `Assigned for manager review: ${reportUrl}` } },
+  { kind: 'finance_review', event: 'approval:finance', message: { subject: 'An Expenses report is ready for finance review', text: `Assigned for finance review: ${reportUrl}` } },
   { kind: 'changes_requested', event: 'decision:changes', message: { subject: 'Changes were requested on your Expenses report', text: `Please review the feedback: ${reportUrl}` } },
   { kind: 'approved', event: 'decision:approved', message: { subject: 'Your Expenses report was approved', text: `Your report was approved: ${reportUrl}` } },
-  { kind: 'comment', event: 'report-comment:comment', message: { subject: 'Comment on report · Claim', text: `A comment was added: ${reportUrl}` } },
-  { kind: 'reminder', event: 'report-due:report', message: { subject: 'Claim report due date reminder', text: `Your report is due soon: ${reportUrl}` } },
-  { kind: 'report_update', event: 'older-hashed-key', message: { subject: 'Claim report update', text: `Review the report: ${reportUrl}` } }
+  { kind: 'comment', event: 'report-comment:comment', message: { subject: 'Comment on report · Expenses', text: `A comment was added: ${reportUrl}` } },
+  { kind: 'reminder', event: 'report-due:report', message: { subject: 'Expenses report due date reminder', text: `Your report is due soon: ${reportUrl}` } },
+  { kind: 'report_update', event: 'older-hashed-key', message: { subject: 'Expenses report update', text: `Review the report: ${reportUrl}` } }
 ];
 
 test('every queued email kind gets matching copy and only verification says Verify', () => {
@@ -53,9 +53,9 @@ test('report links stay on Claim and long user copy remains text', () => {
 
 test('reminder headings follow the actual due state without losing the title or action', () => {
   for (const [status,heading] of [['due today','is due today'],['9 days overdue','is overdue'],['due in 7 days','has a due date']]) {
-    const text = `Your Claim report “Travel is due today” is ${status}. Sign in to review it: ${reportUrl}`;
+    const text = `Your Expenses report “Travel is due today” is ${status}. Sign in to review it: ${reportUrl}`;
     const result = renderEmail({kind:'reminder',templateOrigin:'https://claim.example',subject:'Your report',text});
-    assert.ok(result.html.includes(`A Claim report ${heading}</h1>`));
+    assert.ok(result.html.includes(`An Expenses report ${heading}</h1>`));
     assert.ok(result.text.includes(`“Travel is due today” is ${status}`));
     assert.ok(result.html.includes(`href="${reportUrl}"`));
   }
