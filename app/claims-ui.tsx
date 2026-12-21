@@ -37,7 +37,7 @@ async function api(company:string,member:string,query='',body?:unknown){
  });
  if(!response.ok){
   const result=await response.json().catch(()=>null);
-  throw new ClaimApiError(response.status,result?.error||'Claim could not complete this request.',result?.access);
+  throw new ClaimApiError(response.status,result?.error||'Expenses could not complete this request.',result?.access);
  }
  return response.json().catch(error=>{signal.throwIfAborted();throw error;});
 }
@@ -47,9 +47,9 @@ function isConnectionError(error:unknown){
 function requestFeedback(error:unknown){
  if(error instanceof ClaimApiError)return error.message;
  if(isConnectionError(error)){
-  return 'Could not connect to Claim. Check your connection and try again.';
+  return 'Could not connect to Expenses. Check your connection and try again.';
  }
- return 'Claim could not complete this request. Try again.';
+ return 'Expenses could not complete this request. Try again.';
 }
 function Field({name,label,value='',type='text',maxLength=2000}:{name:string;label:string;value?:string;type?:string;maxLength?:number}){return <label className="claim-field">{label}<Input name={name} type={type} defaultValue={value} maxLength={maxLength}/></label>;}
 function LineForm({line,report,categories,centers,save,busy,storageKey}:{line?:Line;report:Report;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;busy:boolean;storageKey:string}){
@@ -251,7 +251,7 @@ export function ClaimsScreen(){
    if(activeContext.current!==reportContext)return false;
    if(!denyAccess(error)){
     setMessage(isConnectionError(error)
-     ? 'Claim could not confirm this save. It may already have been saved. Check the report before retrying.'
+     ? 'Expenses could not confirm this save. It may already have been saved. Check the report before retrying.'
      : requestFeedback(error));
    }
    return false;

@@ -34,8 +34,8 @@ export async function verifyReportDraftRecovery(page, {
   const expectPoll = expect.configure({ timeout: 12000 });
   const readNotice = page.locator('#claim-report-read-feedback');
   const actionNotice = page.locator('#claim-report-action-feedback');
-  const connectionError = 'Could not connect to Claim. Check your connection and try again.';
-  const unconfirmedSave = 'Claim could not confirm this save. It may already have been saved. Check the report before retrying.';
+  const connectionError = 'Could not connect to Expenses. Check your connection and try again.';
+  const unconfirmedSave = 'Expenses could not confirm this save. It may already have been saved. Check the report before retrying.';
   const ownerList = request => matchesRead(request, null, owner.memberId);
   const ownerDetail = request => matchesRead(request, reportId, owner.memberId);
 

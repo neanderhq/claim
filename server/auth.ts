@@ -172,7 +172,7 @@ export async function eligibleVersionedAccountLink(client:PoolClient,identifier:
     WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier,id])).rowCount);
 }
 
-function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Claim account.');}
+function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Expenses account.');}
 function validPassword(value:unknown) {
   if(typeof value!=='string'||value.length<12||value.length>128)throw new HttpError(400,'Enter a password between 12 and 128 characters.');
   return value;
@@ -279,8 +279,8 @@ async function issueLink(client:PoolClient,p:Pick<Profile,'id'|'email'>,kind:'ve
   target.searchParams.set('token',token);
   if(kind==='verify-email')target.searchParams.set('callbackURL',callback);
   await writeAccountLink(client,identifier,p.id,expiry,p.id);
-  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Claim',text:`Verify your email for Claim: ${target.href}`},'verification:'+identifier,client);
-  else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Claim',text:`Reset your Claim password (expires in one hour): ${target.href}`},'reset:'+identifier,client);
+  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Expenses',text:`Verify your email for Expenses: ${target.href}`},'verification:'+identifier,client);
+  else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Expenses',text:`Reset your Expenses password (expires in one hour): ${target.href}`},'reset:'+identifier,client);
 }
 async function activeEnrollmentInvitation(email:string,next:string) {
   const destination=new URL(next,appOrigin());
@@ -489,11 +489,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const priority=invitationId ? ':invited:'+invitationId : companySetup ? ':setup' : '';
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next,{priority});
       const eventKey=enrollmentPrefix+identifier+(invitationId ? ':'+invitationId : '');
-      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Claim',text:`Verify your email and choose your password for Claim: ${target.href}`},eventKey,client);
+      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Expenses',text:`Verify your email and choose your password for Expenses: ${target.href}`},eventKey,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
       return queued;
     });
-    if(!emailQueued)throw new HttpError(503,'Claim could not queue your signup email. Try again.');
+    if(!emailQueued)throw new HttpError(503,'Expenses could not queue your signup email. Try again.');
     return Response.json({success:true});
   }
   if(action==='complete-sign-up') {

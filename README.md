@@ -1,8 +1,8 @@
-# Claim
+# Expenses
 
-Claim is an open-source expense-management app: collect receipts, record exact currency amounts, review employee reports and export approved expenses. It covers expense-report workflows inspired by products such as Expensify, with its own implementation and branding.
+Expenses is an open-source expense-management app: collect receipts, record exact currency amounts, review employee reports and export approved expenses. It covers expense-report workflows inspired by products such as Expensify, with its own implementation and branding.
 
-![Claim expense workspace](.neander/thumbnail.png)
+![Expenses expense workspace](.neander/thumbnail.png)
 
 ## Use with Neander
 
@@ -40,7 +40,7 @@ creates a large disposable dataset.
 
 ## Stack and checks
 
-Next.js App Router, React, TypeScript, PostgreSQL and Drizzle power the app. Neander supplies managed Firebase identity. Original receipt bytes stay in PostgreSQL with access checks and checksums. Local Tesseract and PDF.js extraction suggests values. Exact minor-unit arithmetic, retained exchange rates and frozen revisions preserve report evidence. Claim checks Admin, Manager, Finance and Employee authorization on the server.
+Next.js App Router, React, TypeScript, PostgreSQL and Drizzle power the app. Neander supplies managed Firebase identity. Original receipt bytes stay in PostgreSQL with access checks and checksums. Local Tesseract and PDF.js extraction suggests values. Exact minor-unit arithmetic, retained exchange rates and frozen revisions preserve report evidence. Expenses checks Admin, Manager, Finance and Employee authorization on the server.
 
 The app runs on Node/PostgreSQL. Repository verification additionally needs Python 3 and a public pinned YAML parser in a local virtualenv:
 

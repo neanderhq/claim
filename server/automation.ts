@@ -32,7 +32,7 @@ const reminderRecipients = `
     AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role',true)})
 `;
 const reminderDateChanged = 'Report due date changed before this reminder was sent';
-const reminderSubject = 'Claim report due date reminder · ';
+const reminderSubject = 'Expenses report due date reminder · ';
 const reminderText = (title:string, dueDate:string, reportId:string) =>
   `The due date for your Claim report “${title}” is ${dueDate}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(reportId)}`;
 const reminderDays = `CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1

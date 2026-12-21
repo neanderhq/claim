@@ -1,6 +1,6 @@
 {
   "slug": "claim",
-  "name": "Claim",
+  "name": "Expenses",
   "lifecycle": "template",
   "initialRepositoryVisibility": "private",
   "deliveryAccepted": true,
