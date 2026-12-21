@@ -1,6 +1,6 @@
 import { randomUUID, createHash, type Hash } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import { actor, HttpError, jsonBody, text, uuid, sameOrigin, limit, type Actor } from './http';
+import { actor, expenseNotes, HttpError, jsonBody, optionalText, text, uuid, sameOrigin, limit, type Actor } from './http';
 import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
@@ -44,7 +44,6 @@ export async function scopedReport(c:PoolClient,a:Actor,id:string,edit=false) {
 function version(report:Row,value:unknown){if(report.version!==value)throw new HttpError(409,'Report changed. Reload before saving.');}
 async function bump(c:PoolClient,id:string){await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE id=$1',[id]);}
 async function audit(c:PoolClient,a:Actor,action:string,target:string){await c.query('INSERT INTO foundation_audit(id,company_id,actor_id,action,target) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,a.user_id,action,target]);}
-function optionalText(value:unknown,label:string,max=500){if(value===undefined||value==='')return '';return text(value,label,max);}
 function date(value:unknown){try{return calendarDate(value);}catch(e){throw new HttpError(400,(e as Error).message);}}
 function money(body:Row,company:string) {
   try{
@@ -320,7 +319,7 @@ export async function mutateReport(request:Request){
       const currencyChanged=Boolean(existing)&&String(body.currency)!==existing.original_currency;
       if(currencyChanged&&existing.original_currency===report.currency&&existing.rate==='1'&&String(body.rate)==='1'&&body.rateConfirmed!==true&&body.rateConfirmed!=='true')throw new HttpError(400,'Enter an exchange rate for the changed currency.');
       const m=money(body,report.currency),merchant=optionalText(body.merchant,'Merchant',160);
-      const values=[id,a.company_id,report.id,merchant,normalizeMerchant(merchant),date(body.expenseDate),category,optionalText(body.purpose,'Business purpose',2000),body.billable??false,costCenter,optionalText(body.notes,'Notes',4000),m.minor,m.currency,m.originalExponent,m.companyMinor,report.currency,m.companyExponent,m.rate,m.scaled,m.rateDate,a.user_id,m.originalAmount];
+      const values=[id,a.company_id,report.id,merchant,normalizeMerchant(merchant),date(body.expenseDate),category,optionalText(body.purpose,'Business purpose',2000),body.billable??false,costCenter,expenseNotes(body.notes),m.minor,m.currency,m.originalExponent,m.companyMinor,report.currency,m.companyExponent,m.rate,m.scaled,m.rateDate,a.user_id,m.originalAmount];
       await c.query(`INSERT INTO expense_lines(id,company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,billable,cost_center_id,notes,original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,rate,rate_scaled,rate_date,entered_by,original_amount,edited_fields) VALUES(${values.map((_,i)=>'$'+(i+1)).join(',')},'{}') ON CONFLICT(id) DO UPDATE SET merchant=EXCLUDED.merchant,normalized_merchant=EXCLUDED.normalized_merchant,expense_date=EXCLUDED.expense_date,category_id=EXCLUDED.category_id,purpose=EXCLUDED.purpose,billable=EXCLUDED.billable,cost_center_id=EXCLUDED.cost_center_id,notes=EXCLUDED.notes,original_minor=EXCLUDED.original_minor,original_currency=EXCLUDED.original_currency,original_exponent=EXCLUDED.original_exponent,company_minor=EXCLUDED.company_minor,rate=EXCLUDED.rate,rate_scaled=EXCLUDED.rate_scaled,rate_date=EXCLUDED.rate_date,entered_by=EXCLUDED.entered_by,original_amount=EXCLUDED.original_amount,updated_at=now()`,values);
       const confirmed=JSON.stringify({merchant,expenseDate:date(body.expenseDate),amount:body.amount??'',currency:m.currency,actor:a.user_id,at:new Date().toISOString()});
       await c.query('UPDATE expense_lines SET edited_fields=$1 WHERE id=$2 AND company_id=$3',[confirmed,id,a.company_id]);
