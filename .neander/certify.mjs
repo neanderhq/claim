@@ -122,6 +122,8 @@ try {
   const rejected = await importCategories(randomUUID(), 'name,threshold_minor\nFictional meals,invalid');
   assert.equal(rejected.errorCount, 1, 'CSV preview reports the invalid category row');
   const importKey = randomUUID(), csv = 'name,threshold_minor\nFictional rail fares,5000';
+  const abandoned = await importCategories(randomUUID(), csv);
+  assert.equal(abandoned.valid, 1, 'A valid CSV preview can be left unapplied');
   const applied = await importCategories(importKey, csv, 'apply');
   assert.equal(applied.appliedCount, 1, 'CSV apply creates the category');
   const replay = await importCategories(importKey, csv, 'apply');

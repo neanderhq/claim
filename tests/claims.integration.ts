@@ -145,8 +145,9 @@ after(async()=>{await Promise.all([getPool().end(),getCommentNoticeReservationPo
 
 test('company CSV previews enforce byte and count quotas and expire without blocking backup',async()=>{
  const prefix=`preview-quota-${randomUUID()}`;
+ const csv='report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes\ninvalid,Train,,,,,,,,,,Fictional preview';
  const preview=(key:string,who='owner')=>importPOST(request('/api/import',who,{
-  type:'expenses',csv:'report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes\ninvalid,Train,,,,,,,,,,Fictional preview',
+  type:'expenses',csv,
  },{'Idempotency-Key':`${prefix}-${key}`}));
  const seed=(count:number,bytes:number)=>query(`
   INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv)
@@ -154,8 +155,8 @@ test('company CSV previews enforce byte and count quotas and expire without bloc
   FROM generate_series(1,$4::int) AS n`,[company,people.owner.id,prefix,count,bytes]);
  const removeFixtures=()=>query('DELETE FROM csv_import_batches WHERE idempotency_key LIKE $1',[`${prefix}-%`]);
  try {
-  // Seed an existing tenant just below the byte cap. The request itself is small.
-  await seed(1,importPreviewQuota.bytes-1);
+  // Leave room for the request CSV alone. The parsed result also counts towards the quota.
+  await seed(1,importPreviewQuota.bytes-Buffer.byteLength(csv));
   await result(await preview('byte-limit'),429);
   assert.equal((await query('SELECT count(*)::int AS n FROM csv_import_batches WHERE company_id=$1 AND idempotency_key LIKE $2',[company,`${prefix}-%`])).rows[0].n,1);
   const backup=await result(await backupGET(request('/api/recovery','admin')));
@@ -1434,7 +1435,9 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  assert.deepEqual(replay.result,{batchId:applied.batchId,appliedCount:applied.appliedCount,ids:applied.ids});
  assert.equal((await query('SELECT csv FROM csv_import_batches WHERE id=$1',[applied.batchId])).rows[0].csv,'');
  // Simulate an applied record from before raw CSV was discarded on apply.
- await query('UPDATE csv_import_batches SET csv=$2 WHERE id=$1',[applied.batchId,categoryCsv]);
+ await query("UPDATE csv_import_batches SET csv=$2,created_at=now()-interval '25 hours' WHERE id=$1",[applied.batchId,categoryCsv]);
+ const legacyReplay=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));
+ assert.deepEqual(legacyReplay,replay,'applied replay survives the preview retention cutoff');
  const badEmployeeKey='bad-employee-'+randomUUID(),badEmployee=await result(await importPOST(request('/api/import','admin',{type:'employees',csv:'email,role,team_id\nnot-an-email,employee,'},{'Idempotency-Key':badEmployeeKey})));assert.equal(badEmployee.errorCount,1);assert.equal((await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:'email,role,team_id\nnot-an-email,employee,'},{'Idempotency-Key':badEmployeeKey}))).status,409);
  const employeeKey='employee-import-'+randomUUID(),employeeCsv=`email,role,team_id\nimport-${randomUUID()}@example.test,employee,`;
  const employeePreview=await result(await importPOST(request('/api/import','admin',{type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})));assert.equal(employeePreview.errorCount,0);const employeeApplied=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})));assert.equal(employeeApplied.appliedCount,1);const employeeReplayResponse=await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})),employeeReplayBody=await employeeReplayResponse.json() as {replayed:boolean};assert.equal(employeeReplayBody.replayed,true);
