@@ -943,7 +943,7 @@ test('approval notices retire before delivery and retain receipts for submitted 
   assert.equal(current.status,'pending');
   // Model an unsent job carried over from the old outbox alongside the current notice.
   await query("UPDATE delivery_jobs SET status='pending',next_at='-infinity',created_at='2001-01-01' WHERE id=$1",[retired.id]);
-  await query("UPDATE delivery_jobs SET next_at='-infinity',created_at='2001-01-02' WHERE id=$1",[current.id]);
+  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[current.id]);
   await withCommentMailFixture(async aws=>{
    assert.equal((await runJobs(fetch,1,'company')).processed,1);
    const {rows:[stale,reserved]}=await notices();
@@ -995,13 +995,13 @@ test('approval notice admission and retries share a company backlog limit',async
   const failed=(await query<{id:string}>("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='failed'",[ids])).rows[0];
   await result(await settingsPOST(request('/api/settings','foreignAdmin',{action:'retryDelivery',id:failed.id})),status);
  };
+ const draftSubmission=async()=>{
+  const reportId=await create(who);
+  const draft=await add(reportId,{amount:'2.00',currency,categoryId:fixtureCategory,costCenterId:null},who);
+  return {action:'submit',reportId,version:draft.report.version};
+ };
  try {
-  const drafts=[];
-  for(let i=0;i<2;i++){
-   const reportId=await create(who);
-   const draft=await add(reportId,{amount:'2.00',currency,categoryId:fixtureCategory,costCenterId:null},who);
-   drafts.push({action:'submit',reportId,version:draft.report.version});
-  }
+  const drafts=[await draftSubmission(),await draftSubmission()];
   const submissions=await Promise.all(drafts.map(draft=>mutate(draft,who)));
   assert.deepEqual(submissions.map(({state})=>state),['submitted','submitted']);
   const queued=await Promise.all(drafts.map(({reportId})=>notices(reportId)));
@@ -1021,7 +1021,54 @@ test('approval notice admission and retries share a company backlog limit',async
   await mutate({action:'withdraw',reportId:admitted,version:(await view(admitted,who)).report.version},who);
   assert.equal((await notices(admitted)).rows[0].status,'cancelled');
   await retryFixture(200);
+
+  // A full legacy outbox must leave room for a current notice even before a worker runs.
+  await query("UPDATE report_approvals SET decision='revoked' WHERE company_id=$1 AND ('approval:' || id::text)=ANY($2)",[second,keys]);
+  const afterUpgrade=await draftSubmission();
+  await mutate(afterUpgrade,who);
+  assert.equal((await notices(afterUpgrade.reportId)).rows[0].status,'pending');
+  await mutate({action:'withdraw',reportId:afterUpgrade.reportId,version:(await view(afterUpgrade.reportId,who)).report.version},who);
+
+  const receiptId=ids[0], recipient='approval-budget@example.invalid';
+  const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[reviewer.userId]);
+  const storedRequest=sealRequest(JSON.stringify({to:[recipient],subject:'Fixture',text:'Fixture'}));
+  await query(`
+   UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$3,attempts=1,
+     next_at=CASE WHEN id=$2 THEN '-infinity'::timestamptz ELSE 'infinity'::timestamptz END
+   WHERE id=ANY($1)
+  `,[ids,receiptId,storedRequest]);
+  const blocked=await draftSubmission();
+  await mutate(blocked,who);
+  assert.equal((await notices(blocked.reportId)).rowCount,0);
+  await query('UPDATE auth_user SET email=$1 WHERE id=$2',[recipient,reviewer.userId]);
+  try {
+   await withCommentMailFixture(async aws=>{
+    await runJobs(fetch,1,'company');
+    assert.deepEqual(aws.receiptReads,['claim-'+receiptId]);
+    assert.equal(aws.emailRequests.length,0);
+
+    await query("UPDATE delivery_jobs SET created_at=now()-interval '49 hours',next_at='-infinity' WHERE id=ANY($1)",[ids]);
+    const fresh=await draftSubmission();
+    await mutate(fresh,who);
+    const {rows:[queued]}=await notices(fresh.reportId);
+    assert.equal(queued.status,'pending');
+    await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[queued.id]);
+    assert.equal((await runJobs(fetch,1,'company')).processed,1);
+    assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+queued.id]);
+    assert.deepEqual(aws.receiptReads,['claim-'+receiptId]);
+    const {rows:[expired]}=await query(`
+     SELECT status,attempts,next_at='infinity' AS parked,managed_phase,managed_request,last_error
+     FROM delivery_jobs WHERE id=$1
+    `,[receiptId]);
+    assert.deepEqual([expired.status,expired.attempts,expired.parked,expired.managed_phase,expired.managed_request],
+     ['uncertain',1,true,'unknown',storedRequest]);
+    assert.match(expired.last_error,/receipt lookup window ended without confirmation/);
+   });
+  } finally {
+   await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,reviewer.userId]);
+  }
  } finally {
+  await query('DELETE FROM delivery_attempts WHERE job_id=ANY($1)',[ids]);
   await query('DELETE FROM delivery_jobs WHERE id=ANY($1)',[ids]);
   const removed=await query<{report_id:string}>(`
    DELETE FROM report_approvals WHERE company_id=$1 AND ('approval:' || id::text)=ANY($2) RETURNING report_id

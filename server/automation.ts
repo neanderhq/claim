@@ -6,8 +6,8 @@ import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePassword
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import {
-  approvalNoticeRetired, currentApprovalNotice, hasApprovalNoticeCapacity, queueEmail,
-  seal, sealRequest, unseal, unsealRequest, unsentApprovalNotice, type Message,
+  approvalNoticeRetired, currentApprovalNotice, hasApprovalNoticeCapacity, obsoleteApprovalNotice,
+  overdueApprovalReceipt, queueEmail, seal, sealRequest, unseal, unsealRequest, unsentApprovalNotice, type Message,
 } from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
@@ -420,10 +420,7 @@ const expiredCommentDetail = 'The comment notification window expired';
 const overdueCommentReceipt = `event_key LIKE 'report-comment:%'
   AND managed_phase IN ('unknown','receipted') AND created_at <= now() - interval '48 hours'`;
 const expiredCommentReceiptDetail = 'The automatic comment receipt lookup window ended without confirmation';
-// Existing outboxes can contain obsolete approvals from before retirement on report writes.
-// Reserved or receipted requests still go through managed receipt reconciliation.
-const obsoleteApprovalNotice = `event_key LIKE 'approval:%' AND (${unsentApprovalNotice})
-  AND NOT (${currentApprovalNotice})`;
+const expiredApprovalReceiptDetail = 'The automatic approval receipt lookup window ended without confirmation';
 
 export async function runJobs(transport: typeof fetch=fetch, max=20, first:DeliveryPreference='account-send') {
   await transaction(async client => {
@@ -444,6 +441,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
           OR (status<>'processing' AND ${outstandingCommentNotice} AND (${overdueCommentReceipt}))
           OR (status<>'processing' AND ${outstandingCommentNotice} AND ${overdueCommentNotice})
           OR (status<>'processing' AND (${obsoleteApprovalNotice}))
+          OR (status IN ('queued','uncertain','retry','disabled','not_configured','pending') AND (${overdueApprovalReceipt}))
         )
         ORDER BY next_at,id LIMIT 100 FOR UPDATE SKIP LOCKED
       )
@@ -451,10 +449,11 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         status=CASE WHEN overdue.obsolete_approval THEN 'cancelled'
           WHEN managed_phase IN ('unknown','receipted') THEN 'uncertain' ELSE 'expired' END,
         next_at='infinity',
-        last_error=CASE WHEN overdue.obsolete_approval THEN $4 WHEN (${overdueCommentReceipt}) THEN $3
+        last_error=CASE WHEN overdue.obsolete_approval THEN $4 WHEN (${overdueApprovalReceipt}) THEN $5
+          WHEN (${overdueCommentReceipt}) THEN $3
           WHEN event_key LIKE 'report-comment:%' THEN $2 ELSE $1 END
       FROM overdue WHERE delivery_jobs.id=overdue.id RETURNING delivery_jobs.id,status,last_error
-    `,[expiredReceiptDetail,expiredCommentDetail,expiredCommentReceiptDetail,approvalNoticeRetired]);
+    `,[expiredReceiptDetail,expiredCommentDetail,expiredCommentReceiptDetail,approvalNoticeRetired,expiredApprovalReceiptDetail]);
     for (const row of overdue.rows) await attempt(client,row.id,{status:row.status,detail:row.last_error});
   });
   let processed = 0;
@@ -469,6 +468,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         ) AND NOT (${overdueInvitationReceipt}) AND NOT (${overdueCommentNotice})
           AND NOT COALESCE((${overdueCommentReceipt}),false)
           AND NOT (${obsoleteApprovalNotice})
+          AND NOT (${overdueApprovalReceipt})
         ORDER BY CASE
           WHEN $1::text='company' AND company_id IS NOT NULL THEN 0
           WHEN $1::text='account-reset' AND (${eligibleAccountSend}) AND event_key LIKE 'reset:%'

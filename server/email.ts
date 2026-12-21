@@ -42,6 +42,12 @@ export const currentApprovalNotice = `EXISTS (
     AND ((ap.stage='manager' AND r.state IN ('submitted','manager_review'))
       OR (ap.stage='finance' AND r.state='finance_review'))
 )`;
+export const obsoleteApprovalNotice = `event_key LIKE 'approval:%' AND (${unsentApprovalNotice})
+  AND NOT (${currentApprovalNotice})`;
+// Reconcile possible submissions for up to 48 hours from queueing, the same window as comment receipts.
+export const overdueApprovalReceipt = `event_key LIKE 'approval:%'
+  AND COALESCE(managed_phase IN ('unknown','receipted'),false)
+  AND created_at <= now() - interval '48 hours'`;
 
 // Admission and administrative retries hold the company row lock.
 export async function hasApprovalNoticeCapacity(client: PoolClient, companyId: string) {
@@ -52,6 +58,8 @@ export async function hasApprovalNoticeCapacity(client: PoolClient, companyId: s
         status IN ('pending','retry','processing','not_configured','disabled','queued')
         OR (status='uncertain' AND managed_phase IN ('unknown','receipted'))
       )
+      AND NOT (${obsoleteApprovalNotice})
+      AND NOT (${overdueApprovalReceipt})
       LIMIT $2
     ) notices
   `,[companyId,approvalNoticeLimit]);
