@@ -5,8 +5,10 @@ import { getCommentNoticeReservationPool } from '../db/client';
 import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePasswordMutation, resetVersionMatches } from './auth';
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
-import { queueEmail, seal, sealRequest, unseal, unsealRequest, type Message } from './email';
-import { approvalNoticeRetired, currentApprovalNotice, hasApprovalNoticeCapacity, unsentApprovalNotice } from './email';
+import {
+  approvalNoticeRetired, currentApprovalNotice, hasApprovalNoticeCapacity, queueEmail,
+  seal, sealRequest, unseal, unsealRequest, unsentApprovalNotice, type Message,
+} from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
@@ -428,6 +430,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
     const stale=await client.query(`
       UPDATE delivery_jobs
       SET status=CASE WHEN NOT comment_notice_receipt_only AND attempts<5 AND (managed_phase IN ('prepared','unknown')
+        OR (event_key LIKE 'approval:%' AND (${unsentApprovalNotice}))
         OR (event_key LIKE 'report-comment:%' AND (${unsentCommentNotice}))) THEN 'retry' ELSE 'uncertain' END,
         last_error='Email worker was interrupted before it recorded the outcome'
       WHERE status='processing' AND next_at<now() RETURNING id,status

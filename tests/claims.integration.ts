@@ -938,6 +938,8 @@ test('approval notices retire before delivery and retain receipts for submitted 
 test('approval notice admission and retries share a company backlog limit',async()=>{
  const who='foreignQuota', owner=people[who], reviewer=people.foreignAdmin;
  const {rows:[{currency}]}=await query<{currency:string}>('SELECT currency FROM companies WHERE id=$1',[second]);
+ const fixtureCategory=randomUUID();
+ await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Approval backlog fixture')",[fixtureCategory,second]);
  const fixture=await query<{id:string;event_key:string}>(`
   WITH reports AS (
    INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision)
@@ -966,7 +968,7 @@ test('approval notice admission and retries share a company backlog limit',async
   const drafts=[];
   for(let i=0;i<2;i++){
    const reportId=await create(who);
-   const draft=await add(reportId,{amount:'2.00',currency,categoryId:null,costCenterId:null},who);
+   const draft=await add(reportId,{amount:'2.00',currency,categoryId:fixtureCategory,costCenterId:null},who);
    drafts.push({action:'submit',reportId,version:draft.report.version});
   }
   const submissions=await Promise.all(drafts.map(draft=>mutate(draft,who)));
