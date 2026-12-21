@@ -1436,7 +1436,7 @@ test('reminder queue survives overdue backlog, approval queue and date filters s
 });
 
 test('migrated relational names match the generated Drizzle snapshot',async()=>{
- const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0009_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
+ const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0017_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
  for(const tableName of ['companies','csv_import_batches','report_comments','report_comment_history','report_due_reminders']){const table=snapshot.tables[`public.${tableName}`];assert.ok(table,`snapshot missing ${tableName}`);const expectedConstraints=[...Object.keys(table.foreignKeys),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...Object.keys(table.checkConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualConstraints=(await query<{name:string}>('SELECT conname AS name FROM pg_constraint WHERE conrelid=$1::regclass ORDER BY conname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualConstraints,expectedConstraints,`${tableName} constraints`);const expectedIndexes=[...Object.keys(table.indexes),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualIndexes=(await query<{name:string}>('SELECT indexname AS name FROM pg_indexes WHERE schemaname=current_schema() AND tablename=$1 ORDER BY indexname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualIndexes,expectedIndexes,`${tableName} indexes`);}
 });
 
@@ -2064,7 +2064,8 @@ test('report submission and correction freeze revisions without querying the com
   await mutate({action:'decide',reportId:id,version:await version(),revision:submitted.revision,stage:'finance',decision:'approved'},'finance');
   const corrected=await mutate({action:'correct',reportId:id,version:await version()},'finance');
   assert.equal(corrected.state,'draft');
-  const {rows:frozen}=await query('SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision',[company,id]);
+  const {rows:frozen}=await query<{snapshot:{lines:{id:string}[]}}>(
+   'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision',[company,id]);
   assert.equal(frozen.length,2);
   for(const {snapshot} of frozen){
    assert.equal(snapshot.lines[0].id,draft.lines[0].id);
