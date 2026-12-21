@@ -65,6 +65,13 @@ export function text(value: unknown, label: string, max = 120) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new HttpError(400,`${label} is required (maximum ${max} characters).`);
   return value.trim();
 }
+export function optionalText(value: unknown, label: string, max: number) {
+  if (value === undefined || value === '') return '';
+  return text(value, label, max);
+}
+export function expenseNotes(value: unknown) {
+  return optionalText(value, 'Notes', 4000);
+}
 export function uuid(value: unknown) { const id = text(value,'ID'); if (!/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i.test(id)) throw new HttpError(400,'Invalid ID.'); return id; }
 export async function handle(work: () => Promise<Response>) {
   try { const response = await work(); response.headers.set('Cache-Control','no-store'); return response; }
