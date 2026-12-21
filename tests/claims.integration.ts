@@ -1056,7 +1056,9 @@ test('approval notice admission and retries share a company backlog limit',async
     assert.equal((await runJobs(fetch,1,'company')).processed,1);
     assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+queued.id]);
     assert.deepEqual(aws.receiptReads,['claim-'+receiptId]);
-    const {rows:[expired]}=await query(`
+    const {rows:[expired]}=await query<{
+     status:string;attempts:number;parked:boolean;managed_phase:string;managed_request:string;last_error:string;
+    }>(`
      SELECT status,attempts,next_at='infinity' AS parked,managed_phase,managed_request,last_error
      FROM delivery_jobs WHERE id=$1
     `,[receiptId]);
