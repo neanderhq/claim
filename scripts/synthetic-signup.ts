@@ -11,6 +11,7 @@ export async function readEnrollmentLink(email:string,origin:string) {
     JOIN delivery_jobs j ON j.event_key IN (
       'enrollment:'||v.identifier, 'enrollment-invite:'||v.identifier, 'enrollment-setup:'||v.identifier
     ) OR j.event_key LIKE 'enrollment-invite:'||v.identifier||':%'
+      OR j.event_key LIKE 'enrollment:'||v.identifier||':%'
     WHERE v.value=$1 AND v.expires_at>now() AND j.payload<>''
     ORDER BY j.created_at DESC, j.id DESC LIMIT 1`,[email.trim().toLowerCase()]);
   assert.ok(job,'Enrollment email was not queued.');
