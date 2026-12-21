@@ -115,6 +115,23 @@ try {
   assert.equal(settings.company.name, name);
   assert.equal(settings.company.currency, 'USD');
 
+  const importCategories = async (key, csv, action = 'preview') => (await app('/api/import', {
+    method: 'POST', headers: { 'X-Claim-Company': companyId, 'Idempotency-Key': key },
+    body: { type: 'categories', csv, action },
+  })).json();
+  const rejected = await importCategories(randomUUID(), 'name,threshold_minor\nFictional meals,invalid');
+  assert.equal(rejected.errorCount, 1, 'CSV preview reports the invalid category row');
+  const importKey = randomUUID(), csv = 'name,threshold_minor\nFictional rail fares,5000';
+  const applied = await importCategories(importKey, csv, 'apply');
+  assert.equal(applied.appliedCount, 1, 'CSV apply creates the category');
+  const replay = await importCategories(importKey, csv, 'apply');
+  assert.equal(replay.replayed, true, 'CSV apply replays the stored outcome');
+  assert.deepEqual(replay.result, { batchId: applied.batchId, appliedCount: 1, ids: applied.ids });
+  const backup = await (await app('/api/recovery', { headers: { 'X-Claim-Company': companyId } })).json();
+  assert.deepEqual(backup.tables.csv_import_batches.map(batch => [batch.id, batch.status, batch.csv]),
+    [[applied.batchId, 'applied', '']], 'Company backup keeps applied outcomes and omits preview payloads');
+  console.log('CSV preview exclusion and applied import replay passed');
+
   const loaded = await (await app('/api/me')).json();
   assert.equal(loaded.user.emailVerified, true);
   assert.ok(loaded.companies.some(item => item.company_id === companyId && item.role === 'admin'));
