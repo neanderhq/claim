@@ -688,6 +688,37 @@ test('expense CSV preview ignores a removed line when checking possible duplicat
  const preview=()=>importPOST(request('/api/import','owner',{action:'preview',type:'expenses',csv},{'Idempotency-Key':randomUUID()}));let rows=await result(await preview());assert.equal(rows.errorCount,0);assert.ok(rows.rows[0].duplicates.length>0);await mutate({action:'remove_line',reportId:id,version:initial.report.version,lineId:initial.lines[0].id});rows=await result(await preview());assert.equal(rows.errorCount,0);assert.deepEqual(rows.rows[0].duplicates,[]);
 });
 
+test('expense CSV import enforces the note limit in preview and apply',async()=>{
+ const id=await create();
+ const notes='Synthetic client travel note'.padEnd(4000,'.');
+ const csv=(value:string)=>[
+  'report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes',
+  `${id},Boundary Rail,2026-11-23,${category},Client travel,4.61,EUR,,,false,,${value}`,
+ ].join('\n');
+ const importNotes=(action:'preview'|'apply',value:string)=>importPOST(request('/api/import','owner',
+  {action,type:'expenses',csv:csv(value)},{'Idempotency-Key':randomUUID()}));
+
+ const oversized=notes+'.';
+ const rejected=await result(await importNotes('preview',oversized));
+ assert.equal(rejected.errorCount,1);
+ assert.match(rejected.rows[0].errors.join(' '),/Notes.*maximum 4000 characters/);
+ await result(await importNotes('apply',oversized),409);
+ assert.equal((await query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2',[company,id])).rowCount,0);
+
+ const accepted=await result(await importNotes('preview',notes));
+ assert.equal(accepted.errorCount,0);
+ const applied=await result(await importNotes('apply',notes));
+ assert.equal(applied.appliedCount,1);
+ const draft=await view(id);
+ const submitted=await mutate({action:'submit',reportId:id,version:draft.report.version});
+ const review=await view(id,'manager');
+ assert.equal(review.lines[0].notes,notes);
+ const revision=await query<{snapshot:{lines:{notes:string}[]}}>(
+  'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=$3',
+  [company,id,submitted.revision]);
+ assert.equal(revision.rows[0].snapshot.lines[0].notes,notes);
+});
+
 test('real local OCR extracts expected fields from PNG, JPEG, scanned PDF and text PDF; late jobs never replace edits', {timeout:240000},async()=>{
  // Prior duplicate tests queued other receipts; isolate the worker fixture batch.
  await query("UPDATE receipt_jobs SET status='failed',attempts=3 WHERE company_id=$1",[company]);
