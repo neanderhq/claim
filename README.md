@@ -6,7 +6,7 @@ Claim is an open-source expense-management app: collect receipts, record exact c
 
 ## Use with Neander
 
-Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Choose a private setup key of at least 32 characters in the masked Publish prompt. Open Claim from its home page, create your account, enter the setup key, set your expense policy and invite a colleague. Use separate teammates for manager and finance approvals.
+Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Open Claim and choose **Create account**, then **Set up a company**. Verify the same email address you published with in Neander. Continue to company setup, set your expense policy and invite colleagues. If you already have a verified Claim account with that address, sign in and open **Set up a company**. Use separate teammates for manager and finance approvals.
 
 Public source includes the app, publishing recipe, migrations, fixtures and read-only CI. Neander's verifier/publisher stays private: it builds and checks committed source, scans the actual image, stores images in Artifact Registry and release metadata/gallery assets in Cloud Storage, then registers the completed release. Source stays on GitHub; no source archive or shared running app is published.
 
@@ -22,7 +22,7 @@ docker compose -f .neander/compose.local.yaml up -d postgres
 cp .env.example .env.local
 ```
 
-Set `DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/claim_local` in `.env.local`, and independently generate `BETTER_AUTH_SECRET`, `EMAIL_OUTBOX_KEY`, `BACKUP_SIGNING_KEY`, `JOB_TICK_SECRET`, `COMPANY_SETUP_KEY` and `DEMO_PASSWORD` with at least 32 random characters each. Set `BETTER_AUTH_URL=http://127.0.0.1:3000`. Keep these values stable and out of Git; changing encryption/signing keys breaks access to prior encrypted mail or signed backups.
+Set `DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/claim_local` in `.env.local`, and independently generate `BETTER_AUTH_SECRET`, `EMAIL_OUTBOX_KEY`, `BACKUP_SIGNING_KEY`, `JOB_TICK_SECRET` and `DEMO_PASSWORD` with at least 32 random characters each. Set `BETTER_AUTH_URL=http://127.0.0.1:3000`. Keep these values stable and out of Git; changing encryption/signing keys breaks access to prior encrypted mail or signed backups.
 
 ```sh
 DATABASE_URL=postgresql://claim:claim_local_only@127.0.0.1:18944/claim_local mise exec -- pnpm db:migrate
@@ -32,7 +32,11 @@ mise exec -- pnpm dev
 
 Open [localhost:3000](http://127.0.0.1:3000) with the disposable Firebase emulation settings returned by `scripts/test-native-auth.mjs` or use the configured test runner. The fictional Juniper Studio workspace has `admin@claim.test`, `manager@claim.test`, `finance@claim.test`, `sam@claim.test`, `alex@claim.test` and `noor@claim.test`; sign in with your generated `DEMO_PASSWORD`. The fixture includes six expense reports and fictional JPEG, PNG and PDF receipts. Repeating the seed preserves edits and linked account identities.
 
-To start empty instead, omit seeding, register at `/sign-up` and create your own company at `/setup` using your private setup key. The separate `seed:synthetic` performance fixture creates a large disposable dataset and is unnecessary for template use.
+To exercise an empty company from first sign-in through the first saved expense,
+use `scripts/verify-first-company.mjs` with a migrated disposable database. It
+starts the existing managed service fixtures and supplies a fictional publisher
+through the local test endpoint. The separate `seed:synthetic` performance fixture
+creates a large disposable dataset.
 
 ## Stack and checks
 
@@ -56,9 +60,16 @@ The test runner creates and removes only its own `claim_test_*` database on the 
 
 `.neander/compose.yaml` is the ordinary Publish recipe; `.neander/template.yaml` owns catalog metadata, gallery and verification/seed commands. Migrations run before deployment, never during an HTTP request. See [limitations](docs/limitations.md), [security](SECURITY.md), [testing](docs/testing.md) and [service disclosure](docs/disclosure.md).
 
+After checking available PostgreSQL storage, a deployment operator can set
+`CLAIM_RECEIPT_CAPACITY_MULTIPLIER` from `1` to `5` and redeploy. The default
+is `1`, which allows 1,000 originals or 100 MB per company and half of each
+limit per member. The multiplier raises both limits and keeps frozen receipts
+intact. Use the managed database backup service when the portable export
+exceeds 64 MB.
+
 ## Transactional email and background work
 
-Claim uses the Neander-provisioned managed email API and AWS runtime credentials. Its schedule sends pending mail to Neander's queue, reads delivery receipts, creates reminders and processes receipts. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. A scan that exceeds the scheduled time budget can run for up to 60 seconds through the authorized Retry local extraction action. Manual entry remains available. Claim excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
+Claim uses the Neander-provisioned managed email API and AWS runtime credentials. Its mail schedule sends pending mail to Neander's queue, reads delivery receipts and creates reminders. A separate schedule processes one receipt per callback with a 60-second extraction limit. Authorized foreground retry and manual entry remain available. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. Claim excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
 
 ## License
 

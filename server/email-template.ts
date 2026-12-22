@@ -13,7 +13,7 @@ const copy: Record<string, { heading: string; action: string }> = {
   changes_requested: { heading: 'Changes were requested on your Claim report', action: 'Open report' },
   approved: { heading: 'Your Claim report was approved', action: 'Open report' },
   comment: { heading: 'There is a new comment on a Claim report', action: 'Open report' },
-  reminder: { heading: 'A Claim report is nearing its due date', action: 'Open report' },
+  reminder: { heading: 'A Claim report has a due date', action: 'Open report' },
   report_update: { heading: 'There is an update to a Claim report', action: 'Open report' }
 };
 
@@ -36,7 +36,8 @@ function actionContent(text: string, kind: string, origin: string) {
   const match = /: (https?:\/\/\S+)\s*$/.exec(text);
   if (match) {
     const parsed = URL.parse(match[1]);
-    if (parsed?.origin === origin && !parsed.username && !parsed.password && parsed.pathname === (actionPaths[kind] ?? "/claims")) {
+    if (parsed?.origin === origin && !parsed.username && !parsed.password &&
+      (parsed.pathname === (actionPaths[kind] ?? "/claims") || (kind === "verification" && parsed.pathname === "/sign-up" && parsed.searchParams.has("token")))) {
       return { url: match[1], body: text.slice(0, match.index) };
     }
   }

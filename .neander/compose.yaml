@@ -28,6 +28,15 @@ x-neander:
         CLAIM_TICK_URL:
           binding: public_origin
           path: /api/jobs/tick
+    claim-ocr:
+      source: lambda-ocr
+      runtime: nodejs22.x
+      handler: claim-ocr.handler
+      timeout_seconds: 75
+      environment:
+        CLAIM_OCR_URL:
+          binding: public_origin
+          path: /api/jobs/ocr
   ingress:
     service: web
     port: 8080
@@ -70,10 +79,15 @@ x-neander:
     provider: null
     generator: opaque-random
   - service: web
-    name: COMPANY_SETUP_KEY
-    required: true
-    source: user
-    provider: null
+    name: NEANDER_AUTH_FIRST_PUBLISHER_URL
+    required: false
+    source: provisioned
+    provider: IdentityPlatform
+  - service: web
+    name: NEANDER_AUTH_CREDENTIAL_MODE
+    required: false
+    source: provisioned
+    provider: IdentityPlatform
   - service: web
     name: CLAIM_TICK_FUNCTION_ARN
     required: true
@@ -81,6 +95,13 @@ x-neander:
     provider: Neander
     binding: function_arn
     resource: claim-tick
+  - service: web
+    name: CLAIM_OCR_FUNCTION_ARN
+    required: true
+    source: provisioned
+    provider: Neander
+    binding: function_arn
+    resource: claim-ocr
   - service: web
     name: DATABASE_SSL
     required: false
@@ -94,6 +115,11 @@ x-neander:
     generator: opaque-random
   - service: web
     name: CLAIM_SAMPLE_DATA
+    required: false
+    source: user
+    provider: null
+  - service: web
+    name: CLAIM_RECEIPT_CAPACITY_MULTIPLIER
     required: false
     source: user
     provider: null

@@ -4,6 +4,8 @@ import { PDFDocument, PDFName, PDFDict, PDFArray } from 'pdf-lib';
 import { HttpError } from './http';
 export const MAX_RECEIPT_BYTES=10000000;
 export const MAX_PIXELS=20000000;
+const MAX_CONCURRENT_RECEIPT_DECODES=2;
+let activeReceiptDecodes=0;
 // PDF safety checks adapted from team_esignature/server/pdf.ts. Preserve the
 // original bytes; rejecting active content is preferable to rewriting evidence.
 export async function inspectReceipt(bytes:Buffer,mime:string,filename:string) {
@@ -15,6 +17,9 @@ export async function inspectReceipt(bytes:Buffer,mime:string,filename:string) {
   const extensions:Record<string,RegExp>={ 'image/png':/\.png$/i,'image/jpeg':/\.jpe?g$/i,'application/pdf':/\.pdf$/i };
   const ext=extensions[actual];
   if(!actual || actual!==mime || !ext?.test(filename))throw new HttpError(415,'Choose a JPEG, PNG or PDF whose file type matches its contents.');
+  // Both decoders use resources in this web process. Reject excess work without queueing it.
+  if(activeReceiptDecodes>=MAX_CONCURRENT_RECEIPT_DECODES)throw new HttpError(503,'Receipt processing is busy. Try again shortly.');
+  activeReceiptDecodes++;
   try {
     if(pdf) {
       const doc=await PDFDocument.load(bytes,{ignoreEncryption:false,throwOnInvalidObject:true,updateMetadata:false});
@@ -35,6 +40,7 @@ export async function inspectReceipt(bytes:Buffer,mime:string,filename:string) {
       await sharp(bytes,{limitInputPixels:MAX_PIXELS,failOn:'warning'}).rotate().png().toBuffer();
     }
   }catch {throw new HttpError(415,'Receipt cannot be decoded safely. Use an unencrypted, non-interactive PDF (up to 50 pages) or an image up to 20 megapixels.');}
+  finally {activeReceiptDecodes--;}
   return {mime:actual,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
 }
 export async function receiptBody(request:Request) {

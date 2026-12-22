@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { transaction } from './transaction';
-import { actor, HttpError, jsonBody, text, uuid, type Actor } from './http';
+import { actor, expenseNotes, HttpError, jsonBody, text, uuid, type Actor } from './http';
 import { parseCsv } from '../lib/csv';
 import { amountMinor, calendarDate, convertExpense, exponent, normalizeMerchant, rateScaled } from '../lib/expense-money';
 import { queueEmail } from './email';
 import { appOrigin } from './config';
 import { assertWritable } from './company-writable';
+import { assertInvitationCapacity } from './invitation-budget';
 
 type ImportType='employees'|'categories'|'expenses';
 type Parsed={row:number;values:Record<string,string>;errors:string[];duplicates:string[]};
@@ -35,6 +36,7 @@ async function inspect(c:PoolClient,a:Actor,type:ImportType,csv:string){
         if(v.threshold_minor&&!/^\d{1,15}$/.test(v.threshold_minor))throw new Error('Threshold must be a nonnegative integer in minor units.');
       }else{
         const reportId=uuid(v.report_id),report=(await c.query("SELECT r.*,c.currency AS company_currency FROM expense_reports r JOIN companies c ON c.id=r.company_id WHERE r.company_id=$1 AND r.id=$2 AND r.owner_id=$3 AND r.state='draft'",[a.company_id,reportId,a.id])).rows[0];if(!report)throw new Error('Report must be your editable draft in this company.');
+        v.notes=expenseNotes(v.notes);
         const merchant=text(v.merchant,'Merchant',160),date=calendarDate(v.expense_date);text(v.purpose,'Business purpose',2000);const currency=v.currency||String(report.currency),minor=amountMinor(text(v.amount,'Amount',40),currency),rate=currency===report.currency?'1':text(v.rate,'Rate',40);rateScaled(rate);const rateDate=currency===report.currency?null:calendarDate(v.rate_date);if(currency!==report.currency&&!rateDate)throw new Error('Foreign currency requires a rate date.');
         if(!['true','false','yes','no','1','0',''].includes(v.billable.toLowerCase()))throw new Error('Billable must be true or false.');
         if(v.category_id&&!(await c.query('SELECT 1 FROM categories WHERE company_id=$1 AND id=$2 AND active',[a.company_id,uuid(v.category_id)])).rowCount)throw new Error('Category is not active in this company.');
@@ -65,6 +67,7 @@ export async function handleImport(request:Request){
     if(!old)await c.query("INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv) VALUES($1,$2,$3,$4,$5,$6,$7)",[batchId,a.company_id,a.id,type,key,fileHash,csv]);
     if(body.action!=='apply'){await c.query('UPDATE csv_import_batches SET result=$1::jsonb WHERE id=$2',[JSON.stringify(preview),batchId]);return Response.json({batchId,...preview});}
     if(errors.length)throw new HttpError(409,'Fix the row errors before applying this CSV import.');
+    if(type==='employees')await assertInvitationCapacity(c,a.company_id,rows.length);
     const applied:string[]=[];
     for(const r of rows){const v=r.values;
       if(type==='categories'){const id=randomUUID();await c.query('INSERT INTO categories(id,company_id,name,threshold_minor) VALUES($1,$2,$3,$4)',[id,a.company_id,v.name.trim(),v.threshold_minor||null]);applied.push(id);}

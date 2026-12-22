@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { chromium, expect } from '@playwright/test';
 import { getPool } from '../db/client.ts';
@@ -10,12 +11,13 @@ import { startAuthEmulator } from './test-native-auth.mjs';
 import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort,waitReady } from './test-server.mjs';
 import { handler } from '../lambda/claim-tick.mjs';
+import { handler as ocrHandler } from '../lambda-ocr/claim-ocr.mjs';
 const database = new URL(process.env.DATABASE_URL ?? 'postgresql://invalid.example');
 assert.ok(['127.0.0.1','localhost'].includes(database.hostname) && /^\/claim_test_[a-z0-9_]+$/.test(database.pathname), 'Use a migrated, empty disposable loopback Claim database');
 assert.ok(process.env.CLAIM_CAPTURE_DIRECTORY,'Set CLAIM_CAPTURE_DIRECTORY for the browser evidence');
 const region=await freePort();
 const origin='http://127.0.0.1:'+region;
-let server,browser,authFixture,aws,admin,member;
+let server,browser,authFixture,aws,admin,member,publisher;
 async function start(environment){server=spawn(process.execPath,['.next/standalone/server.js'],{env:environment,stdio:'inherit'});await waitReady(origin,()=>server.exitCode!==null);}
 async function stop(){if(server?.exitCode===null){const exited=once(server,'exit');server.kill('SIGTERM');await exited;}}
 const out=process.env.CLAIM_CAPTURE_DIRECTORY;
@@ -29,15 +31,32 @@ try {
 assert.deepEqual((await getPool().query('SELECT (SELECT count(*)::int FROM companies) AS companies,(SELECT count(*)::int FROM auth_user) AS users')).rows[0],{companies:0,users:0});
 authFixture=await startAuthEmulator();
 aws=await startAwsFixture();
-const environment={...process.env,...authFixture.environment,...aws.environment,BETTER_AUTH_URL:origin,NODE_ENV:'production',PORT:String(region),HOSTNAME:'127.0.0.1'};
-await start(environment);
-const [schedule]=aws.schedules.values();
-assert.equal(aws.schedules.size,1);
-assert.equal(schedule.ScheduleExpression,'rate(1 minute)');
-process.env.CLAIM_TICK_URL=origin+'/api/jobs/tick';
-const event=JSON.parse(schedule.Target.Input),tick=()=>handler(event);
-await assert.rejects(()=>handler({...event,token:'0'.repeat(64)}),/401/);
 const id=randomBytes(3).toString('hex');
+const publisherEmail='lena-'+id+'@cedar.example.invalid';
+let currentPublisher=publisherEmail;
+publisher=createServer((request,response)=>{
+  if(request.method!=='POST'||request.url!=='/cloud/auth/first-publisher') { response.writeHead(404).end(); return; }
+  response.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({email:currentPublisher}));
+});
+publisher.listen(0,'127.0.0.1');
+await once(publisher,'listening');
+const publisherUrl=`http://127.0.0.1:${publisher.address().port}/cloud/auth/first-publisher`;
+const environment={...process.env,...authFixture.environment,...aws.environment,BETTER_AUTH_URL:origin,NEANDER_AUTH_FIRST_PUBLISHER_URL:publisherUrl,NODE_ENV:'production',PORT:String(region),HOSTNAME:'127.0.0.1'};
+await start(environment);
+const schedules=[...aws.schedules];
+const schedule=schedules.find(([path])=>path.startsWith('/schedules/claim-jobs-'))?.[1];
+const ocrSchedule=schedules.find(([path])=>path.startsWith('/schedules/claim-ocr-'))?.[1];
+assert.equal(schedules.length,2);
+assert.equal(schedule.Target.Arn,aws.environment.CLAIM_TICK_FUNCTION_ARN);
+assert.equal(ocrSchedule.Target.Arn,aws.environment.CLAIM_OCR_FUNCTION_ARN);
+assert.ok(schedules.every(([, {ScheduleExpression}])=>ScheduleExpression==='rate(1 minute)'));
+process.env.CLAIM_TICK_URL=origin+'/api/jobs/tick';
+process.env.CLAIM_OCR_URL=origin+'/api/jobs/ocr';
+const event=JSON.parse(schedule.Target.Input),tick=()=>handler(event);
+const ocrEvent=JSON.parse(ocrSchedule.Target.Input);
+await assert.rejects(()=>handler({...event,token:'0'.repeat(64)}),/401/);
+await assert.rejects(()=>ocrHandler(event),/401/);
+await assert.rejects(()=>handler(ocrEvent),/401/);
 const password='Claim fixture '+randomBytes(18).toString('hex');
 await mkdir(out,{recursive:true});
 browser=await chromium.launch();
@@ -56,29 +75,56 @@ async function queued(to,prefix){
   return url.href;
 }
 async function signup(page,email,name){
- await page.getByLabel('Your name').fill(name);
  await page.getByLabel('Email address').fill(email);
+ await page.getByRole('button',{name:'Create account',exact:true}).click();
+ await expect(page.getByRole('status')).toHaveText('Check your email for a link to finish creating your account.');
+ assert.equal((await page.request.get(origin+'/api/me')).status(),401);
+ await page.goto(await queued(email,'Verify your email'));
+ const emailField=page.getByLabel('Email address');
+ const originalViewport=page.viewportSize();
+ if(page===admin) {
+   const viewports=[{width:1440,height:900},{width:820,height:900},{width:375,height:812},
+     {width:1280,height:600},{width:375,height:600}];
+   for(const viewport of viewports){
+     await page.setViewportSize(viewport);
+     await capture(page,`enrollment-ready-${viewport.width}x${viewport.height}`);
+   }
+   await page.setViewportSize(originalViewport);
+ }
+ await emailField.fill(page===admin?'different@example.test':email);
+ await page.getByLabel('Your name').fill(name);
  await page.getByLabel('Password').fill(password);
  await page.getByRole('button',{name:'Create account',exact:true}).click();
+ if(page===admin) {
+   await expect(page.getByRole('status')).toHaveText('This link does not match the email address you entered.');
+   assert.equal((await page.request.get(origin+'/api/me')).status(),401);
+   for(const viewport of [{width:1440,height:900},{width:375,height:812}]){
+     await page.setViewportSize(viewport);
+     await capture(page,`enrollment-error-${viewport.width}x${viewport.height}`);
+   }
+   await page.setViewportSize(originalViewport);
+   await emailField.fill(email);
+   await page.getByRole('button',{name:'Create account',exact:true}).click();
+ }
 }
  await admin.goto(origin);await admin.getByRole('link',{name:'Create account',exact:true}).waitFor();
  await capture(admin,'candidate-entry-desktop');
  await member.goto(origin);await member.getByRole('link',{name:'Create account',exact:true}).waitFor();
  await capture(member,'candidate-entry-phone');
  await admin.getByRole('link',{name:'Create account',exact:true}).click();
- await signup(admin,'lena-'+id+'@cedar.example.invalid','Lena Sol');
  await admin.getByRole('link',{name:'Set up a company',exact:true}).click();
+ await signup(admin,publisherEmail,'Lena Sol');
  await admin.getByLabel('Company name').fill(company);
  await admin.getByLabel(/Receipt threshold/).fill('1000');
- await admin.getByLabel('Company setup key').fill('Invalid setup key');
+ currentPublisher='different@cedar.example.invalid';
  await admin.getByRole('button',{name:'Create company',exact:true}).focus();
  await admin.keyboard.press('Enter');
- await admin.getByText('Invalid company setup key.',{exact:true}).waitFor();
+ await admin.getByText('Sign in with the email address you published with in Neander.',{exact:true}).waitFor();
  assert.equal(await admin.getByLabel('Company name').inputValue(),company);
  await admin.setViewportSize({width:375,height:812});
  await capture(admin,'candidate-setup-error-phone');
  await admin.setViewportSize({width:1440,height:960});
- await admin.getByLabel('Company setup key').fill(process.env.COMPANY_SETUP_KEY);
+ currentPublisher=publisherEmail;
  await admin.getByRole('button',{name:'Create company',exact:true}).click();
  await admin.getByRole('heading',{name:'Company policy',exact:true}).waitFor();
  const settings=admin.getByRole('heading',{name:'Categories',exact:true}).locator('..');
@@ -95,8 +141,6 @@ async function signup(page,email,name){
  await member.getByRole('link',{name:'Create account',exact:true}).click();
  await signup(member,person,'Mira Chen');
  await member.getByRole('button',{name:'Accept invitation',exact:true}).waitFor();
- // The built app sends signed calls to the disposable managed email gateway.
- await member.goto(await queued(person,'Verify your email'));
  const acceptInvitation=member.getByRole('button',{name:'Accept invitation',exact:true});
  await expect(acceptInvitation).toBeEnabled();
  await acceptInvitation.focus();
@@ -119,7 +163,7 @@ async function signup(page,email,name){
  await member.getByLabel(/Choose a receipt/).setInputFiles('tests/fixtures/coffee.png');
  await member.getByRole('button',{name:'Upload receipt',exact:true}).click();
  await member.getByRole('button',{name:'Download original',exact:true}).waitFor();
- assert.equal((await tick()).ocr,1);
+ assert.equal((await ocrHandler(ocrEvent)).ocr,1);
  await member.reload();await member.getByText(/coffee.png.*OCR ok/).waitFor();
  await capture(member,'candidate-receipt-phone');
  await member.getByRole('button',{name:'Submit for approval',exact:true}).focus();
@@ -147,7 +191,7 @@ async function signup(page,email,name){
  await admin.getByText(/Changes requested · Version/).waitFor();
  await capture(admin,'candidate-review-outcome-phone');
  await stop();await start(environment);
- assert.equal(aws.schedules.size,1);
+ assert.equal(aws.schedules.size,2);
  const receipt=(await getPool().query('SELECT id,sha256 FROM receipts')).rows[0];
  const companyId=(await getPool().query('SELECT id FROM companies')).rows[0].id;
  const path=origin+'/api/receipts/'+receipt.id;
@@ -168,4 +212,4 @@ async function signup(page,email,name){
  console.log('Recording',await admin.video().path(),await member.video().path());
  console.log('PASS empty setup and policy, signed native Scheduler and managed email API protocol, Firebase tenant, invited employee, OCR, receipt bytes, keyboard review decision and restart');
 }catch(error){if(admin)await capture(admin,'candidate-debug-admin').catch(()=>{});if(member)await capture(member,'candidate-debug-member').catch(()=>{});throw error;}
-finally{await browser?.close();await stop();await aws?.close();await authFixture?.close();await getPool().end();}
+finally{await browser?.close();await stop();await aws?.close();await authFixture?.close();publisher?.close();await getPool().end();}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 const companyId = '00000000-0000-4000-8000-000000000001';
 const reportId = '00000000-0000-4000-8000-000000000002';
 
-const company = { company_id: companyId, name: 'Browser test company', currency: 'EUR', role: 'admin' };
+const company = { id: 'member-1', company_id: companyId, name: 'Browser test company', currency: 'EUR', role: 'admin' };
 const user = { name: 'Browser Tester', email: 'browser@example.test', emailVerified: true };
 const report = { id: reportId, owner_id: 'member-1', title: 'Travel draft', currency: 'EUR', version: 1, revision: 1, state: 'draft', due_date: null, total_minor: '0' };
 
@@ -85,7 +85,7 @@ export async function auditMobileInputs(page, origin) {
         if (Number.parseFloat(control.fontSize) < 16) failures.push(`${width}px ${path}: ${control.tag}[type=${control.type || 'default'}][name=${control.name}] computed ${control.fontSize}`);
       }
       for (const label of result.labels) {
-        if (label.fontSize !== '13px') failures.push(`${width}px ${path}: label ${label.text} computed ${label.fontSize}, expected 13px`);
+        if (label.fontSize !== '14px') failures.push(`${width}px ${path}: label ${label.text} computed ${label.fontSize}, expected 14px`);
       }
       for (const date of result.dates) {
         if (date.inputRight > date.cardRight + 1) failures.push(`${width}px ${path}: date input ${date.name} exceeds its card (${date.inputRight.toFixed(1)} > ${date.cardRight.toFixed(1)})`);

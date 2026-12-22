@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { before, after, beforeEach, test } from 'node:test';
 import { randomUUID, createHash, createHmac } from 'node:crypto';
+import childProcess, { execFile, type ChildProcess } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { readFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import sharp from 'sharp';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
-import { query, getPool } from '../db/client';
-import { POST as authPOST } from '../app/api/auth/[...all]/route';
+import { query, getPool, getCommentNoticeReservationPool } from '../db/client';
+import { Pool } from 'pg';
+import { completeSyntheticSignup } from '../scripts/synthetic-signup';
 import { GET, POST } from '../app/api/claims/route';
 import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
 import { GET as download } from '../app/api/receipts/[id]/route';
@@ -14,14 +20,16 @@ import { POST as retry } from '../app/api/receipts/[id]/ocr/route';
 import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { POST as importPOST } from '../app/api/import/route';
 import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
-import { POST as settingsPOST } from '../app/api/settings/route';
-import { runTick } from '../server/automation';
+import { GET as settingsGET, POST as settingsPOST } from '../app/api/settings/route';
+import { runJobs, runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
 import { extractReceipt, type Candidate } from '../server/ocr-extract';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, roundHalfEven, normalizeMerchant, calendarDate, MAX_MINOR } from '../lib/expense-money';
 import { parseCsv } from '../lib/csv';
-import { unseal } from '../server/email';
+import { seal, sealRequest, unseal } from '../server/email';
+import { transaction } from '../server/transaction';
 import { seedSyntheticCompany } from '../scripts/seed-synthetic';
+import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000';
 process.env.BACKUP_SIGNING_KEY??='test-only-backup-signing-key-32-bytes-minimum';
 const stableJson=(value:unknown):string=>value instanceof Date?JSON.stringify(value.toISOString()):Array.isArray(value)?`[${value.map(stableJson).join(',')}]`:value&&typeof value==='object'?`{${Object.entries(value as Record<string,unknown>).filter(([,v])=>v!==undefined).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>`${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`:JSON.stringify(value)??'null';
@@ -39,6 +47,78 @@ async function create(who='owner'){return (await mutate({action:'create',title:'
 async function add(id=reportId,overrides:Record<string,unknown>={},who='owner'){
  const v=await view(id,who);await mutate({action:'line',reportId:id,version:v.report.version,merchant:'North Star, Coffee!',expenseDate:'2026-11-23',categoryId:category,purpose:'Client meeting',billable:true,costCenterId:center,notes:'No real expense',amount:'18.40',currency:'EUR',...overrides},who);return view(id,who);
 }
+
+test('a saturated database pool expires cancelled backup checkouts',async context=>{
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ assert.ok((pool.options.connectionTimeoutMillis??0)>0);
+ const saturated=new Pool({...pool.options,max:1,connectionTimeoutMillis:250});
+ const occupied=await saturated.connect();
+ let pending=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+   if(args.length||pending===2)return Reflect.apply(realConnect,undefined,args);
+   pending++;
+   return saturated.connect();
+ });
+ const controllers=[new AbortController(),new AbortController()];
+ const responses=controllers.map((controller,index)=>
+   backupGET(new Request(request('/api/recovery',index===0?'admin':'foreignAdmin'),{signal:controller.signal})));
+ try {
+   for(let attempt=0;pending<2&&attempt<100;attempt++)await delay(10);
+   assert.equal(pending,2);
+   for(const controller of controllers)controller.abort();
+   assert.deepEqual((await Promise.all(responses)).map(response=>response.status),[408,408]);
+   assert.equal((await backupGET(request('/api/recovery','admin'))).status,503);
+   for(let attempt=0;saturated.waitingCount>0&&attempt<100;attempt++)await delay(10);
+   assert.equal(saturated.waitingCount,0);
+   const next=await backupGET(request('/api/recovery','foreignAdmin'));
+   assert.equal(next.status,200);
+   await next.body?.cancel();
+ } finally {
+   for(const controller of controllers)controller.abort();
+   connect.mock.restore();
+   occupied.release();
+   await saturated.end();
+   await Promise.allSettled(responses);
+ }
+});
+test('stalled backup transaction I/O frees both slots at the staging deadline',{timeout:5000},async context=>{
+ const pool=getPool(), realConnect=pool.connect.bind(pool);
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const seen:string[]=[];
+ let stages=0;
+ const deadline=context.mock.method(AbortSignal,'timeout',(ms:number)=>realTimeout(ms===30_000?250:ms));
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length||stages===2)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const query=client.query.bind(client);
+   let stallRollback=false;
+   context.mock.method(client,'query',(text:unknown,...args:unknown[])=>{
+    if(text==='SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'&&stages<2){
+     if(stages++===0){
+      seen.push('staging isolation');
+      return new Promise(()=>{});
+     }
+     stallRollback=true;
+     return Promise.reject(new Error('Fixture read failed.'));
+    }
+    if(stallRollback&&text==='ROLLBACK'){
+     seen.push(text as string);
+     return new Promise(()=>{});
+    }
+    return Reflect.apply(query,undefined,[text,...args]);
+   });
+   return client;
+  });
+ });
+ const stalled=await Promise.all([backupGET(request('/api/recovery','admin')),backupGET(request('/api/recovery','foreignAdmin'))]);
+ assert.deepEqual(stalled.map(response=>response.status),[503,503]);
+ assert.deepEqual(seen.sort(),['ROLLBACK','staging isolation']);
+ connect.mock.restore();
+ deadline.mock.restore();
+ const next=await backupGET(request('/api/recovery','foreignAdmin'));
+ assert.equal(next.status,200);
+ assert.equal((await next.json()).companyId,second);
+});
 async function uploadBytes(id:string,line:string,bytes:Buffer,mime:string,filename:string,who='owner',extra:Record<string,string>={}){
  const version=(await view(id,who==='peer'?'owner':who)).report.version;
  const req=new Request(`${origin}/api/claims/${id}/receipts?lineId=${line}`,{method:'POST',headers:{Origin:origin,cookie:people[who].cookie,'x-claim-company':people[who].company,'x-claim-version':String(version),'x-claim-filename':encodeURIComponent(filename),'content-type':mime,...extra},body:new Uint8Array(bytes)});
@@ -47,12 +127,12 @@ async function uploadBytes(id:string,line:string,bytes:Buffer,mime:string,filena
 before(async()=>{
  company=randomUUID();second=randomUUID();category=randomUUID();center=randomUUID();team=randomUUID();
  for(const [id,name] of [[company,'Claims B company'],[second,'Claims B isolated']]){await query('INSERT INTO companies(id,name,currency) VALUES($1,$2,$3)',[id,name,'EUR']);await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,1000)',[id]);}
- for(const [key,role,tenant] of [['owner','employee',company],['peer','employee',company],['manager','manager',company],['unassigned','manager',company],['finance','finance',company],['financePeer','finance',company],['admin','admin',company],['adminPeer','admin',company],['foreign','finance',second],['foreignAdmin','admin',second]]){
+ for(const [key,role,tenant] of [['owner','employee',company],['peer','employee',company],['manager','manager',company],['unassigned','manager',company],['finance','finance',company],['financePeer','finance',company],['admin','admin',company],['adminPeer','admin',company],['foreign','finance',second],['foreignAdmin','admin',second],['foreignQuota','employee',second]]){
   // Each fixture identity is an independent onboarding event, not a burst test.
   await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
-  const response=await authPOST(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:`batch-b-${key}@example.test`,name:`B ${key}`,password:'Synthetic-claims-password-123'})}));
+  const response=await completeSyntheticSignup(new Request(origin+'/api/auth/sign-up/email',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({email:`batch-b-${key}@example.test`,name:`B ${key}`,password:'Synthetic-claims-password-123'})}));
   const cookie=response.headers.getSetCookie().map(s=>s.split(';')[0]).join('; '),body=await result(response);
-  const id=key==='financePeer'?'ffffffff-ffff-4fff-8fff-ffffffffffff':randomUUID();people[key]={id,userId:body.user.id,cookie,company:tenant};await query('UPDATE auth_user SET email_verified=true WHERE id=$1',[body.user.id]);await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,body.user.id,role]);
+  const id=key==='financePeer'?'ffffffff-ffff-4fff-8fff-ffffffffffff':randomUUID();people[key]={id,userId:body.user.id,cookie,company:tenant};await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,body.user.id,role]);
  }
  await query('INSERT INTO categories(id,company_id,name,threshold_minor) VALUES($1,$2,$3,$4)',[category,company,'Meals','5000']);
  await query('INSERT INTO cost_centers(id,company_id,name) VALUES($1,$2,$3)',[center,company,'Client services']);
@@ -60,7 +140,380 @@ before(async()=>{
  for(const key of ['owner','manager'])await query('INSERT INTO team_members(company_id,team_id,member_id,manager) VALUES($1,$2,$3,$4)',[company,team,people[key].id,key==='manager']);
 });
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
-after(async()=>{await getPool().end();});
+after(async()=>{await Promise.all([getPool().end(),getCommentNoticeReservationPool().end()]);});
+
+async function withCommentMailFixture(
+ run:(aws:Awaited<ReturnType<typeof startAwsFixture>>)=>Promise<void>,
+ options?:Parameters<typeof startAwsFixture>[0],
+) {
+ const aws=await startAwsFixture(options);
+ const environment={...aws.environment,NODE_ENV:'production'};
+ const previous=Object.entries(environment).map(([key,value])=>[key,process.env[key],value] as const);
+ for(const [key,,value] of previous)process.env[key]=value;
+ try { await run(aws); }
+ finally {
+  for(const [key,value] of previous){
+   if(value===undefined)delete process.env[key];
+   else process.env[key]=value;
+  }
+  await aws.close();
+ }
+}
+
+test('another app process shares backup limits and admits an unrelated company',async()=>{
+ const crossCompanyMembership=randomUUID();
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+   [crossCompanyMembership,second,people.admin.userId]);
+ const first=await backupGET(request('/api/recovery','admin'));
+ assert.equal(first.status,200);
+ try{
+  const cases=[
+   [people.adminPeer,company],
+   [people.admin,second],
+   [people.foreignAdmin,second],
+  ].map(([person,tenant])=>({cookie:(person as Person).cookie,tenant}));
+  const runner=`
+   import {GET} from './app/api/recovery/route.ts';
+   import {getPool} from './db/client.ts';
+   const results=[];
+   try {
+    for(const {cookie,tenant} of JSON.parse(process.env.CLAIM_BACKUP_TEST_CASES)){
+     const response=await GET(new Request('http://127.0.0.1:3000/api/recovery',{
+      headers:{Cookie:cookie,'x-claim-company':tenant,Origin:'http://127.0.0.1:3000'},
+     }));
+     const record=await response.json();
+     results.push([response.status,record.companyId??null]);
+    }
+    console.log(JSON.stringify(results));
+   } finally { await getPool().end(); }
+  `;
+  const {stdout}=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',runner],{
+   env:{...process.env,CLAIM_BACKUP_TEST_CASES:JSON.stringify(cases)},timeout:12_000,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()),[[503,null],[503,null],[200,second]]);
+ }finally{
+  await first.body?.cancel();
+  await query('DELETE FROM memberships WHERE id=$1',[crossCompanyMembership]);
+ }
+});
+
+test('cancelling after a reservation commit releases its slot without the commit acknowledgement',async context=>{
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const controller=new AbortController();
+ const committed=Promise.withResolvers<void>(),acknowledge=Promise.withResolvers<void>();
+ let holdNext=true;
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length||!holdNext)return Reflect.apply(connect,undefined,args);
+  holdNext=false;
+  return connect().then(client=>{
+   const query=client.query.bind(client);
+   context.mock.method(client,'query',async (statement:unknown,...args:unknown[])=>{
+    const response=await Reflect.apply(query,undefined,[statement,...args]);
+    if(statement==='COMMIT'){
+     committed.resolve();
+     await acknowledge.promise;
+    }
+    return response;
+   });
+   return client;
+  });
+ });
+ const cancelled=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+ try{
+  await Promise.race([committed.promise,cancelled.then(()=>assert.fail('Expected the lease COMMIT to remain unacknowledged'))]);
+  controller.abort();
+  await result(await cancelled,408);
+  const next=await backupGET(request('/api/recovery','adminPeer'));
+  assert.equal(next.status,200);
+  await next.body?.cancel();
+ }finally{
+  intercepted.mock.restore();
+  controller.abort();
+  acknowledge.resolve();
+  await Promise.allSettled([cancelled]);
+ }
+});
+
+test('cancelling both queued staging checkouts releases committed backup leases',async context=>{
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const waitingPool=new Pool({...pool.options,max:1,connectionTimeoutMillis:500});
+ const occupied=await waitingPool.connect();
+ const requests=new AsyncLocalStorage<{checkouts:number}>();
+ const queued=Promise.withResolvers<void>();
+ let waiting=0;
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  const state=requests.getStore();
+  if(args.length||!state||state.checkouts++!==1)return Reflect.apply(connect,undefined,args);
+  const checkout=waitingPool.connect();
+  if(++waiting===2)queued.resolve();
+  return checkout;
+ });
+ const controllers=[new AbortController(),new AbortController()];
+ const actors=['admin','foreignAdmin'];
+ const third=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Independent backup fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+  [randomUUID(),third,people.finance.userId]);
+ const pending=controllers.map((controller,i)=>requests.run({checkouts:0},()=>
+  backupGET(new Request(request('/api/recovery',actors[i]),{signal:controller.signal}))));
+ const independent=()=>backupGET(request('/api/recovery','finance',undefined,{'x-claim-company':third}));
+ try{
+  await Promise.race([queued.promise,Promise.all(pending).then(()=>assert.fail('Both staging checkouts should be pending'))]);
+  assert.equal((await query('SELECT count(*)::int AS leases FROM backup_leases')).rows[0].leases,2);
+  controllers.forEach(controller=>controller.abort());
+  assert.deepEqual((await Promise.all(pending)).map(response=>response.status),[408,408]);
+  const admitted=await independent();
+  assert.equal(admitted.status,200);
+  await admitted.body?.cancel();
+ }finally{
+  intercepted.mock.restore();
+  controllers.forEach(controller=>controller.abort());
+  occupied.release();
+  await waitingPool.end();
+  await Promise.allSettled(pending);
+ }
+});
+
+test('continued reads cannot extend the deadline for a backup download',async context=>{
+ const third=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Download deadline fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
+   [randomUUID(),third,people.finance.userId]);
+ const timer=setTimeout;
+ const deadline=context.mock.method(globalThis,'setTimeout',
+   (callback:(...args:unknown[])=>void,milliseconds:number,...args:unknown[])=>
+     timer(callback,milliseconds===120000?550:milliseconds===30000?425:milliseconds,...args));
+ const readers:ReadableStreamDefaultReader<Uint8Array>[]=[];
+ const thirdRequest=()=>backupGET(request('/api/recovery','finance',undefined,{'x-claim-company':third}));
+ try{
+  for(const actor of ['admin','foreignAdmin']){
+   const response=await backupGET(request('/api/recovery',actor));
+   assert.equal(response.status,200);
+   assert.ok(response.body);
+   readers.push(response.body.getReader());
+  }
+  for(const reader of readers)assert.equal((await reader.read()).done,false);
+  await delay(260);
+  for(const reader of readers)assert.equal((await reader.read()).done,false);
+  assert.equal((await thirdRequest()).status,503);
+  await delay(330);
+  for(const reader of readers)await assert.rejects(reader.read(),/backup download timed out/);
+  const admitted=await thirdRequest();
+  assert.equal(admitted.status,200);
+  await admitted.body?.cancel();
+ }finally{
+  deadline.mock.restore();
+  await Promise.allSettled(readers.map(reader=>reader.cancel()));
+ }
+});
+
+test('an aborted backup stops waiting in PostgreSQL before the backup slot reopens',{timeout:18000},async()=>{
+ const lock=await getPool().connect();
+ const independent=await getPool().connect();
+ const controller=new AbortController();
+ let pending:Promise<Response>|undefined;
+ const waitingForReceipts=async ()=>(await independent.query<{pid:number}>(`
+  SELECT pid FROM pg_locks WHERE relation='receipts'::regclass
+    AND mode='AccessShareLock' AND NOT granted
+ `)).rows.map(row=>row.pid);
+ try{
+  await lock.query('BEGIN');
+  await lock.query('LOCK TABLE receipts IN ACCESS EXCLUSIVE MODE');
+  pending=backupGET(new Request(request('/api/recovery','admin'),{signal:controller.signal}));
+  let waiting:number[]=[];
+  for(let attempt=0;attempt<100&&!waiting.length;attempt++){
+   waiting=await waitingForReceipts();
+   if(!waiting.length)await delay(20);
+  }
+  assert.equal(waiting.length,1);
+  const abandoned=waiting[0];
+  controller.abort();
+  await result(await pending,408);
+  await result(await backupGET(request('/api/recovery','adminPeer')),503);
+  // Hold the table lock until the abandoned database-side statement stops waiting.
+  // Closing the client alone does not prove PostgreSQL released its work.
+  for(let attempt=0;attempt<110&&waiting.includes(abandoned);attempt++){
+   await delay(100);
+   waiting=await waitingForReceipts();
+  }
+  assert.ok(!waiting.includes(abandoned),'PostgreSQL must stop the abandoned receipt query while the table is still locked');
+ }finally{
+  controller.abort();
+  await lock.query('ROLLBACK');
+  lock.release();
+  independent.release();
+  if(pending)await Promise.allSettled([pending]);
+ }
+ const surviving=await result(await backupGET(request('/api/recovery','foreignAdmin')));
+ assert.equal(surviving.companyId,second);
+ for(let retry=0;retry<10;retry++){
+  const backup=await backupGET(request('/api/recovery','admin'));
+  if(backup.status===200){assert.equal((await result(backup)).companyId,company);return;}
+  assert.equal(backup.status,503);
+  await delay(100);
+ }
+ assert.fail('The original company did not recover its backup slot after PostgreSQL stopped the query');
+});
+
+const companyCount=async ()=>(await query<{n:number}>('SELECT count(*)::int AS n FROM companies')).rows[0].n;
+const restoreBusy='Company restores are busy. Try again shortly.';
+
+async function holdRestore(who:string,controller:AbortController,retryBusy=false){
+ for(let attempt=0;;attempt++){
+  const started=Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+  const cancelled=Promise.withResolvers<void>();
+  const body=new ReadableStream<Uint8Array>({
+   pull(stream){started.resolve(stream);},
+   cancel(){cancelled.resolve();return new Promise<void>(()=>{});},
+  },{highWaterMark:0});
+  const options={method:'POST',headers:request('/api/recovery',who).headers,body,signal:controller.signal,duplex:'half' as const};
+  const response=restorePOST(new Request(origin+'/api/recovery',options));
+  const outcome=await Promise.race([started.promise,response]);
+  if(!(outcome instanceof Response))return {response,cancelled:cancelled.promise,close:()=>outcome.close()};
+  assert.ok(retryBusy&&attempt<40,'Expected the restore to start reading');
+  assert.equal((await result(outcome,503)).error,restoreBusy);
+  // PostgreSQL releases transaction locks as it closes the cancelled session.
+  await delay(25);
+ }
+}
+
+test('restore admission rejects unread bodies across app processes and frees both slots',{timeout:20000},async()=>{
+ const third=randomUUID(),membership=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Restore admission fixture','EUR')",[third]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",[membership,third,people.foreignAdmin.userId]);
+ const controllers=Array.from({length:4},()=>new AbortController());
+ const pending:Promise<Response>[]=[];
+ try {
+  const count=await companyCount();
+  const backup=await result(await backupGET(request('/api/recovery','admin')));
+  const first=await holdRestore('admin',controllers[0]);
+  pending.push(first.response);
+  let pulls=0;
+  const body=new ReadableStream<Uint8Array>({pull(stream){pulls++;stream.close();}},{highWaterMark:0});
+  const options={method:'POST',headers:request('/api/recovery','adminPeer').headers,body,duplex:'half' as const};
+  const sameCompany=new Request(origin+'/api/recovery',options);
+  assert.equal((await result(await restorePOST(sameCompany),503)).error,restoreBusy);
+  assert.equal(pulls,0);
+  assert.equal(sameCompany.bodyUsed,false);
+  const second=await holdRestore('foreignAdmin',controllers[1]);
+  pending.push(second.response);
+  const runner=`
+   import {POST} from './app/api/recovery/route.ts';
+   import {getPool} from './db/client.ts';
+   try {
+    const {cookie,tenant}=JSON.parse(process.env.CLAIM_RESTORE_TEST_CASE);
+    let pulls=0;
+    const body=new ReadableStream({pull(stream){pulls++;stream.close();}},{highWaterMark:0});
+    const incoming=new Request('http://127.0.0.1:3000/api/recovery',{
+     method:'POST',duplex:'half',body,
+     headers:{Cookie:cookie,'x-claim-company':tenant,Origin:'http://127.0.0.1:3000'},
+    });
+    const response=await POST(incoming);
+    const {error}=await response.json();
+    console.log(JSON.stringify({status:response.status,error,pulls,bodyUsed:incoming.bodyUsed}));
+   } finally { await getPool().end(); }
+  `;
+  const {stdout}=await promisify(execFile)(process.execPath,['--import','tsx','--input-type=module','-e',runner],{
+   env:{...process.env,CLAIM_RESTORE_TEST_CASE:JSON.stringify({cookie:people.foreignAdmin.cookie,tenant:third})},timeout:12_000,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()),{status:503,error:restoreBusy,pulls:0,bodyUsed:false});
+  assert.equal(await companyCount(),count);
+
+  controllers[0].abort();
+  controllers[1].abort();
+  for(const hold of [first,second]){
+   await result(await hold.response,408);
+   await hold.cancelled;
+  }
+  assert.equal(await companyCount(),count);
+
+  const reopenedFirst=await holdRestore('adminPeer',controllers[2],true);
+  pending.push(reopenedFirst.response);
+  const reopenedSecond=await holdRestore('foreignAdmin',controllers[3],true);
+  pending.push(reopenedSecond.response);
+  for(const hold of [reopenedFirst,reopenedSecond])hold.close();
+  for(const hold of [reopenedFirst,reopenedSecond])await result(await hold.response,400);
+  assert.equal(await companyCount(),count);
+
+  const restored=await result(await restorePOST(request('/api/recovery','adminPeer',backup)));
+  assert.equal(restored.restored,true);
+  assert.equal(await companyCount(),count+1);
+ } finally {
+  for(const controller of controllers)controller.abort();
+  await Promise.allSettled(pending);
+  await query('DELETE FROM memberships WHERE id=$1',[membership]);
+  await query('DELETE FROM companies WHERE id=$1',[third]);
+ }
+});
+test('restore deadline cancels a stalled upload and reopens the same company slot',{timeout:5000},async context=>{
+ const deadline=new AbortController(),upload=new AbortController();
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
+ const count=await companyCount();
+ try {
+  const stalled=await holdRestore('admin',upload);
+  deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
+  const failure=await result(await stalled.response,503);
+  assert.match(failure.error,/restore timed out/i);
+  await stalled.cancelled;
+ } finally {
+  timeout.mock.restore();
+  upload.abort();
+ }
+ assert.equal(await companyCount(),count);
+ const retry=new AbortController();
+ try {
+  const reopened=await holdRestore('admin',retry,true);
+  reopened.close();
+  await result(await reopened.response,400);
+  assert.equal(await companyCount(),count);
+ } finally {
+  retry.abort();
+ }
+});
+
+test('restore returns success when the commit acknowledgement arrives after the request deadline',{timeout:10000},async context=>{
+ const backup=await result(await backupGET(request('/api/recovery','admin')));
+ const count=await companyCount();
+ const deadline=new AbortController();
+ const committed=Promise.withResolvers<void>(),acknowledge=Promise.withResolvers<void>();
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const timeout=context.mock.method(AbortSignal,'timeout',(ms:number)=>ms===120_000?deadline.signal:realTimeout(ms));
+ const pool=getPool(),connect=pool.connect.bind(pool);
+ const intercepted=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(connect,undefined,args);
+  return connect().then(client=>{
+   const query=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async (statement:unknown,...args:unknown[])=>{
+    const response=await Reflect.apply(query,undefined,[statement,...args]);
+    if(statement==='COMMIT'){
+     committed.resolve();
+     await acknowledge.promise;
+    }
+    return response;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ const response=restorePOST(request('/api/recovery','admin',backup));
+ try {
+  await Promise.race([committed.promise,response.then(()=>assert.fail('Expected the restore commit acknowledgement to be held'))]);
+  assert.equal(await companyCount(),count+1);
+  deadline.abort(new DOMException('Fixture deadline reached','TimeoutError'));
+  const settled=await Promise.race([response.then(()=>true),delay(0,false)]);
+  assert.equal(settled,false);
+  acknowledge.resolve();
+  const restored=await result(await response);
+  assert.equal(restored.restored,true);
+  assert.equal(await companyCount(),count+1);
+ } finally {
+  acknowledge.resolve();
+  intercepted.mock.restore();
+  timeout.mock.restore();
+  await Promise.allSettled([response]);
+ }
+});
 
 test('recipe exact money: half-even ties, ISO exponents, 12-digit rates and 18-digit fractions',()=>{
  assert.equal(exponent('JPY'),0);assert.equal(exponent('EUR'),2);assert.equal(exponent('BHD'),3);
@@ -84,8 +537,40 @@ test('OCR monetary candidates preserve thousands and decimal punctuation without
 
 test('empty expense removal is soft and removed evidence stays stored but out of the frozen report',async()=>{
  const id=await create(),empty=await add(id,{merchant:'',expenseDate:'',categoryId:'',purpose:'',amount:'',currency:'EUR'}),removedLine=empty.lines[0].id,image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
- const receipt=await result(await uploadBytes(id,removedLine,image,'image/png','removed-line.png'),201);await mutate({action:'remove_line',reportId:id,version:(await view(id)).report.version,lineId:removedLine});assert.equal((await view(id)).lines.length,0);assert.equal((await view(id)).receipts.length,0);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);await result(await uploadBytes(id,removedLine,image,'image/png','removed-after-removal.png'),404);await mutate({action:'submit',reportId:id,version:(await view(id)).report.version},'owner',409);
- const valid=await add(id,{amount:'2.00'});await mutate({action:'submit',reportId:id,version:valid.report.version});const revision=(await query<{snapshot:{lines:Array<{id:string}>}}>('SELECT snapshot FROM report_revisions WHERE report_id=$1',[id])).rows[0].snapshot;assert.equal(revision.lines.length,1);assert.equal(revision.lines[0].id,valid.lines[0].id);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);
+ const receipt=await result(await uploadBytes(id,removedLine,image,'image/png','removed-line.png'),201);
+ const downloadReceipt=()=>download(request('/api/receipts/'+receipt.id),{params:Promise.resolve({id:receipt.id})});
+ const activeReceipt=await downloadReceipt();assert.equal(activeReceipt.status,200);assert.deepEqual(Buffer.from(await activeReceipt.arrayBuffer()),image);
+ await mutate({action:'remove_line',reportId:id,version:(await view(id)).report.version,lineId:removedLine});
+ assert.equal((await downloadReceipt()).status,404);
+ assert.equal((await view(id)).lines.length,0);assert.equal((await view(id)).receipts.length,0);assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);await result(await uploadBytes(id,removedLine,image,'image/png','removed-after-removal.png'),404);await mutate({action:'submit',reportId:id,version:(await view(id)).report.version},'owner',409);
+ const valid=await add(id,{amount:'2.00'});
+ const frozenBytes=await sharp(image).resize(134).png().toBuffer();
+ const frozenReceipt=await result(await uploadBytes(id,valid.lines[0].id,frozenBytes,'image/png','frozen.png'),201);
+ await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
+ const frozen=async ()=>(await query<{snapshot:{lines:Array<{id:string}>;receipts:Array<{id:string}>};sha256:string}>(
+  'SELECT snapshot,sha256 FROM report_revisions WHERE report_id=$1',[id],
+ )).rows[0];
+ const before=await frozen();
+ assert.deepEqual(before.snapshot.lines.map(line=>line.id),[valid.lines[0].id]);
+ assert.deepEqual(before.snapshot.receipts.map(evidence=>evidence.id),[frozenReceipt.id]);
+ assert.equal((await query('SELECT count(*)::int AS n FROM receipts WHERE id=$1',[receipt.id])).rows[0].n,1);
+ await query(`
+  INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+  SELECT gen_random_uuid(),$1,$2,'upgrade-fixture.png','image/png',$3,$4,$5,$6
+  FROM generate_series(1,500-(SELECT count(*)::int FROM receipts WHERE company_id=$1 AND uploaded_by=$6))
+ `,[company,removedLine,image.length,receipt.sha256,image,people.owner.userId]);
+ const fresh=await create();
+ const freshLine=(await add(fresh,{amount:'3.00',merchant:'Quota recovery fixture'})).lines[0].id;
+ const denied=await result(await uploadBytes(fresh,freshLine,image,'image/png','at-limit.png'),413);
+ assert.equal(denied.error,'You have reached your receipt storage limit.');
+ const cleanup=await result(await settingsPOST(request('/api/settings','admin',{action:'reclaimDraftReceipts',confirm:true})));
+ assert.equal(cleanup.reclaimed.receipts,499);
+ assert.equal((await query('SELECT id FROM receipts WHERE id=$1',[receipt.id])).rowCount,0);
+ assert.equal((await query('SELECT id FROM receipt_jobs WHERE receipt_id=$1',[receipt.id])).rowCount,0);
+ assert.deepEqual(await frozen(),before);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE id=$1',[frozenReceipt.id])).rows[0].original,frozenBytes);
+ const freshBytes=await sharp(image).resize(141).png().toBuffer();
+ await result(await uploadBytes(fresh,freshLine,freshBytes,'image/png','after-cleanup.png'),201);
 });
 
 test('OCR Use fills only empty fields and records per-field provenance',async()=>{
@@ -141,13 +626,15 @@ test('uploads validate bytes/type/size and preserve exact PostgreSQL originals a
 });
 
 test('duplicates remain intact, threshold equality blocks missing receipts, reviewer reasons bind current evidence',async()=>{
+ const activeReceiptCount=async ()=>(await query<{n:number}>('SELECT count(*)::int n FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.removed_at IS NULL',[company])).rows[0].n;
+ const originalReceiptCount=await activeReceiptCount();
  const id=await create();let v=await add(id,{merchant:'North Star Coffee',amount:'18.40'});const duplicate=v.lines[0].id;
  assert.ok(v.exceptions.some((e:{type:string})=>e.type==='possible_duplicate'));assert.ok(v.exceptions.some((e:{type:string})=>e.type==='missing_receipt'));
  const image=await readFile(new URL('fixtures/coffee.png',import.meta.url));const legitimate=await sharp(image).jpeg().toBuffer();await result(await uploadBytes(id,duplicate,legitimate,'image/jpeg','different.jpg'),201);v=await view(id);assert.ok(v.exceptions.some((e:{type:string})=>e.type==='possible_duplicate'));assert.ok(!v.exceptions.some((e:{severity:string})=>e.severity==='block'));
  await result(await uploadBytes(id,duplicate,image,'image/png','same.png'),201);v=await view(id);const flag=v.exceptions.find((e:{type:string})=>e.type==='identical_receipt');assert.ok(flag);assert.equal(flag.severity,'block');
  const body={action:'override',reportId:id,version:v.report.version,lineId:duplicate,type:flag.type,evidence:flag.evidence,reason:'Admin reviewed the original receipt'};
  await mutate(body,'owner',403);await mutate(body,'admin');await mutate({...body,reason:'   '},'manager',400);const managerReason='Manager confirmed this is a separate allocation';await mutate({...body,reason:managerReason},'manager');v=await view(id);const managerDecision=v.exceptions.find((e:{type:string})=>e.type==='identical_receipt').decision;assert.equal(managerDecision.reason,managerReason);assert.equal((await query('SELECT actor_id FROM expense_exception_decisions WHERE company_id=$1 AND line_id=$2 AND type=$3 ORDER BY created_at DESC LIMIT 1',[company,duplicate,flag.type])).rows[0].actor_id,people.manager.id);
- assert.equal((await view(id)).receipts.length,2);assert.equal((await query('SELECT count(*)::int n FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id WHERE r.company_id=$1 AND l.removed_at IS NULL',[company])).rows[0].n,4);
+ assert.equal((await view(id)).receipts.length,2);assert.equal(await activeReceiptCount(),originalReceiptCount+2);
  await add(id,{lineId:duplicate,merchant:'North Star Coffee',amount:'18.40',notes:'Changed evidence'});await mutate({...body,version:(await view(id)).report.version},'manager',409);
  const threshold=await create();let thresholdView=await add(threshold,{amount:'10.00'});assert.ok(thresholdView.exceptions.some((e:{type:string})=>e.type==='missing_receipt'));
  thresholdView=await add(threshold,{lineId:thresholdView.lines[0].id,amount:'50.01'});assert.ok(thresholdView.exceptions.some((e:{type:string})=>e.type==='category_threshold'));
@@ -159,6 +646,37 @@ test('expense CSV preview ignores a removed line when checking possible duplicat
  const id=await create(),initial=await add(id,{merchant:'Removed CSV fixture',expenseDate:'2026-11-23',purpose:'Train',amount:'19.00'});
  const csv=['report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes',`${id},Removed CSV fixture,2026-11-23,${category},Train,19.00,EUR,,,false,,CSV preview`].join('\n');
  const preview=()=>importPOST(request('/api/import','owner',{action:'preview',type:'expenses',csv},{'Idempotency-Key':randomUUID()}));let rows=await result(await preview());assert.equal(rows.errorCount,0);assert.ok(rows.rows[0].duplicates.length>0);await mutate({action:'remove_line',reportId:id,version:initial.report.version,lineId:initial.lines[0].id});rows=await result(await preview());assert.equal(rows.errorCount,0);assert.deepEqual(rows.rows[0].duplicates,[]);
+});
+
+test('expense CSV import enforces the note limit in preview and apply',async()=>{
+ const id=await create();
+ const notes='Synthetic client travel note'.padEnd(4000,'.');
+ const csv=(value:string)=>[
+  'report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes',
+  `${id},Boundary Rail,2026-11-23,${category},Client travel,4.61,EUR,,,false,,${value}`,
+ ].join('\n');
+ const importNotes=(action:'preview'|'apply',value:string)=>importPOST(request('/api/import','owner',
+  {action,type:'expenses',csv:csv(value)},{'Idempotency-Key':randomUUID()}));
+
+ const oversized=notes+'.';
+ const rejected=await result(await importNotes('preview',oversized));
+ assert.equal(rejected.errorCount,1);
+ assert.match(rejected.rows[0].errors.join(' '),/Notes.*maximum 4000 characters/);
+ await result(await importNotes('apply',oversized),409);
+ assert.equal((await query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2',[company,id])).rowCount,0);
+
+ const accepted=await result(await importNotes('preview',notes));
+ assert.equal(accepted.errorCount,0);
+ const applied=await result(await importNotes('apply',notes));
+ assert.equal(applied.appliedCount,1);
+ const draft=await view(id);
+ const submitted=await mutate({action:'submit',reportId:id,version:draft.report.version});
+ const review=await view(id,'manager');
+ assert.equal(review.lines[0].notes,notes);
+ const revision=await query<{snapshot:{lines:{notes:string}[]}}>(
+  'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=$3',
+  [company,id,submitted.revision]);
+ assert.equal(revision.rows[0].snapshot.lines[0].notes,notes);
 });
 
 test('real local OCR extracts expected fields from PNG, JPEG, scanned PDF and text PDF; late jobs never replace edits', {timeout:240000},async()=>{
@@ -212,6 +730,104 @@ test('failed/uncertain extraction stays editable, scoped retries are bounded and
  const empty=extractReceipt([]);assert.ok(['merchant','date','amount','currency'].every(field=>empty[field as keyof typeof empty]&&typeof empty[field as keyof typeof empty]==='object'));
 });
 
+test('an immediate OCR retry waits without spending an attempt when scheduled workers fill both slots',{timeout:20000},async context=>{
+ const id=await create(),line=(await add(id)).lines[0].id;
+ const image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
+ const receiptIds:string[]=[];
+ for(const width of [341,342,343]){
+  const bytes=await sharp(image).resize(width).png().toBuffer();
+  const receipt=await result(await uploadBytes(id,line,bytes,'image/png',`ocr-slot-${width}.png`),201);
+  receiptIds.push(receipt.id);
+ }
+ const retryId=receiptIds[2];
+ // Put the synthetic jobs ahead of any other scheduled fixtures.
+ await query("UPDATE receipt_jobs SET created_at='2000-01-01' WHERE receipt_id=ANY($1::uuid[])",[receiptIds]);
+ await query("UPDATE receipt_jobs SET status='failed',attempts=1 WHERE receipt_id=$1",[retryId]);
+ const job=async(receiptId:string)=>(await query(
+  'SELECT status,attempts,lease_token,next_at<=now() AS ready FROM receipt_jobs WHERE receipt_id=$1',[receiptId],
+ )).rows[0];
+
+ const candidate={state:'ok',value:'synthetic',confidence:100};
+ const extraction={merchant:candidate,date:candidate,amount:candidate,currency:candidate};
+ const workers:ChildProcess[]=[];
+ const realSpawn=childProcess.spawn;
+ const spawn=context.mock.method(childProcess,'spawn',(file:string,args?:readonly string[],options?:unknown)=>{
+  if(file!==process.execPath||!args?.some(arg=>arg==='server/ocr-task.ts'||arg==='scripts/ocr-task.mjs')){
+   return Reflect.apply(realSpawn,childProcess,[file,args,options]);
+  }
+  const worker=realSpawn(process.execPath,['-e',`
+   process.stdin.resume();
+   process.once('message', result => {
+    process.stdout.write(JSON.stringify(result));
+    process.disconnect();
+   });
+  `],{stdio:['pipe','pipe','pipe','ipc']});
+  workers.push(worker);
+  if(workers.length>2)worker.send(extraction);
+  return worker;
+ });
+ syncBuiltinESMExports();
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let releasedClaims=0;
+ // Close the backend at the end of each claim transaction to exercise
+ // worker admission and release without affinity to that session.
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const release=client.release.bind(client);
+   client.release=()=>{
+    releasedClaims++;
+    release(true);
+   };
+   return client;
+  });
+ });
+ const first=runOcrJobs(1);
+ const second=runOcrJobs(1);
+ const settled=Promise.allSettled([first,second]);
+ try{
+  for(let attempt=0;workers.length<2&&attempt<500;attempt++)await delay(10);
+  assert.equal(workers.length,2);
+  assert.equal(releasedClaims,2);
+  const leased=await query('SELECT lease_token FROM ocr_worker_slots ORDER BY id');
+  assert.equal(leased.rowCount,2);
+  const tokens=new Set(leased.rows.map(row=>row.lease_token));
+  for(const receiptId of receiptIds.slice(0,2)){
+   const state=await job(receiptId);
+   assert.equal(state.status,'running');
+   assert.equal(state.attempts,1);
+   assert.ok(state.lease_token&&tokens.delete(state.lease_token));
+  }
+
+  const path=`/api/receipts/${retryId}/ocr?run=now`;
+  assert.deepEqual(await result(await retry(request(path,'owner',{}),{params:Promise.resolve({id:retryId})})),
+   {queued:true,processed:false});
+  assert.equal(workers.length,2);
+  assert.deepEqual(await job(retryId),{status:'queued',attempts:1,lease_token:null,ready:true});
+  assert.deepEqual(await runOcrJobs(1),{ocr:0});
+  assert.equal(workers.length,2);
+
+  workers[0].send(extraction);
+  // The job whose worker closed releases its slot before its runner returns.
+  assert.deepEqual(await Promise.race([first,second]),{ocr:1});
+  assert.deepEqual(await runOcrJobs(1),{ocr:1});
+  assert.equal(workers.length,3);
+  const completed=await job(retryId);
+  assert.equal(completed.status,'ok');
+  assert.equal(completed.attempts,2);
+  assert.equal(completed.lease_token,null);
+  workers[1].send(extraction);
+  assert.deepEqual(await Promise.all([first,second]),[{ocr:1},{ocr:1}]);
+  assert.equal((await query('SELECT id FROM ocr_worker_slots WHERE lease_token IS NOT NULL')).rowCount,0);
+ }finally{
+  for(const worker of workers)if(worker.exitCode===null&&worker.signalCode===null)worker.kill('SIGKILL');
+  await settled;
+  connect.mock.restore();
+  spawn.mock.restore();
+  syncBuiltinESMExports();
+ }
+});
+
 test('report revisions freeze evidence, approvals lock against replay, and finance batch is immutable and reconciles',async()=>{
  const id=await create();await add(id,{merchant:'=HYPERLINK("https://example.test","receipt")',amount:'5.00'});let v=await view(id);const receiptOne=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(321).png().toBuffer(),receiptTwo=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(322).png().toBuffer();await result(await uploadBytes(id,v.lines[0].id,receiptOne,'image/png','First long receipt filename '+('A'.repeat(100)+'.png'),'owner'),201);await result(await uploadBytes(id,v.lines[0].id,receiptTwo,'image/png','Second long receipt filename '+('B'.repeat(100)+'.png'),'owner'),201);v=await view(id);
  const submitted=await mutate({action:'submit',reportId:id,version:v.report.version},'owner');assert.equal(submitted.state,'submitted');assert.equal(submitted.revision,1);
@@ -220,6 +836,44 @@ test('report revisions freeze evidence, approvals lock against replay, and finan
  const raced=await Promise.all([POST(request('/api/claims','manager',payload)),POST(request('/api/claims','manager',payload))]);assert.deepEqual(raced.map(x=>x.status).sort(),[200,409]);
  v=await view(id);assert.equal(v.report.state,'finance_review');const financeDecision={action:'decide',reportId:id,version:v.report.version,revision:1,stage:'finance',decision:'approved'};await mutate(financeDecision,'finance');
  assert.equal((await view(id)).report.state,'approved');assert.equal((await mutate({...financeDecision,version:(await view(id)).report.version},'finance',409)).error,'Report is not waiting at this approval stage.');
+
+ async function exportState(){
+  const reports=await query('SELECT * FROM expense_reports WHERE company_id=$1 ORDER BY id',[company]);
+  const batches=await query('SELECT * FROM export_batches WHERE company_id=$1 ORDER BY id',[company]);
+  const audit=await query("SELECT * FROM foundation_audit WHERE company_id=$1 AND action='finance.export.created' ORDER BY id",[company]);
+  return {reports:reports.rows,batches:batches.rows,audit:audit.rows};
+ }
+ const beforeExport=await exportState();
+ const memberId=people.financePeer.id;
+ const revocations=[
+  ['company',false,'finance'],['company',true,'employee'],
+  ['membership',false,'finance'],['membership',true,'employee'],
+ ] as const;
+ for(const [lock,active,role] of revocations){
+  let pending:Promise<Response>|undefined;
+  try{
+   await transaction(async client=>{
+    if(lock==='company')await client.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE',[company]);
+    const {pid}=(await client.query('SELECT pg_backend_pid() AS pid')).rows[0];
+    await client.query('UPDATE memberships SET active=$1,role=$2 WHERE id=$3',[active,role,memberId]);
+    pending=exportPOST(request('/api/export','financePeer',{}));
+    const deadline=Date.now()+5000;
+    do{
+     const {rows}=await query<{waiting:boolean}>('SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS waiting',[pid]);
+     if(rows[0].waiting)return;
+     await delay(20);
+    }while(Date.now()<deadline);
+    assert.fail(`Finance export did not wait for the ${lock} lock`);
+   });
+   assert.ok(pending);
+   await result(await pending,403);
+   assert.deepEqual(await exportState(),beforeExport);
+  }finally{
+   await pending;
+   await query("UPDATE memberships SET active=true,role='finance' WHERE id=$1",[memberId]);
+  }
+ }
+
  const exportRace=await Promise.all([exportPOST(request('/api/export','finance',{})),exportPOST(request('/api/export','finance',{}))]);assert.deepEqual(exportRace.map(r=>r.status).sort(),[200,409]);const created=await result(exportRace.find(r=>r.status===200)!);assert.equal(created.reportCount,1);assert.equal(created.lineCount,1);assert.equal(created.totalMinor,'500');
  assert.deepEqual((await view(id,'finance')).financeExports,[{id:created.id,version:created.version}]);
  assert.deepEqual((await view(id,'owner')).financeExports,[]);
@@ -266,6 +920,486 @@ test('withdrawal, changes requested and inactive approver reassignment create au
  const selfOwned=await create('manager');v=await view(selfOwned,'manager');await mutate({action:'line',reportId:selfOwned,version:v.report.version,merchant:'Synthetic cafe',expenseDate:'2026-11-23',categoryId:category,purpose:'Self approval check',amount:'2.00',currency:'EUR'},'manager');v=await view(selfOwned,'manager');await mutate({action:'submit',reportId:selfOwned,version:v.report.version},'manager');v=await view(selfOwned,'manager');await mutate({action:'start_review',reportId:selfOwned,version:v.report.version,revision:1},'manager',403);
 });
 
+test('reviewer access follows the current report assignment',async()=>{
+ const id=await create(),draft=await add(id,{amount:'3.00'});
+ const image=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(237).png().toBuffer();
+ const receipt=await result(await uploadBytes(id,draft.lines[0].id,image,'image/png','review-receipt.png'),201);
+ const downloadReceipt=(who:string)=>download(request('/api/receipts/'+receipt.id,who),{params:Promise.resolve({id:receipt.id})});
+ const listed=async(who:string)=>{
+  const listing=await result(await GET(request('/api/claims?size=100',who)));
+  return listing.reports.some((report:{id:string})=>report.id===id);
+ };
+ const assertNoAccess=async(who:string)=>{
+  assert.equal(await listed(who),false);
+  assert.equal((await GET(request('/api/claims?id='+id,who))).status,404);
+  await mutate({action:'comment',reportId:id,body:'Review note'},who,404);
+  assert.equal((await downloadReceipt(who)).status,404);
+ };
+ await mutate({action:'submit',reportId:id,version:(await view(id)).report.version});
+ await query('UPDATE team_members SET manager=false WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ try{
+  const originalComment=await mutate({action:'comment',reportId:id,body:'Review note'},'manager',201);
+  const submitted=await view(id),approval=submitted.approvals.find((item:{stage:string})=>item.stage==='manager');
+  await query('UPDATE memberships SET active=false WHERE id=$1',[people.manager.id]);
+  await mutate({action:'reassign',reportId:id,version:submitted.report.version,approvalId:approval.id,approverId:people.unassigned.id},'admin');
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await assertNoAccess('manager');
+  assert.equal(await listed('unassigned'),true);
+  const current=await view(id,'unassigned');
+  assert.ok(current.comments.some((comment:{id:string})=>comment.id===originalComment.commentId));
+  assert.equal((await downloadReceipt('unassigned')).status,200);
+  const reply=await mutate({action:'comment',reportId:id,body:'Owner reply'},'owner',201);
+  const notices=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,`report-comment:${reply.commentId}:%`]);
+  assert.deepEqual(notices.rows.map(row=>unseal(row.payload).to),['batch-b-unassigned@example.test']);
+  const commentKeys=[originalComment.commentId,reply.commentId].map(commentId=>`report-comment:${commentId}:%`);
+  await query("UPDATE delivery_jobs SET next_at='infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+  await mutate({action:'dueDate',reportId:id,dueDate:due,version:(await view(id)).report.version},'admin');
+  await runTick();
+  const reminderKey=`report-due:${id}:%`;
+  const queuedReminders=(await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(queuedReminders.map(row=>unseal(row.payload).to).sort(),['batch-b-owner@example.test','batch-b-unassigned@example.test']);
+  await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.unassigned.id]);
+  await assertNoAccess('unassigned');
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE $2",[company,reminderKey]);
+  await query("UPDATE delivery_jobs SET next_at=now()-interval '1 minute' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,commentKeys]);
+  await runJobs(undefined,4);
+  const reminders=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2',[company,reminderKey])).rows;
+  assert.deepEqual(Object.fromEntries(reminders.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  const comments=(await query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,commentKeys])).rows;
+  assert.deepEqual(Object.fromEntries(comments.map(row=>[unseal(row.payload).to,row.status])),{
+   'batch-b-owner@example.test':'qa_blocked',
+   'batch-b-unassigned@example.test':'cancelled',
+  });
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  let review=await view(id,'unassigned');
+  await mutate({action:'start_review',reportId:id,version:review.report.version,revision:review.report.revision},'unassigned');
+  review=await view(id,'unassigned');
+  await mutate({action:'decide',reportId:id,version:review.report.version,revision:review.report.revision,stage:'manager',decision:'changes_requested',reason:'Clarify the expense purpose.'},'unassigned');
+  assert.equal((await view(id,'unassigned')).report.state,'changes_requested');
+  await mutate({action:'revise',reportId:id,version:(await view(id)).report.version});
+  assert.equal((await view(id)).report.state,'draft');
+  await assertNoAccess('unassigned');
+ }finally{
+  await query('UPDATE memberships SET active=true WHERE id=$1',[people.manager.id]);
+  await query("UPDATE memberships SET role='manager' WHERE id=$1",[people.unassigned.id]);
+  await query('UPDATE team_members SET manager=true WHERE company_id=$1 AND team_id=$2 AND member_id=$3',[company,team,people.manager.id]);
+ }
+});
+
+test('comment notices coalesce, expire and stay within each company budget', async context => {
+ const tenant=randomUUID();
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Comment delivery fixtures','EUR')",[tenant]);
+ await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,1000)',[tenant]);
+ for(const [alias,source,role] of [['noticeOwner','owner','employee'],['noticeAdmin','admin','admin']]){
+  const id=randomUUID();
+  people[alias]={...people[source],id,company:tenant};
+  await query('INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,$4)',[id,tenant,people[source].userId,role]);
+ }
+ const comment=(reportId:string,body:string,who='noticeAdmin')=>mutate({action:'comment',reportId,body},who,201);
+ const notices=(companyId:string,reportId:string)=>query<{id:string;status:string;payload:string;managed_request:string|null}>(`
+   SELECT j.id,j.status,j.payload,j.managed_request FROM delivery_jobs j
+   JOIN report_comments cm ON cm.company_id=j.company_id AND cm.id::text=split_part(j.event_key,':',2)
+   WHERE j.company_id=$1 AND cm.report_id=$2 AND j.event_key LIKE 'report-comment:%'
+ `,[companyId,reportId]);
+ const retryNotice=(id:string)=>settingsPOST(request('/api/settings','noticeAdmin',{action:'retryDelivery',id}));
+ const report=await create('noticeOwner');
+ const first=await comment(report,'Initial note');
+ const {rows:[original]}=await notices(tenant,report);
+ assert.ok(original);
+ for(let index=0;index<12;index++) await comment(report,`Pending note ${index}`);
+ assert.deepEqual((await notices(tenant,report)).rows,[original]);
+ assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1',[original.id])).rowCount,12);
+ const managedRequest=sealRequest(JSON.stringify({to:[unseal(original.payload).to]}));
+ await query("UPDATE delivery_jobs SET status='retry',managed_phase='prepared',managed_request=$2,attempts=1 WHERE id=$1",[original.id,managedRequest]);
+ await comment(report,'Follow-up note');
+ const last=await comment(report,'Another follow-up');
+ const saved=(await view(report,'noticeOwner')).comments as {id:string}[];
+ assert.equal(saved.length,15);
+ assert.deepEqual((await notices(tenant,report)).rows,[{...original,status:'retry',managed_request:managedRequest}]);
+ assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',
+  [original.id,last.commentId])).rowCount,1);
+
+ // Leave only the comment covered after the throttle visible.
+ const coveredBeforeThrottle=saved.filter(({id})=>id!==last.commentId).map(({id})=>id);
+ assert.ok(coveredBeforeThrottle.includes(first.commentId));
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=ANY($1::uuid[])',[coveredBeforeThrottle]);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[original.id]);
+
+ // Save a visible comment after the worker has read eligibility, before cancellation.
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[last.commentId]);
+ const pool=getPool(), realConnect=pool.connect.bind(pool);
+ let checkouts=0;
+ let coveredDuringClaim=false;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length || ++checkouts!==4) return Reflect.apply(realConnect,undefined,args);
+  connect.mock.restore();
+  return (async ()=>{
+   const claimed=(await notices(tenant,report)).rows[0];
+   assert.equal(claimed.status,'processing');
+   const {commentId}=await comment(report,'Comment saved during the delivery claim');
+   coveredDuringClaim=Boolean((await query(
+    'SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',[original.id,commentId],
+   )).rowCount);
+   return realConnect();
+  })();
+ });
+ try { await runJobs(undefined,1,'company'); }
+ finally { connect.mock.restore(); }
+ assert.ok(coveredDuringClaim);
+ assert.deepEqual((await notices(tenant,report)).rows,[{...original,status:'retry',managed_request:managedRequest}]);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[original.id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(tenant,report)).rows[0].status,'qa_blocked');
+
+ await comment(report,'Employee reply','noticeOwner');
+ await comment(report,'Employee follow-up','noticeOwner');
+ const replies=(await notices(tenant,report)).rows.filter(job=>job.id!==original.id);
+ assert.equal(replies.length,1);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[replies[0].id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(tenant,report)).rows.find(job=>job.id===replies[0].id)?.status,'qa_blocked');
+
+ // A newer job for this recipient blocks a manual retry of the earlier one.
+ await query("UPDATE delivery_jobs SET status='failed' WHERE id=$1",[original.id]);
+ await comment(report,'A later note');
+ const replacement=(await notices(tenant,report)).rows.find(job=>job.status==='pending');
+ assert.ok(replacement);
+ assert.equal((await retryNotice(original.id)).status,409);
+
+ const a=await create('noticeOwner'),b=await create('noticeOwner'),failedReport=await create('noticeOwner');
+ await comment(failedReport,'Notice awaiting an administrator retry');
+ const {rows:[failed]}=await notices(tenant,failedReport);
+ assert.ok(failed);
+ await query("UPDATE delivery_jobs SET status='failed' WHERE id=$1",[failed.id]);
+ const fillers=await query<{id:string}>(`
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,status,managed_phase,managed_request,next_at,provider_id)
+   SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@example.test',
+     '','uncertain','unknown',$2,now(),'fixture-provider' FROM generate_series(1,18)
+   RETURNING id
+ `,[tenant,managedRequest]);
+ await Promise.all([comment(a,'First report note'),comment(b,'Second report note')]);
+ assert.equal((await view(a,'noticeOwner')).comments.length,1);
+ assert.equal((await view(b,'noticeOwner')).comments.length,1);
+ const admitted=[...(await notices(tenant,a)).rows,...(await notices(tenant,b)).rows];
+ assert.equal(admitted.length,1);
+ assert.equal((await retryNotice(failed.id)).status,409);
+
+ const other=await create('foreign');
+ await comment(other,'Other company note','foreignAdmin');
+ const {rows:[otherNotice]}=await notices(second,other);
+ assert.ok(otherNotice);
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherNotice.id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(second,other)).rows[0].status,'qa_blocked');
+
+ const fillerIds=fillers.rows.map(job=>job.id);
+ await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours' WHERE id=ANY($1)",[fillerIds]);
+ await query("UPDATE delivery_jobs SET created_at=now()-interval '25 hours' WHERE id=$1",[replacement.id]);
+ await runJobs(undefined,0);
+ assert.equal((await notices(tenant,report)).rows.find(job=>job.id===replacement.id)?.status,'expired');
+ const reconciled=await query<{status:string;next_at:string;managed_request:string;provider_id:string}>(
+   'SELECT status,next_at::text,managed_request,provider_id FROM delivery_jobs WHERE id=ANY($1)',[fillerIds]);
+ assert.equal(reconciled.rows.length,18);
+ assert.ok(reconciled.rows.every(job=>job.status==='uncertain' && job.next_at!=='infinity'
+   && job.managed_request===managedRequest && job.provider_id==='fixture-provider'));
+ const freshReport=await create('noticeOwner');
+ await comment(freshReport,'A new notice after expiry');
+ assert.equal((await notices(tenant,freshReport)).rows.length,1);
+ await result(await retryNotice(failed.id));
+ assert.equal((await notices(tenant,failedReport)).rows[0].status,'retry');
+
+ await query(`
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,status)
+   SELECT gen_random_uuid(),$1,'report-comment:'||gen_random_uuid()::text||':fixture@example.test','','provider_accepted'
+   FROM generate_series(1,100)
+ `,[tenant]);
+ const dailyReport=await create('noticeOwner');
+ await comment(dailyReport,'Saved after the daily limit');
+ assert.equal((await view(dailyReport,'noticeOwner')).comments.length,1);
+ assert.equal((await notices(tenant,dailyReport)).rows.length,0);
+
+ const legacyReport=await create('noticeOwner');
+ const legacyIds=[randomUUID(),randomUUID(),randomUUID(),randomUUID()];
+ const {to,subject,text}=unseal(original.payload);
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+   SELECT id,$2,$3,$4,'Legacy note' FROM unnest($1::uuid[]) AS comments(id)`,[legacyIds,tenant,legacyReport,people.noticeAdmin.id]);
+ const legacy=(await query<{id:string}>(`INSERT INTO delivery_jobs
+   (id,company_id,event_key,payload,status,managed_phase,managed_request,next_at)
+   SELECT gen_random_uuid(),$1,'report-comment:'||anchor||':'||$2,$3,status,phase,body,due
+   FROM (VALUES ($4::text,'pending',NULL,NULL,'-infinity'::timestamptz),
+     ($5,'pending',NULL,NULL,now()),($6,'queued','receipted',$8,'infinity'),
+     ($7,'retry','unknown',$8,now())) AS jobs(anchor,status,phase,body,due)
+   RETURNING id`,[tenant,to,seal({to,subject,text}),...legacyIds,managedRequest])).rows;
+ const backlog=(await query<{id:string}>(`
+   WITH reports AS (
+     INSERT INTO expense_reports(id,company_id,owner_id,title,currency)
+     SELECT gen_random_uuid(),$1,$2,'Existing comment notice','EUR' FROM generate_series(1,21)
+     RETURNING id
+   ), comments AS (
+     INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+     SELECT gen_random_uuid(),$1,id,$3,'Existing note' FROM reports RETURNING id
+   )
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,status,next_at,managed_phase,managed_request)
+   SELECT gen_random_uuid(),$1,'report-comment:'||id||':'||$4,$5,'retry',now(),'unknown',$6
+   FROM comments RETURNING id
+ `,[tenant,people.noticeOwner.id,people.noticeAdmin.id,to,seal({to,subject,text}),managedRequest])).rows;
+ const otherLegacy=await create('foreign');
+ await comment(otherLegacy,'Other company notice during the upgrade','foreignAdmin');
+ const {rows:[otherLegacyNotice]}=await notices(second,otherLegacy);
+ assert.ok(otherLegacyNotice);
+ const migration=await readFile(new URL('../drizzle/0016_comment_notice_coverage.sql',import.meta.url),'utf8');
+ const [lockComments,lockJobs,,,coalesce]=migration.split('--> statement-breakpoint');
+ await transaction(async client=>{
+  await client.query(lockComments);
+  await client.query(lockJobs);
+  await client.query(coalesce);
+ });
+ const retained=await query<{count:number}>(`
+  SELECT count(*)::int FROM delivery_jobs
+  WHERE company_id=$1 AND event_key LIKE 'report-comment:%' AND status IN ('pending','retry')
+ `,[tenant]);
+ assert.equal(retained.rows[0].count,20);
+ const overflow=await query<{id:string}>(`
+  SELECT id FROM delivery_jobs WHERE id=ANY($1::uuid[])
+    AND status='uncertain' AND comment_notice_receipt_only AND managed_request=$2
+ `,[backlog.map(row=>row.id),managedRequest]);
+ assert.ok(overflow.rowCount);
+ await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[legacyIds[0]]);
+ await runJobs(undefined,1,'company');
+ const afterLegacy=(await notices(tenant,legacyReport)).rows.filter(job=>legacy.some(row=>row.id===job.id));
+ assert.equal(afterLegacy.length,4);
+ assert.deepEqual(afterLegacy.map(job=>job.status).sort(),['cancelled','qa_blocked','queued','uncertain']);
+ assert.equal(afterLegacy.find(job=>job.status==='queued')?.managed_request,managedRequest);
+ const excess=afterLegacy.find(job=>job.status==='uncertain');
+ assert.ok(excess);
+ assert.equal(excess.managed_request,managedRequest);
+ await withCommentMailFixture(async aws=>{
+  // One receipt-only job was interrupted after claiming. It must still look up the receipt.
+  await query("UPDATE delivery_jobs SET status='processing',next_at='-infinity' WHERE id=$1",[excess.id]);
+  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[overflow.rows[0].id]);
+  await runJobs(fetch,2,'company');
+  assert.deepEqual(aws.receiptReads.sort(),['claim-'+excess.id,'claim-'+overflow.rows[0].id].sort());
+  assert.equal(aws.emailRequests.length,0);
+ });
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherLegacyNotice.id]);
+ await runJobs(undefined,1,'company');
+ assert.equal((await notices(second,otherLegacy)).rows[0].status,'qa_blocked');
+ await query("UPDATE delivery_jobs SET next_at='infinity' WHERE company_id=$1",[tenant]);
+});
+
+test('comment delivery rechecks access before reserving and reserves with a busy application pool', async context=>{
+ const owner=people.foreignQuota;
+ const report=await create('foreignQuota');
+ const throttleReport=await create('foreignQuota');
+ const backoffReport=await create('foreignQuota');
+ const otherReport=await create('owner');
+ const otherComment=await mutate({action:'comment',reportId:otherReport,body:'Another company notice'},'admin',201);
+ const {rows:[otherNotice]}=await query<{id:string}>(
+  'SELECT id FROM delivery_jobs WHERE event_key LIKE $1',[`report-comment:${otherComment.commentId}:%`],
+ );
+ assert.ok(otherNotice);
+ await query("UPDATE delivery_jobs SET next_at='infinity' WHERE id=$1",[otherNotice.id]);
+ const recipient='comment-reservation@example.invalid';
+ const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[owner.userId]);
+ const addNotice=async(reportId=report)=>{
+  const anchor=randomUUID(), id=randomUUID();
+  await query("INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,'Fixture note')",
+   [anchor,owner.company,reportId,people.foreignAdmin.id]);
+  const payload=seal({to:recipient,subject:'Comment on a report',text:'A new comment was saved.',
+   report:{id:reportId,recipientId:owner.id}});
+  await query("INSERT INTO delivery_jobs(id,company_id,event_key,payload,next_at) VALUES($1,$2,$3,$4,'-infinity')",
+   [id,owner.company,`report-comment:${anchor}:${recipient}`,payload]);
+  return {anchor,id};
+ };
+ const readJob=async(id:string)=>(await query(
+  'SELECT status,managed_phase,managed_request,attempts FROM delivery_jobs WHERE id=$1',[id],
+ )).rows[0];
+ await query('UPDATE auth_user SET email=$1 WHERE id=$2',[recipient,owner.userId]);
+ try {
+  await withCommentMailFixture(async aws=>{
+   const denied=await addNotice();
+   const pool=getPool(), realConnect=pool.connect.bind(pool);
+   let checkouts=0, removed=false;
+   const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+    if(args.length || ++checkouts!==4)return Reflect.apply(realConnect,undefined,args);
+    connect.mock.restore();
+    return (async()=>{
+     removed=Boolean((await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[denied.anchor])).rowCount);
+     return realConnect();
+    })();
+   });
+   try { await runJobs(fetch,1,'company'); }
+   finally { connect.mock.restore(); }
+   assert.ok(removed);
+   assert.deepEqual(await readJob(denied.id),{status:'cancelled',managed_phase:null,managed_request:null,attempts:0});
+   assert.equal(aws.emailRequests.length+aws.receiptReads.length,0);
+
+   const allowed=await addNotice();
+   const occupied=[];
+   try {
+    for(let i=1;i<(pool.options.max??5);i++)occupied.push(await pool.connect());
+    await runJobs(async(input,init)=>{
+     const reservationPool=getCommentNoticeReservationPool();
+     const {rows:[reserved]}=await reservationPool.query(
+      'SELECT managed_phase,managed_request,attempts FROM delivery_jobs WHERE id=$1',[allowed.id],
+     );
+     assert.deepEqual([reserved.managed_phase,Boolean(reserved.managed_request),reserved.attempts],['unknown',true,1]);
+     await assert.rejects(reservationPool.query('SELECT id FROM companies WHERE id=$1 FOR UPDATE NOWAIT',[owner.company]),
+      {code:'55P03'});
+     return fetch(input,init);
+    },1,'company');
+   } finally { for(const client of occupied)client.release(); }
+   assert.equal((await readJob(allowed.id)).status,'queued');
+   assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+allowed.id]);
+
+   const aged=await addNotice(), interrupted=await addNotice();
+   const storedBody=sealRequest(JSON.stringify({to:[recipient],subject:'Comment on a report',text:'Fixture',html:'<p>Fixture</p>'}));
+   await query(`
+    UPDATE delivery_jobs SET created_at=now()-interval '25 hours',managed_phase='unknown',
+      managed_request=$3,attempts=1,status=CASE WHEN id=$1 THEN 'retry' ELSE 'processing' END
+    WHERE id IN ($1,$2)
+   `,[aged.id,interrupted.id,storedBody]);
+   await runJobs(fetch,2,'company');
+   assert.deepEqual(aws.receiptReads.sort(),['claim-'+aged.id,'claim-'+interrupted.id].sort());
+   assert.equal(aws.emailRequests.length,1);
+   for(const {id} of [aged,interrupted]){
+    assert.deepEqual(await readJob(id),{status:'uncertain',managed_phase:'unknown',managed_request:storedBody,attempts:1});
+   }
+   const receiptOnly=await query('SELECT 1 FROM delivery_jobs WHERE id=ANY($1::uuid[]) AND comment_notice_receipt_only',
+    [[aged.id,interrupted.id]]);
+   assert.equal(receiptOnly.rowCount,2);
+   await query(`
+    UPDATE delivery_jobs SET created_at=now()-interval '49 hours',next_at='-infinity'
+    WHERE id=ANY($1::uuid[])
+   `,[[aged.id,interrupted.id]]);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[otherNotice.id]);
+   await runJobs(fetch,1,'company');
+   assert.equal((await readJob(otherNotice.id)).status,'qa_blocked');
+   assert.equal(aws.receiptReads.length,2);
+   const parked=await query(`
+    SELECT 1 FROM delivery_jobs WHERE id=ANY($1::uuid[]) AND status='uncertain'
+      AND next_at='infinity' AND managed_phase='unknown' AND managed_request=$2
+   `,[[aged.id,interrupted.id],storedBody]);
+   assert.equal(parked.rowCount,2);
+
+   const throttled=await addNotice(throttleReport);
+   let followUpId:string|undefined;
+   let reservedRequest:unknown;
+   const throttleConnect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+    if(args.length || aws.emailRequests.at(-1)?.status!==429)return Reflect.apply(realConnect,undefined,args);
+    throttleConnect.mock.restore();
+    return (async()=>{
+     const inFlight=await readJob(throttled.id);
+     assert.equal(inFlight.status,'processing');
+     assert.equal(inFlight.managed_phase,'unknown');
+     reservedRequest=inFlight.managed_request;
+     const followUp=await mutate({action:'comment',reportId:throttleReport,body:'Saved while the gateway throttle is being finalized'},
+      'foreignAdmin',201);
+     followUpId=followUp.commentId;
+     return realConnect();
+    })();
+   });
+   try { await runJobs(fetch,1,'company'); }
+   finally { throttleConnect.mock.restore(); }
+   assert.ok(followUpId && reservedRequest);
+   assert.deepEqual(await readJob(throttled.id),
+    {status:'retry',managed_phase:'prepared',managed_request:reservedRequest,attempts:1});
+   assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',
+    [throttled.id,followUpId])).rowCount,1);
+   assert.equal((await query('SELECT 1 FROM delivery_jobs WHERE event_key LIKE $1',[`report-comment:${followUpId}:%`])).rowCount,0);
+   await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[throttled.anchor]);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[throttled.id]);
+   await runJobs(fetch,1,'company');
+   assert.equal((await readJob(throttled.id)).status,'queued');
+   const requests=aws.emailRequests.filter(({key})=>key==='claim-'+throttled.id);
+   assert.deepEqual(requests.map(({status})=>status),[429,202]);
+   assert.equal(requests[0].body,requests[1].body);
+   assert.equal((await readJob(throttled.id)).managed_request,reservedRequest);
+
+   const ambiguous=await addNotice(backoffReport);
+   await runJobs(fetch,1,'company');
+   const backedOff=await readJob(ambiguous.id);
+   assert.equal(backedOff.status,'retry');
+   assert.equal(backedOff.managed_phase,'unknown');
+   assert.ok(backedOff.managed_request);
+   const followUp=await mutate({action:'comment',reportId:backoffReport,body:'Saved during notification backoff'},
+    'foreignAdmin',201);
+   assert.equal((await query('SELECT 1 FROM comment_notice_coverage WHERE job_id=$1 AND comment_id=$2',
+    [ambiguous.id,followUp.commentId])).rowCount,1);
+   assert.deepEqual(await readJob(ambiguous.id),backedOff);
+   assert.equal((await query('SELECT 1 FROM delivery_jobs WHERE event_key LIKE $1',
+    [`report-comment:${followUp.commentId}:%`])).rowCount,0);
+   await query('UPDATE report_comments SET removed_at=now() WHERE id=$1',[ambiguous.anchor]);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[ambiguous.id]);
+   await runJobs(fetch,1,'company');
+   assert.equal((await readJob(ambiguous.id)).status,'queued');
+   const replays=aws.emailRequests.filter(({key})=>key==='claim-'+ambiguous.id);
+   assert.deepEqual(replays.map(({status})=>status),[503,202]);
+   assert.equal(replays[0].body,replays[1].body);
+   assert.equal((await readJob(ambiguous.id)).managed_request,backedOff.managed_request);
+  },{emailResponses:[202,429,202,503]});
+ } finally { await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,owner.userId]); }
+});
+
+test('removed comments and withdrawn reports cancel unsent notices for recipients who still have access', async () => {
+ const withdrawn=await create();
+ const commented=await create();
+ for(const id of [withdrawn,commented]) {
+  const draft=await add(id,{amount:'2.00'});
+  await mutate({action:'submit',reportId:id,version:draft.report.version});
+ }
+ const due=(await query<{day:string}>('SELECT current_date::text AS day')).rows[0].day;
+ await mutate({action:'dueDate',reportId:withdrawn,dueDate:due,version:(await view(withdrawn)).report.version},'admin');
+ await runTick();
+ const created=await mutate({action:'comment',reportId:commented,body:'Pending review note'},'manager',201);
+ const targets=[`report-due:${withdrawn}:%`,`report-comment:${created.commentId}:%`];
+ const jobs=()=>query<{payload:string;status:string}>('SELECT payload,status FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)',[company,targets]);
+ const queued=(await jobs()).rows;
+ assert.equal(queued.length,3);
+ assert.ok(queued.every(({payload,status})=>unseal(payload).report&&status==='pending'));
+
+ await mutate({action:'remove_comment',reportId:commented,commentId:created.commentId,version:(await view(commented)).report.version},'manager');
+ await mutate({action:'withdraw',reportId:withdrawn,version:(await view(withdrawn)).report.version});
+ assert.equal((await view(commented)).report.state,'submitted');
+ assert.equal((await view(withdrawn)).report.state,'draft');
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,targets]);
+ let submissions=0;
+ await runJobs(async () => {submissions++;return Response.json({status:'queued'});},queued.length);
+ assert.equal(submissions,0);
+ assert.deepEqual((await jobs()).rows.map(({status})=>status),['cancelled','cancelled','cancelled']);
+});
+
+test('withdrawal and correction cancel decision emails about superseded revisions', async () => {
+ const withdrawn=await create();
+ const corrected=await create();
+ for(const id of [withdrawn,corrected]) {
+  const draft=await add(id,{amount:'2.00'});
+  await mutate({action:'submit',reportId:id,version:draft.report.version});
+  let v=await view(id,'manager');
+  await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},'manager');
+  v=await view(id,'manager');
+  await mutate({action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'approved'},'manager');
+ }
+ const financeReview=await view(corrected,'finance');
+ await mutate({action:'decide',reportId:corrected,version:financeReview.report.version,revision:1,stage:'finance',decision:'approved'},'finance');
+ const targeted=[`decision:${withdrawn}:1:manager:%`,`decision:${corrected}:1:finance`];
+ const readJobs=()=>query<{status:string; attempts:number}>(`
+   SELECT status,attempts FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)
+ `,[company,targeted]);
+ const queued=(await readJobs()).rows;
+ assert.equal(queued.length,3);
+ assert.ok(queued.every(job=>job.status==='pending'));
+ await mutate({action:'withdraw',reportId:withdrawn,version:(await view(withdrawn)).report.version});
+ await mutate({action:'correct',reportId:corrected,version:(await view(corrected,'finance')).report.version},'finance');
+ await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE company_id=$1 AND event_key LIKE ANY($2)",[company,targeted]);
+ await runJobs(undefined,queued.length);
+ assert.ok((await readJobs()).rows.every(job=>job.status==='cancelled'&&job.attempts===0));
+});
+
 test('operations filters, comments and reminders, retry-safe CSV, archive restore and receipt recovery are company-scoped',async()=>{
  const id=await create();const added=await add(id,{amount:'5.00'});lineId=added.lines[0].id;let v=await view(id);
  const today=String((await query('SELECT current_date::text AS day')).rows[0].day);
@@ -303,6 +1437,13 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  const plain=JSON.parse(JSON.stringify(backup)) as {company:Record<string,unknown>;signature?:string;sha256?:string} & Record<string,unknown>;delete plain.signature;plain.company.name='tampered';plain.sha256=createHash('sha256').update(JSON.stringify(plain)).digest('hex');assert.equal((await restorePOST(request('/api/recovery','admin',plain))).status,400);
  const sourceCounts:Record<string,number>={};for(const table of ['memberships','teams','team_members','categories','cost_centers','expense_reports','expense_lines','receipts','receipt_jobs','report_revisions','report_approvals','report_comments','report_comment_history','export_batches','delivery_jobs','csv_import_batches','report_due_reminders'])sourceCounts[table]=Number((await query(`SELECT count(*)::int AS n FROM "${table}" WHERE company_id=$1`,[company])).rows[0].n);const sourceBytes=(await query('SELECT id,original FROM receipts WHERE company_id=$1 ORDER BY id',[company])).rows.map(r=>({id:r.id,digest:createHash('sha256').update(r.original as Buffer).digest('hex')}));
  const sourceReport=(await query('SELECT id,title,created_at FROM expense_reports WHERE company_id=$1 AND id=$2',[company,id])).rows[0];const restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.restored,true);assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));
+ const legacy=structuredClone(backup);
+ assert.ok(legacy.tables.report_due_reminders.length,'legacy fixture includes a reminder row');
+ for(const reminder of legacy.tables.report_due_reminders)delete reminder.report_revision;
+ const legacyRestore=await result(await restorePOST(request('/api/recovery','admin',signBackup(legacy))));
+ assert.equal(legacyRestore.counts.report_due_reminders,legacy.tables.report_due_reminders.length);
+ const legacyReminders=await query('SELECT report_revision FROM report_due_reminders WHERE company_id=$1',[legacyRestore.companyId]);
+ assert.ok(legacyReminders.rows.every(row=>row.report_revision===0));
  const queuedJobs=backup.tables.receipt_jobs.filter((r:Record<string,unknown>)=>['queued','running'].includes(String(r.status))).length;assert.equal(Number((await query("SELECT count(*)::int AS n FROM receipt_jobs WHERE company_id=$1 AND status='failed' AND last_error='Restored copy'",[restored.companyId])).rows[0].n),queuedJobs);
  for(const [table,count] of Object.entries(sourceCounts))assert.equal(Number((await query(`SELECT count(*)::int AS n FROM "${table}" WHERE company_id=$1`,[company])).rows[0].n),count);assert.deepEqual((await query('SELECT id,original FROM receipts WHERE company_id=$1 ORDER BY id',[company])).rows.map(r=>({id:r.id,digest:createHash('sha256').update(r.original as Buffer).digest('hex')})),sourceBytes);
  for(const revision of restored.revisions){const row=(await query('SELECT snapshot,sha256,created_at FROM report_revisions WHERE company_id=$1 AND id=$2',[restored.companyId,revision.revisionId])).rows[0];assert.equal(createHash('sha256').update(stableJson(row.snapshot)).digest('hex'),row.sha256);assert.equal(row.sha256,revision.restoredSha256);}
@@ -326,7 +1467,7 @@ test('reminder queue survives overdue backlog, approval queue and date filters s
 });
 
 test('migrated relational names match the generated Drizzle snapshot',async()=>{
- const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0009_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
+ const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0017_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
  for(const tableName of ['companies','csv_import_batches','report_comments','report_comment_history','report_due_reminders']){const table=snapshot.tables[`public.${tableName}`];assert.ok(table,`snapshot missing ${tableName}`);const expectedConstraints=[...Object.keys(table.foreignKeys),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...Object.keys(table.checkConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualConstraints=(await query<{name:string}>('SELECT conname AS name FROM pg_constraint WHERE conrelid=$1::regclass ORDER BY conname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualConstraints,expectedConstraints,`${tableName} constraints`);const expectedIndexes=[...Object.keys(table.indexes),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualIndexes=(await query<{name:string}>('SELECT indexname AS name FROM pg_indexes WHERE schemaname=current_schema() AND tablename=$1 ORDER BY indexname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualIndexes,expectedIndexes,`${tableName} indexes`);}
 });
 
@@ -351,14 +1492,400 @@ test('foreign company, role and object denials preserve tenant boundaries',async
  const batch=(await query('SELECT id FROM export_batches WHERE company_id=$1 ORDER BY version DESC LIMIT 1',[company])).rows[0];assert.ok(batch,'foreign batch denial fixture must include an export');assert.ok([403,404].includes((await exportGET(request(`/api/export?id=${batch.id}&format=csv`,'foreign'))).status));
 });
 
-test('three 9.9 MB receipts are backed up once each and restore under the size limit',async()=>{
+test('an unfinished line with no merchant does not need duplicate expense evidence',async context=>{
+ const id=await create();
+ await add(id,{merchant:'',amount:'19.00'});
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let duplicateReads=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',(sql:unknown,...args:unknown[])=>{
+    if(typeof sql==='string'&&sql.includes('SELECT source.id AS line_id'))duplicateReads++;
+    return Reflect.apply(read,undefined,[sql,...args]);
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ try {
+  const report=await view(id);
+  assert.ok(report.exceptions.some((e:{type:string})=>e.type==='missing_fields'));
+  assert.equal(duplicateReads,0);
+ } finally {connect.mock.restore();}
+});
+
+test('three 9.9 MB receipts are backed up once each and restore under the size limit',async context=>{
  const id=await create(),fixture=await readFile(new URL('fixtures/coffee.png',import.meta.url)),receiptIds:string[]=[];
  for(let i=0;i<3;i++){const viewNow=await add(id,{amount:`${i+1}.00`}),line=viewNow.lines.at(-1)!,source=await sharp(fixture).resize(321+i).jpeg({quality:80}).toBuffer(),large=Buffer.concat([source,Buffer.alloc(9_900_000-source.length)]);const receipt=await result(await uploadBytes(id,line.id,large,'image/jpeg',`large-${i}.jpg`),201);receiptIds.push(receipt.id);}
  const started=performance.now(),backupResponse=await backupGET(request('/api/recovery','admin')),backupBytes=Buffer.from(await backupResponse.arrayBuffer()),backup=JSON.parse(backupBytes.toString('utf8')) as {bytes:{id:string;base64:string}[];tables:{receipts:Record<string,unknown>[]};signature:string};assert.equal(backupResponse.status,200);for(const receiptId of receiptIds){const byteRows=backup.bytes.filter(r=>r.id===receiptId);assert.equal(byteRows.length,1);assert.equal(backup.tables.receipts.some(r=>r.id===receiptId&&'original_base64'in r),false);assert.equal(backupBytes.toString('utf8').split(byteRows[0].base64).length-1,1);}
  const backedUp=performance.now(),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));console.log(`Large receipt backup+restore: ${backupBytes.length} bytes, ${(performance.now()-started).toFixed(0)} ms total; backup ${(backedUp-started).toFixed(0)} ms`);
+
+ const editReport=await create(),numbers=Array.from({length:1400},()=>1e-260);
+ const edit=await add(editReport,{fixtureNumbers:numbers});
+ const editLine=edit.lines[0].id;
+ const {rows:[expanded]}=await query<{bytes:number}>(`SELECT octet_length("values"::text) AS bytes
+   FROM expense_line_edits WHERE line_id=$1`,[editLine]);
+ assert.ok(expanded.bytes>300*1024,'PostgreSQL expands the exponent-form values');
+ const cap=64*1024*1024;
+ let padding=Math.floor((cap-backupBytes.length-64*1024)*3/4);
+ for(let count=0;padding>0;count++){
+  const row=await add(editReport,{amount:`${count+1}.00`}),line=row.lines.at(-1)!;
+  const source=await sharp(fixture).resize(290+count).jpeg().toBuffer();
+  const size=Math.min(9_900_000,padding);
+  if(size<source.length)break;
+  await result(await uploadBytes(editReport,line.id,Buffer.concat([source,Buffer.alloc(size-source.length)]),'image/jpeg',`padding-${count}.jpg`),201);
+  padding-=size;
+ }
+ const nearCapResponse=await backupGET(request('/api/recovery','admin'));
+ if(nearCapResponse.status!==200)assert.fail(await nearCapResponse.text());
+ const nearCapBytes=Buffer.from(await nearCapResponse.arrayBuffer());
+ assert.ok(nearCapBytes.length<cap&&cap-nearCapBytes.length<128*1024);
+ const nearCap=JSON.parse(nearCapBytes.toString('utf8'));
+ const nearCapRestore=await result(await restorePOST(request('/api/recovery','admin',nearCap)));
+ const {rows:[restoredEdit]}=await query<{numbers:number[]}>(`SELECT "values"->'fixtureNumbers' AS numbers
+   FROM expense_line_edits WHERE company_id=$1 AND "values"?'fixtureNumbers'`,[nearCapRestore.companyId]);
+ assert.deepEqual(restoredEdit.numbers,numbers);
+
+ const revisionId=randomUUID();
+ await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,created_by,snapshot,sha256)
+   VALUES($1,$2,$3,1,$4,jsonb_build_object('fixture',repeat('f',$5::integer)),repeat('a',64))`,
+   [revisionId,company,id,people.owner.userId,30*1024*1024]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let oversizedRows=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async(sql:unknown,...args:unknown[])=>{
+    const result=await Reflect.apply(read,undefined,[sql,...args]);
+    if(typeof sql==='string'&&sql.includes('FROM "report_revisions"')&&sql.includes('ctid=$2::tid')){
+     assert.ok(result.rows[0]?.row===null,'PostgreSQL returns no oversized metadata payload');
+     oversizedRows++;
+    }
+    return result;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{mocked.mock.restore();release(error);});
+   return client;
+  });
+ });
+ try {
+  await result(await backupGET(request('/api/recovery','admin')),413);
+  assert.equal(oversizedRows,1);
+ } finally {
+  connect.mock.restore();
+ }
 });
 
-test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async()=>{
+test('the company receipt allowance includes retained originals and concurrent uploads', async context => {
+ const who = 'foreignAdmin';
+ const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).png().toBuffer();
+ const hash = createHash('sha256').update(bytes).digest('hex');
+ const fields = { categoryId: '', costCenterId: '', currency: 'CAD' };
+ const report = await create(who);
+ const retained = await add(report, fields, who);
+ const retainedLine = retained.lines[0].id;
+ await mutate({ action: 'remove_line', reportId: report, version: retained.report.version, lineId: retainedLine }, who);
+ const first = await add(report, fields, who);
+ const recipient='foreign';
+ const evidenceCategory=randomUUID();
+ await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Frozen evidence fixture')",[evidenceCategory,second]);
+ const evidenceReport=await create(recipient);
+ const evidenceDraft=await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'2.00'},recipient);
+ const evidenceLine=evidenceDraft.lines[0].id;
+ const evidenceBytes=await sharp({create:{width:5,height:7,channels:3,background:'steelblue'}}).png().toBuffer();
+ const evidence=await result(await uploadBytes(evidenceReport,evidenceLine,evidenceBytes,'image/png','frozen-receipt.png',recipient),201);
+ const readyToFreeze=await view(evidenceReport,recipient);
+ assert.deepEqual(readyToFreeze.exceptions.filter((flag:{severity:string})=>flag.severity==='block'),[]);
+ await mutate({action:'submit',reportId:evidenceReport,version:readyToFreeze.report.version},recipient);
+ let evidenceView=await view(evidenceReport,who);
+ await mutate({action:'start_review',reportId:evidenceReport,version:evidenceView.report.version,revision:1},who);
+ evidenceView=await view(evidenceReport,who);
+ await mutate({action:'decide',reportId:evidenceReport,version:evidenceView.report.version,revision:1,stage:'manager',decision:'changes_requested',reason:'Check fixture values.'},who);
+ await mutate({action:'revise',reportId:evidenceReport,version:(await view(evidenceReport,recipient)).report.version},recipient);
+ await mutate({action:'remove_line',reportId:evidenceReport,version:(await view(evidenceReport,recipient)).report.version,lineId:evidenceLine},recipient);
+ const revision=async ()=>(await query<{snapshot:{receipts:{id:string}[]};sha256:string}>(
+   'SELECT snapshot,sha256 FROM report_revisions WHERE company_id=$1 AND report_id=$2',[second,evidenceReport],
+ )).rows[0];
+ const frozen=await revision();
+ assert.ok(frozen.snapshot.receipts.some((receipt:{id:string})=>receipt.id===evidence.id));
+ const recipientReport=await create(recipient);
+ const recipientCurrency=(await view(recipientReport,recipient)).report.currency;
+ const recipientLine=(await add(recipientReport,{...fields,categoryId:evidenceCategory,currency:recipientCurrency,amount:'2.00'},recipient)).lines[0].id;
+ const line = first.lines[0].id;
+ const pdf = await PDFDocument.create();
+ pdf.addPage();
+ const pdfBytes = Buffer.from(await pdf.save());
+ const loadPdf = PDFDocument.load.bind(PDFDocument);
+ const bothDecoding = Promise.withResolvers<void>(), finishDecoding = Promise.withResolvers<void>();
+ let holdDecodes = false, held = 0;
+ const decode = context.mock.method(PDFDocument,'load',async (...args:Parameters<typeof PDFDocument.load>)=>{
+   if (holdDecodes && held < 2) {
+     if (++held === 2) bothDecoding.resolve();
+     await finishDecoding.promise;
+   }
+   return loadPdf(...args);
+ });
+ const uploadPdf = (id:string,lineId:string,uploader:string,headers:Record<string,string>={}) =>
+   uploadBytes(id,lineId,pdfBytes,'application/pdf','admission.pdf',uploader,headers);
+ const stale = await result(await uploadPdf(report,line,who,{'x-claim-version':String(first.report.version-1)}),409);
+ assert.equal(stale.error,'Report changed. Reload before saving.');
+ assert.equal(decode.mock.callCount(),0);
+ const usage = async () => (await query<{ receipts: number; bytes: number; jobs: number }>(`
+   SELECT count(*)::int AS receipts, coalesce(sum(octet_length(original)),0)::int AS bytes,
+          (SELECT count(*)::int FROM receipt_jobs WHERE company_id=$1) AS jobs
+   FROM receipts WHERE company_id=$1
+ `, [second])).rows[0];
+ const fixtureLimit = async (rows: { line: string; size: number }[], target: 'expense' | 'company' | 'member') => {
+  const ids = (await query<{id:string}>(`
+    WITH fixture AS MATERIALIZED (
+      SELECT line_id, size, $4::bytea || decode(repeat('00', size-octet_length($4::bytea)), 'hex') AS bytes
+      FROM unnest($2::uuid[], $3::int[]) AS rows(line_id, size)
+    )
+    INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+    SELECT gen_random_uuid(),$1,line_id,'quota-fixture.png','image/png',size,encode(sha256(bytes),'hex'),bytes,$5
+    FROM fixture RETURNING id
+  `, [second, rows.map(row=>row.line), rows.map(row=>row.size), bytes, people[who].userId])).rows.map(row=>row.id);
+  try {
+   const before = await usage();
+   assert.ok(before.receipts < 1_000);
+   const denied = await result(await uploadPdf(report,line,who),413);
+   assert.equal(denied.error, target === 'member'
+     ? 'You have reached your receipt storage limit.'
+     : `This ${target} has reached its receipt storage limit.`);
+   assert.deepEqual(await usage(),before);
+   assert.equal(decode.mock.callCount(),0);
+  } finally {
+   await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,ids]);
+  }
+ };
+ await fixtureLimit(Array.from({length:10},()=>({line,size:bytes.length})),'expense');
+ await fixtureLimit([10_000_000,10_000_000,9_999_999].map(size=>({line,size})),'expense');
+
+ const companyLines = [retainedLine];
+ for(let index=0;index<3;index++) {
+  const sibling = await add(await create(who),fields,who);
+  companyLines.push(sibling.lines[0].id);
+ }
+ await fixtureLimit(Array.from({length:5},(_,index)=>({line:companyLines[Math.floor(index/3)],size:10_000_000})),'member');
+ const companyRows: {line:string;size:number}[] = [];
+ let remaining = 100_000_000 - (await usage()).bytes;
+ while(remaining > 0) {
+  const size = Math.min(10_000_000,remaining);
+  companyRows.push({line:companyLines[Math.floor(companyRows.length/3)],size});
+  remaining-=size;
+ }
+ await fixtureLimit(companyRows,'company');
+
+ const memberFixture = await query<{id:string}>(`
+   INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'member-quota.png','image/png',$3,$4,$5,$6
+   FROM generate_series(1,500-(SELECT count(*)::int FROM receipts WHERE company_id=$1 AND uploaded_by=$6))
+   RETURNING id
+ `, [second,evidenceLine,bytes.length,hash,bytes,people[recipient].userId]);
+ try {
+   const denied = await result(await uploadPdf(recipientReport,recipientLine,recipient),413);
+   assert.equal(denied.error,'You have reached your receipt storage limit.');
+   assert.equal(decode.mock.callCount(),0);
+   // The previously submitted original still counts, and a different member can attach a receipt.
+   assert.deepEqual(await revision(),frozen);
+   const {rows:[quota]}=await query<{count:number}>(
+     'SELECT count(*)::int AS count FROM receipts WHERE company_id=$1 AND uploaded_by=$2',[second,people[recipient].userId]);
+   assert.equal(quota.count,500);
+   await result(await uploadBytes(report,line,bytes,'image/png','other-member.png',who),201);
+ } finally {
+   await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,memberFixture.rows.map(row=>row.id)]);
+ }
+
+ await query(`
+   INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'retained.png','image/png',$3,$4,$5,
+     ($6::text[])[1 + (i % 3)]
+   FROM generate_series(1, 999 - (SELECT count(*)::int FROM receipts WHERE company_id=$1)) i
+ `, [second, retainedLine, bytes.length, hash, bytes, [who,recipient,'foreignQuota'].map(key=>people[key].userId)]);
+ const before = await usage();
+ assert.equal(before.receipts, 999);
+ const uploaderCounts = (await query<{count:number}>(
+  'SELECT count(*)::int AS count FROM receipts WHERE company_id=$1 AND uploaded_by=ANY($2::text[]) GROUP BY uploaded_by',
+  [second,[people[who].userId,people[recipient].userId]],
+ )).rows;
+ assert.equal(uploaderCounts.length,2);
+ assert.ok(uploaderCounts.every(({count})=>count<499));
+ const recipientRaceReport=await create(recipient);
+ const recipientRaceLine=(await add(recipientRaceReport,{...fields,currency:recipientCurrency},recipient)).lines[0].id;
+ // Both requests pass preflight while there is room for only one original.
+ holdDecodes = true;
+ const pending = [uploadPdf(report,line,who),uploadPdf(recipientRaceReport,recipientRaceLine,recipient)];
+ try {
+  await Promise.race([bothDecoding.promise,...pending.map(async response=>
+    assert.fail(`Upload returned ${(await response).status} before both decodes started`))]);
+  const busy = await result(await uploadPdf(recipientReport,recipientLine,recipient),503);
+  assert.equal(busy.error,'Receipt processing is busy. Try again shortly.');
+  assert.equal(decode.mock.callCount(),2);
+  assert.deepEqual(await usage(),before);
+ } finally {
+  finishDecoding.resolve();
+  await Promise.allSettled(pending);
+ }
+ const uploads = await Promise.all(pending);
+ assert.deepEqual(uploads.map(response => response.status).sort(), [201, 413]);
+ const blockedUpload = uploads.find(response=>response.status===413)!;
+ assert.equal((await blockedUpload.json()).error,'This company has reached its receipt storage limit.');
+ const full = { receipts: 1000, bytes: before.bytes + pdfBytes.length, jobs: before.jobs + 1 };
+ assert.deepEqual(await usage(), full);
+ await result(await uploadBytes(report, first.lines[0].id, bytes, 'image/png', 'next.png', who), 413);
+ assert.deepEqual(await usage(), full);
+ await result(await uploadPdf(recipientReport,recipientLine,recipient),413);
+ assert.equal(decode.mock.callCount(),2);
+ const reclaimedAction={action:'reclaimDraftReceipts',confirm:true};
+ assert.equal((await settingsPOST(request('/api/settings',recipient,reclaimedAction))).status,403);
+ assert.equal((await settingsPOST(request('/api/settings',who,{action:'reclaimDraftReceipts'}))).status,400);
+ const otherCompanyReceipts=async ()=>(await query('SELECT count(*)::int AS count FROM receipts WHERE company_id=$1',[company])).rows[0].count;
+ const otherBefore=await otherCompanyReceipts();
+ const removed=(await result(await settingsPOST(request('/api/settings',who,reclaimedAction)))).reclaimed;
+ assert.ok(removed.receipts>0&&removed.bytes>0);
+ assert.equal((await usage()).receipts,full.receipts-removed.receipts);
+ assert.equal(await otherCompanyReceipts(),otherBefore);
+ assert.deepEqual(await revision(),frozen);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[second,evidence.id])).rows[0].original,evidenceBytes);
+ assert.equal((await query('SELECT id FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[second,evidence.id])).rowCount,1);
+ assert.equal((await query("SELECT count(*)::int AS count FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.reclaimed'",[second,people[who].userId])).rows[0].count,removed.receipts);
+ assert.deepEqual((await result(await settingsPOST(request('/api/settings',who,reclaimedAction)))).reclaimed,{receipts:0,bytes:0});
+ const separateBytes=await sharp({create:{width:4,height:4,channels:3,background:'beige'}}).png().toBuffer();
+ const separateReceipt=await result(await uploadBytes(recipientReport,recipientLine,separateBytes,'image/png','recovered.png',recipient),201);
+ const readyRecipient=await view(recipientReport,recipient);
+ assert.deepEqual(readyRecipient.exceptions.filter((flag:{severity:string})=>flag.severity==='block').map((flag:{message:string})=>flag.message),[]);
+ await mutate({action:'submit',reportId:recipientReport,version:readyRecipient.report.version},recipient);
+ await mutate({action:'withdraw',reportId:recipientReport,version:(await view(recipientReport,recipient)).report.version},recipient);
+ const sameLineDuplicate=await result(await uploadBytes(recipientReport,recipientLine,separateBytes,'image/png','same-line-duplicate.png',recipient),201);
+ const recipientRevision=(await query<{snapshot:{receipts:{id:string}[]}}>(
+   'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=1',[second,recipientReport],
+ )).rows[0];
+ assert.deepEqual(recipientRevision.snapshot.receipts.map(receipt=>receipt.id),[separateReceipt.id]);
+
+ const draft=(await add(evidenceReport,{...fields,categoryId:evidenceCategory,amount:'4.00'},recipient));
+ const occupiedLine=draft.lines[0].id;
+ const provenanceBytes=await sharp({create:{width:4,height:5,channels:3,background:'tomato'}}).png().toBuffer();
+ const provenance=await result(await uploadBytes(evidenceReport,occupiedLine,provenanceBytes,'image/png','amount-evidence.png',recipient),201);
+ await query(`INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values,source,receipt_id,field,confidence,state)
+   VALUES($1,$2,$3,$4,$5::jsonb,'ocr',$6,'amount',95,'ok')`,
+   [randomUUID(),second,occupiedLine,people[recipient].userId,JSON.stringify({value:'4.00'}),provenance.id]);
+ const activeReport=await create(who);
+ const activeLine=(await add(activeReport,{...fields,categoryId:evidenceCategory},who)).lines[0].id;
+ const duplicateBytes=await sharp({create:{width:3,height:3,channels:3,background:'royalblue'}}).png().toBuffer();
+ const duplicate=await result(await uploadBytes(evidenceReport,occupiedLine,duplicateBytes,'image/png','inactive-duplicate.png',recipient),201);
+ await result(await uploadBytes(activeReport,activeLine,duplicateBytes,'image/png','active-duplicate.png',who),201);
+ const unusedBytes=await sharp({create:{width:3,height:3,channels:3,background:'indigo'}}).png().toBuffer();
+ const unusedReceipts=await query<{id:string}>(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'unused-draft.png','image/png',octet_length(bytes),encode(sha256(bytes),'hex'),bytes,$4
+   FROM generate_series(1,1000-(SELECT count(*)::int FROM receipts WHERE company_id=$1)) i
+   CROSS JOIN LATERAL (SELECT $3::bytea || int4send(i) AS bytes) fixture
+   RETURNING id`,
+   [second,occupiedLine,unusedBytes,people[recipient].userId]);
+ const releaseInactive={...reclaimedAction,reportId:evidenceReport};
+ const beforeInactive=(await usage()).receipts;
+ assert.equal(beforeInactive,1000);
+ assert.equal((await settingsPOST(request('/api/settings',who,releaseInactive))).status,404);
+ await result(await settingsPOST(request('/api/settings',who,{action:'member',id:people[recipient].id,role:'finance',active:false,version:1})));
+ const listed=await result(await settingsGET(request('/api/settings',who)));
+ assert.ok(listed.inactiveDrafts.some((item:{id:string})=>item.id===evidenceReport));
+ assert.ok(!listed.inactiveDrafts.some((item:{id:string})=>item.id===recipientReport));
+ await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','before-inactive-reclaim.png',who),413);
+ const released=(await result(await settingsPOST(request('/api/settings',who,releaseInactive)))).reclaimed;
+ assert.ok(released.receipts>0);
+ assert.ok(unusedReceipts.rows.length>0);
+ assert.equal((await query('SELECT id FROM receipts WHERE id=ANY($1::uuid[])',[unusedReceipts.rows.map(row=>row.id)])).rowCount,0);
+ const sameLineCleanup=await settingsPOST(request('/api/settings',who,{...reclaimedAction,reportId:recipientReport}));
+ assert.deepEqual((await result(sameLineCleanup)).reclaimed,{receipts:0,bytes:0});
+ assert.equal((await query('SELECT id FROM receipts WHERE id=$1',[sameLineDuplicate.id])).rowCount,1);
+ await result(await settingsPOST(request('/api/settings',who,{action:'member',id:people[recipient].id,role:'finance',active:true,version:2})));
+ const afterCleanup=await view(recipientReport,recipient);
+ assert.ok(afterCleanup.exceptions.some((flag:{type:string})=>flag.type==='identical_receipt'));
+ const sameLineDenied=await mutate({action:'submit',reportId:recipientReport,version:afterCleanup.report.version},recipient,409);
+ assert.match(sameLineDenied.error,/blocking review flags/);
+ assert.equal((await usage()).receipts,beforeInactive-released.receipts);
+ assert.deepEqual(await revision(),frozen);
+ assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[second,[evidence.id,separateReceipt.id]])).rowCount,2);
+ assert.deepEqual((await query('SELECT original FROM receipts WHERE company_id=$1 AND id=$2',[second,provenance.id])).rows[0].original,provenanceBytes);
+ assert.equal((await query('SELECT id FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[second,provenance.id])).rowCount,1);
+ assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1 AND id=$2',[second,duplicate.id])).rowCount,1);
+ const active=await view(activeReport,who);
+ assert.deepEqual(active.exceptions.filter((exception:{severity:string})=>exception.severity==='block')
+   .map((exception:{type:string})=>exception.type),['identical_receipt']);
+ const reviewer=randomUUID();
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",[reviewer,second,people.manager.userId]);
+ try {
+   const denied=await mutate({action:'submit',reportId:activeReport,version:active.report.version},who,409);
+   assert.match(denied.error,/blocking review flags/);
+ } finally {
+   await query('DELETE FROM memberships WHERE company_id=$1 AND id=$2',[second,reviewer]);
+ }
+ assert.equal((await query("SELECT count(*)::int AS count FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.reclaimed'",[second,people[who].userId])).rows[0].count,removed.receipts+released.receipts);
+ await result(await uploadBytes(report,first.lines[0].id,bytes,'image/png','after-inactive-reclaim.png',who),201);
+});
+
+test('an operator can increase receipt capacity without removing frozen evidence',async()=>{
+ const tenant=randomUUID(),employee=randomUUID(),administrator=randomUUID(),expenseCategory=randomUUID();
+ people.quotaOwner={...people.owner,company:tenant,id:employee};
+ await query("INSERT INTO companies(id,name,currency) VALUES($1,'Frozen quota fixture','EUR')",[tenant]);
+ await query('INSERT INTO company_policy(company_id,receipt_threshold_minor) VALUES($1,1000)',[tenant]);
+ await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Frozen fixture')",[expenseCategory,tenant]);
+ await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'employee'),($4,$2,$5,'admin')",
+  [employee,tenant,people.owner.userId,administrator,people.admin.userId]);
+ const who='quotaOwner';
+ const original=await sharp({create:{width:2,height:2,channels:3,background:'darkgreen'}}).png().toBuffer();
+ const historical=await create(who);
+ const fields={amount:'2.00',categoryId:expenseCategory,costCenterId:'',currency:'EUR'};
+ const originalLine=(await add(historical,fields,who)).lines[0].id;
+ const receipt=await result(await uploadBytes(historical,originalLine,original,'image/png','historical.png',who),201);
+ await mutate({action:'submit',reportId:historical,version:(await view(historical,who)).report.version},who);
+ // Seed a full history from the operator's previous allocation without issuing 499 upload requests.
+ const extras=(await query<{id:string}>(`
+   INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+   SELECT gen_random_uuid(),$1,$2,'previous.png','image/png',$3,$4,$5,$6 FROM generate_series(1,499)
+   RETURNING id
+ `,[tenant,originalLine,original.length,receipt.sha256,original,people.owner.userId])).rows;
+ const revision=async ()=>(await query<{snapshot:{receipts:{id:string}[]};sha256:string}>(
+  'SELECT snapshot,sha256 FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision DESC LIMIT 1',[tenant,historical],
+ )).rows[0];
+ const {snapshot}=await revision();
+ snapshot.receipts.push(...extras);
+ await query(`
+   INSERT INTO report_revisions(id,company_id,report_id,revision,snapshot,sha256,created_by,supersedes_id)
+   SELECT gen_random_uuid(),company_id,report_id,revision+1,$3,$4,created_by,id
+   FROM report_revisions WHERE company_id=$1 AND report_id=$2 AND revision=1
+ `,[tenant,historical,JSON.stringify(snapshot),createHash('sha256').update(stableJson(snapshot)).digest('hex')]);
+ const frozen=await revision();
+ assert.equal(frozen.snapshot.receipts.length,500);
+ const draft=await create(who);
+ const draftLine=(await add(draft,fields,who)).lines[0].id;
+ const setting='CLAIM_RECEIPT_CAPACITY_MULTIPLIER',prior=process.env[setting];
+ try {
+  delete process.env[setting];
+  const denied=await result(await uploadBytes(draft,draftLine,original,'image/png','quota-full.png',who),413);
+  assert.equal(denied.error,'You have reached your receipt storage limit.');
+  process.env[setting]='2';
+  await result(await uploadBytes(draft,draftLine,original,'image/png','expanded.png',who),201);
+  assert.deepEqual(await revision(),frozen);
+  assert.deepEqual((await query('SELECT original FROM receipts WHERE id=$1',[receipt.id])).rows[0].original,original);
+  const padded=Buffer.alloc(8*1024*1024);
+  const oversized=(await query<{id:string}>(`INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+    SELECT gen_random_uuid(),$1,$2,'oversized-fixture.png','image/png',$3,$4,$5,$6 FROM generate_series(1,7) RETURNING id`,
+    [tenant,draftLine,padded.length,createHash('sha256').update(padded).digest('hex'),padded,people[who].userId])).rows;
+  try {
+    const rejected=await result(await backupGET(request('/api/recovery','admin',undefined,{'x-claim-company':tenant})),413);
+    assert.match(rejected.error,/managed database backup service/);
+  } finally {
+    await query('DELETE FROM receipts WHERE company_id=$1 AND id=ANY($2::uuid[])',[tenant,oversized.map(row=>row.id)]);
+  }
+ }finally{
+  if(prior===undefined)delete process.env[setting];
+  else process.env[setting]=prior;
+ }
+});
+
+test('reusable synthetic 200-person seed keeps real report workflows, totals, backup and tenant isolation bounded',async context=>{
  const configuredDatabase=process.env.DATABASE_URL;try{process.env.DATABASE_URL='postgresql://example.invalid/not_safe';await assert.rejects(seedSyntheticCompany(),/Refusing synthetic seed/);}finally{if(configuredDatabase===undefined)delete process.env.DATABASE_URL;else process.env.DATABASE_URL=configuredDatabase;}const synthetic=await seedSyntheticCompany(),scaleCompany=synthetic.company,reportIds=synthetic.reportIds,scaleAdmin=synthetic.actors[0],scaleManager=synthetic.actors[1],scaleFinance=synthetic.actors[9];await query('INSERT INTO report_comments(id,company_id,report_id,author_id,body) VALUES($1,$2,$3,$4,$5)',[randomUUID(),scaleCompany,reportIds[1],scaleManager.id,'Synthetic manager review comment.']);
  for(const [key,actor] of [['syntheticAdmin',scaleAdmin],['syntheticManager',scaleManager],['syntheticFinance',scaleFinance],['syntheticFinancePeer',synthetic.actors[10]]] as const)people[key]={id:actor.id,userId:actor.userId,cookie:actor.cookie,company:scaleCompany};
  assert.equal(Number((await query('SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND active',[scaleCompany])).rows[0].n),200);assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND active AND role='finance'",[scaleCompany])).rows[0].n),2);assert.equal(Number((await query("SELECT count(*)::int AS n FROM memberships WHERE company_id=$1 AND active AND role='manager'",[scaleCompany])).rows[0].n),8);assert.equal(Number((await query('SELECT count(*)::int AS n FROM teams WHERE company_id=$1 AND active',[scaleCompany])).rows[0].n),8);
@@ -370,5 +1897,213 @@ test('reusable synthetic 200-person seed keeps real report workflows, totals, ba
  const [managerQueue,financeQueue]=await Promise.all([GET(request('/api/claims?page=0&size=100&queue=mine','syntheticManager',undefined,{'x-claim-company':scaleCompany})),GET(request('/api/claims?page=0&size=100&queue=mine','syntheticFinance',undefined,{'x-claim-company':scaleCompany}))]);const managerBody=await result(managerQueue),financeBody=await result(financeQueue);assert.ok(managerBody.reports.length>0);assert.ok(financeBody.reports.length>0);assert.ok(managerBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));assert.ok(financeBody.reports.every((r:{id:string})=>reportIds.includes(r.id)));
  const totalsBody=await result(await GET(request('/api/claims?page=0&size=100','syntheticAdmin',undefined,{'x-claim-company':scaleCompany}))),actualTotals=(await query<{state:string;total_minor:string}>('SELECT r.state,COALESCE(sum(l.company_minor),0)::text AS total_minor FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 GROUP BY r.state ORDER BY r.state',[scaleCompany])).rows;for(const expected of actualTotals)assert.equal(totalsBody.statusTotals.find((entry:{state:string})=>entry.state===expected.state)?.total_minor,expected.total_minor,`status total for ${expected.state}`);
  const adminPrivate=await result(await GET(request('/api/claims?page=0&size=100&q=SECOND-COMPANY-PRIVATE-MARKER','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})));assert.equal(adminPrivate.count,0);const foreignStatus=(await GET(request('/api/claims?page=0','foreignAdmin',undefined,{'x-claim-company':scaleCompany}))).status;assert.equal(foreignStatus,403);
- const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
+ const smallPng=await sharp({create:{width:4,height:4,channels:3,background:'white'}}).png().toBuffer();
+ const originals=Array.from({length:2400},(_,index)=>Buffer.concat([smallPng,Buffer.from(String(index))]));
+ const hashes=originals.map(original=>createHash('sha256').update(original).digest('hex'));
+ await query(`WITH sample_lines AS (
+   SELECT receipt.line_id,receipt.uploaded_by,row_number() OVER (ORDER BY receipt.id) AS ordinal,
+     count(*) OVER () AS size
+   FROM receipts receipt JOIN expense_lines line ON line.company_id=receipt.company_id AND line.id=receipt.line_id
+   WHERE receipt.company_id=$1 AND line.report_id<>$4
+ )
+ INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by)
+ SELECT gen_random_uuid(),$1,line.line_id,'small-fixture-'||fixture.ordinal||'.png','image/png',
+   octet_length(fixture.original),fixture.sha256,fixture.original,line.uploaded_by
+ FROM unnest($2::bytea[],$3::text[]) WITH ORDINALITY AS fixture(original,sha256,ordinal)
+ JOIN sample_lines line ON line.ordinal=1+(fixture.ordinal-1)%line.size`,
+ [scaleCompany,originals,hashes,reportIds[0]]);
+ const {rows:[staleLine]}=await query<{id:string}>('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 LIMIT 1',
+   [scaleCompany,reportIds[0]]);
+ const staleDecision=randomUUID();
+ await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
+   VALUES($1,$2,$3,'missing_receipt',$4,'Fictional superseded evidence',$5)`,
+ [staleDecision,scaleCompany,staleLine.id,'0'.repeat(64),scaleAdmin.id]);
+ const {rows:[sourceLine]}=await query(`SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2
+   AND removed_at IS NULL AND normalized_merchant<>'' AND expense_date IS NOT NULL AND company_minor IS NOT NULL ORDER BY id LIMIT 1`,[scaleCompany,reportIds[0]]);
+ assert.ok(sourceLine);
+ await query(`INSERT INTO expense_lines (id,company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,
+    original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,entered_by)
+   SELECT gen_random_uuid(),company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,
+    original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,entered_by
+   FROM expense_lines CROSS JOIN generate_series(1,140) WHERE id=$1`,[sourceLine.id]);
+ const {rows:matchIds}=await query(`SELECT l.id FROM expense_lines l JOIN expense_reports r ON r.company_id=l.company_id AND r.id=l.report_id
+   WHERE l.company_id=$1 AND l.id<>$2 AND l.normalized_merchant=$3 AND l.expense_date=$4 AND l.company_minor=$5
+     AND r.owner_id=(SELECT owner_id FROM expense_reports WHERE company_id=$1 AND id=$6) AND l.removed_at IS NULL ORDER BY l.id`,
+   [scaleCompany,sourceLine.id,sourceLine.normalized_merchant,sourceLine.expense_date,sourceLine.company_minor,reportIds[0]]);
+ assert.ok(matchIds.length>128);
+ const {rows:receiptEvidence}=await query('SELECT id,sha256 FROM receipts WHERE company_id=$1 AND line_id=$2 ORDER BY created_at',[scaleCompany,sourceLine.id]);
+ const {rows:[policy]}=await query('SELECT receipt_threshold_minor,version FROM company_policy WHERE company_id=$1',[scaleCompany]);
+ const decisionId=randomUUID(),reason='Fictional finance confirmation for a repeated expense';
+ const evidence=createHash('sha256').update(JSON.stringify({
+   line:sourceLine,receipts:receiptEvidence.map(row=>[row.id,row.sha256]),policy,details:matchIds,
+ })).digest('hex');
+ await query(`INSERT INTO expense_exception_decisions(id,company_id,line_id,type,evidence,reason,actor_id)
+   VALUES($1,$2,$3,'possible_duplicate',$4,$5,$6)`,[decisionId,scaleCompany,sourceLine.id,evidence,reason,scaleAdmin.id]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let metadataFetches=0,statements=0;
+ const byteFetches:number[]=[];
+ const evidencePageSizes:number[]=[];
+ const restoreEvidenceReports:string[]=[];
+ let restoring=false;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const query=client.query.bind(client);
+   const release=client.release.bind(client);
+   const delayed=context.mock.method(client,'query',async(text:unknown,...args:unknown[])=>{
+    if(restoring){
+     if(typeof text==='string'&&text.startsWith('SELECT * FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NULL')){
+      restoreEvidenceReports.push((args[0] as string[])[1]);
+     }
+     return Reflect.apply(query,undefined,[text,...args]);
+    }
+    if(typeof text==='string'&&text.endsWith('FROM backup_rows'))metadataFetches++;
+    statements++;
+    await delay(12);
+    const result=await Reflect.apply(query,undefined,[text,...args]);
+    if(typeof text==='string'&&text.endsWith('FROM claim_related_evidence'))evidencePageSizes.push(result.rows.length);
+    if(typeof text==='string'&&text.startsWith('SELECT id,original FROM receipts')){
+     byteFetches.push(result.rows.reduce((sum:number,row:{original:Buffer})=>sum+row.original.length,0));
+    }
+    return result;
+   });
+   context.mock.method(client,'release',(error?:Error|boolean)=>{
+    delayed.mock.restore();
+    release(error);
+   });
+   return client;
+  });
+ });
+ const backupStarted=performance.now(),backupResponse=await backupGET(request('/api/recovery','syntheticAdmin',undefined,{'x-claim-company':scaleCompany})),backupBytes=Buffer.from(await backupResponse.arrayBuffer());
+ assert.ok(metadataFetches>0&&metadataFetches<300,`expected bounded metadata fetches, saw ${metadataFetches}`);
+ assert.ok(statements<600,`expected bounded backup statements, saw ${statements}`);
+ assert.ok(byteFetches.length>1&&byteFetches.length<60);
+ assert.ok(byteFetches.every(bytes=>bytes<=10_000_000));
+ assert.ok(evidencePageSizes.includes(128)&&evidencePageSizes.every(size=>size<=128));
+ assert.ok(!JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(staleDecision));
+ assert.ok(JSON.parse(backupBytes.toString('utf8')).currentDecisionIds.includes(decisionId));
+ assert.equal(backupResponse.status,200);assert.ok(backupBytes.length<64*1024*1024,`synthetic company backup was ${backupBytes.length} bytes`);const backupMs=performance.now()-backupStarted;assert.ok(backupMs<30000,`synthetic backup took ${backupMs.toFixed(1)} ms`);
+ restoring=true;
+ const backup=JSON.parse(backupBytes.toString('utf8')),restoreStarted=performance.now(),restored=await result(await restorePOST(request('/api/recovery','syntheticAdmin',backup,{'x-claim-company':scaleCompany}))),restoreMs=performance.now()-restoreStarted;
+ connect.mock.restore();
+ assert.ok(restored.companyId);assert.equal(Number((await query('SELECT count(*)::int AS n FROM expense_reports WHERE company_id=$1',[restored.companyId])).rows[0].n),200);assert.equal(Number((await query('SELECT count(*)::int AS n FROM receipts WHERE company_id=$1',[restored.companyId])).rows[0].n),2600);assert.equal(Number((await query('SELECT count(*)::int AS n FROM report_comments WHERE company_id=$1',[restored.companyId])).rows[0].n),1);
+ const {rows:[restoredDecision]}=await query<{report_id:string}>(`SELECT line.report_id FROM expense_exception_decisions decision
+   JOIN expense_lines line ON line.company_id=decision.company_id AND line.id=decision.line_id
+   WHERE decision.company_id=$1 AND decision.reason=$2`,[restored.companyId,reason]);
+ assert.deepEqual(restoreEvidenceReports,[restoredDecision.report_id]);
+ const restoredView=await result(await GET(request('/api/claims?id='+restoredDecision.report_id,'syntheticAdmin',undefined,{'x-claim-company':restored.companyId})));
+ assert.ok(restoredView.exceptions.some((entry:{type:string;decision?:{reason:string}})=>entry.type==='possible_duplicate'&&entry.decision?.reason===reason));
+ console.log(`Synthetic 200-person company: ${reportIds.length} reports; backup ${backupBytes.length} bytes in ${backupMs.toFixed(1)} ms; restore ${restoreMs.toFixed(1)} ms.`);
+});
+
+test('report comment pages preserve order, tombstones and report access',async()=>{
+ const id=await create(),other=await create('peer');
+ // Include equal timestamps and sub-millisecond differences across a page boundary.
+ const {rows:fixtures}=await query<{id:string}>(`
+  INSERT INTO report_comments(id,company_id,report_id,author_id,body,created_at,removed_at)
+  SELECT (lpad(n::text,8,'0') || '-0000-4000-8000-' || right(replace($2::uuid::text,'-',''),12))::uuid,
+    $1,$2,$3,'Synthetic note '||n,
+    '2026-12-01T00:00:00.000001Z'::timestamptz+(CASE WHEN n=1 THEN interval '1 microsecond' ELSE interval '0' END),
+    CASE WHEN n=2 THEN now() END
+  FROM generate_series(1,52) AS fixture(n)
+  RETURNING id`,
+  [company,id,people.owner.id]);
+ const ids=fixtures.map(({id})=>id).sort();
+ const first=await view(id);
+ assert.deepEqual(first.comments.map((item:{id:string})=>item.id),[...ids.slice(3),ids[0]]);
+ assert.equal(first.olderCommentsBefore,ids[3]);
+ const olderPath='/api/claims?'+new URLSearchParams({id,commentsBefore:first.olderCommentsBefore});
+ const older=await result(await GET(request(olderPath)));
+ assert.deepEqual(older.comments.map((item:{id:string})=>item.id),ids.slice(1,3));
+ assert.equal(older.comments[0].body,null);
+ assert.ok(older.comments[0].removed_at);
+ assert.equal(older.olderCommentsBefore,null);
+ assert.equal((await GET(request(olderPath,'peer'))).status,404);
+ const otherPath='/api/claims?'+new URLSearchParams({id:other,commentsBefore:first.olderCommentsBefore});
+ assert.deepEqual((await result(await GET(request(otherPath,'peer')))).comments,[]);
+});
+
+test('report comment and edit limits preserve stored rows and allow audited removal',async()=>{
+ const id=await create();
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body,removed_at)
+  SELECT gen_random_uuid(),$1,$2,$3,'Stored synthetic comment',CASE WHEN n=1 THEN now() END
+  FROM generate_series(1,499) AS fixture(n)`,[company,id,people.owner.id]);
+ const before=await view(id);
+ const responses=await Promise.all(['First new note','Second new note'].map(body=>
+  POST(request('/api/claims','owner',{action:'comment',reportId:id,body}))));
+ assert.deepEqual(responses.map(response=>response.status).sort(),[201,409]);
+ const {commentId}=await responses.find(response=>response.status===201)!.json();
+ assert.match((await responses.find(response=>response.status===409)!.json()).error,/comment limit/);
+ assert.equal((await view(id)).report.version,before.report.version);
+
+ const commentRows=async()=>(await query(
+  'SELECT id,body,removed_at FROM report_comments WHERE company_id=$1 AND report_id=$2 ORDER BY id',[company,id])).rows;
+ const existing=await commentRows();
+ assert.equal(existing.length,500);
+ assert.equal(existing.filter(row=>row.body==='Stored synthetic comment').length,499);
+ assert.equal(existing.filter(row=>row.removed_at!==null).length,1);
+ await query(`INSERT INTO report_comment_history(id,company_id,report_id,comment_id,actor_id,action,body)
+  SELECT gen_random_uuid(),$1,$2,$3,$4,'edited','Synthetic prior edit'
+  FROM generate_series(1,999)`,[company,id,commentId,people.owner.id]);
+ await mutate({action:'edit_comment',reportId:id,commentId,version:before.report.version,body:'Final permitted edit'});
+ const atLimit=await commentRows(),version=(await view(id)).report.version;
+ const edit={action:'edit_comment',reportId:id,commentId,version,body:'Edit beyond the report limit'};
+ assert.match((await mutate(edit,'owner',409)).error,/history limit/);
+ assert.deepEqual(await commentRows(),atLimit);
+ assert.equal((await view(id)).report.version,version);
+ const history=async()=>(await query<{action:string;n:number}>(`
+  SELECT action,count(*)::int AS n FROM report_comment_history WHERE company_id=$1 AND report_id=$2
+  GROUP BY action ORDER BY action`,[company,id])).rows;
+ assert.deepEqual(await history(),[{action:'edited',n:1000}]);
+ await mutate({action:'remove_comment',reportId:id,commentId,version});
+ const tombstone=(await view(id)).comments.find((item:{id:string})=>item.id===commentId);
+ assert.equal(tombstone.body,null);
+ assert.ok(tombstone.removed_at);
+ assert.equal(tombstone.edited,true);
+ assert.deepEqual(await history(),[{action:'edited',n:1000},{action:'removed',n:1}]);
+ assert.match((await mutate({action:'comment',reportId:id,body:'A removed comment still uses capacity'},'owner',409)).error,/comment limit/);
+});
+
+test('report submission and correction freeze revisions without querying the comment thread',async context=>{
+ const id=await create();
+ const draft=await add(id,{amount:'4.00'});
+ await query(`INSERT INTO report_comments(id,company_id,report_id,author_id,body)
+  SELECT gen_random_uuid(),$1,$2,$3,'Synthetic submission thread'
+  FROM generate_series(1,51)`,[company,id,people.owner.id]);
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ const observed:string[]=[];
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length)return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const realQuery=client.query.bind(client);
+   const capture=context.mock.method(client,'query',(sql:unknown,...values:unknown[])=>{
+    if(typeof sql==='string'&&/\breport_comments\b|\breport_comment_history\b/i.test(sql))observed.push(sql);
+    return Reflect.apply(realQuery,undefined,[sql,...values]);
+   });
+   const release=client.release.bind(client);
+   client.release=(error?:Error|boolean)=>{capture.mock.restore();release(error);};
+   return client;
+  });
+ });
+ try {
+  const submitted=await mutate({action:'submit',reportId:id,version:draft.report.version});
+  assert.equal(submitted.state,'submitted');
+  // Use mutation responses and stored report versions so reads here do not load comments.
+  const version=async()=>(await query('SELECT version FROM expense_reports WHERE id=$1',[id])).rows[0].version;
+  await mutate({action:'start_review',reportId:id,version:await version(),revision:submitted.revision},'manager');
+  await mutate({action:'decide',reportId:id,version:await version(),revision:submitted.revision,stage:'manager',decision:'approved'},'manager');
+  await mutate({action:'decide',reportId:id,version:await version(),revision:submitted.revision,stage:'finance',decision:'approved'},'finance');
+  const corrected=await mutate({action:'correct',reportId:id,version:await version()},'finance');
+  assert.equal(corrected.state,'draft');
+  const {rows:frozen}=await query<{snapshot:{lines:{id:string}[]}}>(
+   'SELECT snapshot FROM report_revisions WHERE company_id=$1 AND report_id=$2 ORDER BY revision',[company,id]);
+  assert.equal(frozen.length,2);
+  for(const {snapshot} of frozen){
+   assert.equal(snapshot.lines[0].id,draft.lines[0].id);
+   assert.equal(Object.hasOwn(snapshot,'comments'),false);
+  }
+  assert.deepEqual(observed,[]);
+ } finally {
+  connect.mock.restore();
+ }
 });

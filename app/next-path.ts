@@ -4,7 +4,8 @@ export function safeNextPath(value: string | null | undefined): string | null {
 
   try {
     const url = new URL(value, 'https://claim.invalid');
-    return url.origin === 'https://claim.invalid' ? `${url.pathname}${url.search}${url.hash}` : null;
+    if (url.origin !== 'https://claim.invalid' || !url.pathname.startsWith('/') || url.pathname.startsWith('//')) return null;
+    return `${url.pathname}${url.search}${url.hash}`;
   } catch {
     return null;
   }

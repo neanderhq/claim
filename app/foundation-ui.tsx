@@ -7,11 +7,11 @@ import { Button } from '../components/ui/button';
 import { Input as SharedInput } from '../components/ui/input';
 import { Alert, AlertDescription } from '../components/ui/alert';
 import { Card } from '../components/ui/card';
-type Company = { company_id:string; name:string; currency:string; role:string };
+type Company = { id:string; company_id:string; name:string; currency:string; role:string };
 type Person = { id:string; name:string; email:string; role:string; active:boolean; version:number };
 type Named = { id:string; name:string; active:boolean; threshold_minor?:string|null };
 type Invitation = { id:string; email:string; role:string; expires_at:string; accepted_at:string|null; revoked_at:string|null };
-type Settings = { deliveries?:{id:string;status:string;attempts:number;last_error:string|null;retryable:boolean}[]; role:string; company:{ id:string; name:string; currency:string; version:number; receipt_threshold_minor:string }; people?:Person[]; teams?:Named[]; categories?:Named[]; costCenters?:Named[]; assignments?:{ team_id:string; member_id:string; manager:boolean }[]; invitations?:Invitation[]; emailDelivery?:{ configured:boolean; pending:string; retrying:string } };
+type Settings = { deliveries?:{id:string;status:string;attempts:number;last_error:string|null;retryable:boolean}[]; role:string; company:{ id:string; name:string; currency:string; version:number; receipt_threshold_minor:string }; people?:Person[]; teams?:Named[]; categories?:Named[]; costCenters?:Named[]; assignments?:{ team_id:string; member_id:string; manager:boolean }[]; invitations?:Invitation[]; emailDelivery?:{ configured:boolean; pending:string; retrying:string }; inactiveDrafts?:{id:string;title:string;owner:string;receipts:number}[] };
 class ApiError extends Error { constructor(message:string,public status:number) { super(message); } }
 async function api(path:string, body?:unknown, company?:string) {
   const response = await fetch(path,{ method:body === undefined ? 'GET':'POST',headers:{ 'Content-Type':'application/json',...(company ? { 'x-claim-company':company }: {}) }, ...(body === undefined ? {} : { body:JSON.stringify(body) }) });
@@ -21,52 +21,93 @@ async function api(path:string, body?:unknown, company?:string) {
 }
 function fields(event:FormEvent<HTMLFormElement>) { event.preventDefault(); return Object.fromEntries(new FormData(event.currentTarget).entries()); }
 export function Frame({ children }: { children:ReactNode }) { return <div className="claim-foundation"><header className="claim-header"><Link href="/" className="claim-wordmark">◈ Claim</Link><nav aria-label="Main navigation"><Link href="/">Workspace</Link><Link href="/claims">Expenses</Link><Link href="/settings">Settings</Link><Link href="/account">Account</Link></nav></header><main className="claim-main">{children}</main><footer className="claim-footer">Claim · Expenses, with clarity.</footer></div>; }
-function Input({ name,label,type='text',...props }: { name:string;label:string;type?:string;required?:boolean;defaultValue?:string;minLength?:number;maxLength?:number;pattern?:string;autoComplete?:string }) { return <label className="claim-field">{label}<SharedInput name={name} type={type} required {...props}/></label>; }
+function Input({ name,label,type='text',...props }: { name:string;label:string;type?:string;required?:boolean;defaultValue?:string;minLength?:number;maxLength?:number;pattern?:string;autoComplete?:string;'aria-describedby'?:string;'aria-invalid'?:boolean }) { return <label className="claim-field">{label}<SharedInput name={name} type={type} required {...props}/></label>; }
 function Role({ value='employee' }: {value?:string}) { return <label className="claim-field">Role<select name="role" defaultValue={value}>{['admin','finance','manager','employee'].map(role=><option key={role}>{role}</option>)}</select></label>; }
 function Currency({ value='EUR' }: { value?:string }) { return <label className="claim-field">Company currency<select name="currency" defaultValue={value}>{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</select></label>; }
-export function Notice({ message }: {message:string}) { return message ? <Alert className="claim-notice" role="status" aria-live="polite"><AlertDescription>{message}</AlertDescription></Alert> : null; }
+export function Notice({ message,id }: {message:string;id?:string}) { return message ? <Alert id={id} className="claim-notice" role="status" aria-live="polite"><AlertDescription>{message}</AlertDescription></Alert> : null; }
 function AuthScreenContent({ mode }: {mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) {
   const router=useRouter();
   const pathname=usePathname(),searchParams=useSearchParams();
   const [message,setMessage]=useState(''),[busy,setBusy]=useState(false);
+  const [submitFailed,setSubmitFailed]=useState(false);
   const [invitationSession,setInvitationSession]=useState<boolean|null>(null);
+  const heading=useRef<HTMLHeadingElement>(null);
+  const form=useRef<HTMLFormElement>(null);
+  const setupError=useRef<HTMLDivElement>(null);
   useEffect(()=>{ if(mode==='invitation') void api('/api/me').then(()=>setInvitationSession(true)).catch(error=>{ if(error instanceof ApiError && error.status===401) setInvitationSession(false); else setMessage((error as Error).message); }); },[mode]);
   const nextPath=safeNextPath(searchParams.get('next'));
+  const enrollmentToken=mode==='sign-up' ? searchParams.get('token') : null;
+  const enrollmentEmailError=enrollmentToken&&message==='This link does not match the email address you entered.' ? message : '';
+  const claimError=submitFailed&&(mode==='setup'||nextPath==='/setup')&&enrollmentEmailError==='' ? message : '';
   const invitationPath=safeNextPath(`${pathname}${searchParams.size?`?${searchParams}`:''}`);
   const authNext=mode==='invitation' ? safeNextPath(invitationPath) : nextPath;
   const authHref=(path:string)=>authNext ? `${path}?next=${encodeURIComponent(authNext)}` : path;
+  useEffect(()=>{
+    if(mode==='setup'||nextPath==='/setup')heading.current?.focus();
+  },[mode,nextPath,enrollmentToken]);
+  useEffect(()=>{
+    if(enrollmentEmailError)form.current?.querySelector<HTMLInputElement>('input[name="email"]')?.focus();
+    else if(claimError)setupError.current?.focus();
+  },[enrollmentEmailError,claimError]);
   const titles={ 'sign-in':'Welcome to Claim', 'sign-up':'Create your account', 'forgot-password':'Reset your password', 'reset-password':'Choose a new password', invitation:'Join your company',setup:'Set up your company' };
   async function submit(event:FormEvent<HTMLFormElement>) {
-    const body=fields(event); setBusy(true); setMessage('');
+    const body=fields(event); setBusy(true); setMessage(''); setSubmitFailed(false);
     try {
       const destination=safeNextPath(new URLSearchParams(window.location.search).get('next'))||nextPath;
       if (mode==='sign-in') { await api('/api/auth/sign-in/email',body); router.push(destination || '/'); }
-      if (mode==='sign-up') { await api('/api/auth/sign-up/email',{ ...body,callbackURL:window.location.origin+(destination||'/account') }); router.push(destination || '/'); }
+      if (mode==='sign-up') {
+        if (enrollmentToken) { await api('/api/auth/complete-sign-up',{...body,token:enrollmentToken}); router.replace(destination || '/'); }
+        else { await api('/api/auth/sign-up/email',{email:body.email,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for a link to finish creating your account.'); }
+      }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox.'); }
       if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
       if (mode==='invitation') { const result=await api('/api/invitations/accept',{token:new URLSearchParams(window.location.search).get('token')}); localStorage.setItem('claim-company',result.companyId); router.push('/'); }
-      if (mode==='setup') { const result=await api('/api/setup',body); localStorage.setItem('claim-company',result.companyId); router.push('/settings'); }
-    } catch(error) { setMessage((error as Error).message); } finally { setBusy(false); }
+      if (mode==='setup') {
+        try {
+          const result=await api('/api/setup',body);
+          localStorage.setItem('claim-company',result.companyId);
+          sessionStorage.setItem('claim-focus-company-settings',result.companyId);
+          router.push('/settings');
+        }
+        catch(error) { if(error instanceof ApiError && error.status===401){ router.push('/sign-in?next=%2Fsetup'); return; } throw error; }
+      }
+    } catch(error) { setMessage((error as Error).message); setSubmitFailed(true); } finally { setBusy(false); }
   }
-  return <Frame><Card className="claim-auth"><p className="claim-eyebrow">Your workspace, in order</p><h1>{titles[mode]}</h1><p className="claim-muted">{mode==='setup' ? 'Sign in first, then use the company setup key supplied by your administrator. Each setup creates a separate company.' : mode==='invitation' ? 'Sign in with the invited email and verify it before accepting. Your invitation sets your company and role.' : 'A clear home for your company’s expenses and approvals.'}</p><form onSubmit={submit} className="claim-stack">
-    {mode==='sign-up' && <Input name="name" label="Your name" autoComplete="name" maxLength={120}/>}
-    {['sign-in','sign-up','forgot-password'].includes(mode) && <Input name="email" label="Email address" type="email" autoComplete="email"/>}
-    {['sign-in','sign-up','reset-password'].includes(mode) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
-    {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units (EUR 10.00 = 1000)" defaultValue="0" pattern="[0-9]{1,15}"/><Input name="setupKey" label="Company setup key" type="password" autoComplete="off"/></>}
-    {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form><Notice message={message}/>{mode!=='invitation' && <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
+  return <Frame><Card className="claim-auth"><p className="claim-eyebrow">Your workspace, in order</p><h1 ref={heading} tabIndex={-1}>{titles[mode]}</h1><p className="claim-muted">{mode==='setup' || (mode==='sign-up'&&nextPath==='/setup') ? 'Use the email address you published with in Neander to set up your company.' : mode==='invitation' ? 'Sign in with the invited email and verify it before accepting. Your invitation sets your company and role.' : 'A clear home for your company’s expenses and approvals.'}</p><form ref={form} onSubmit={submit} className="claim-stack">
+    {enrollmentToken && <Input name="name" label="Your name" autoComplete="name" maxLength={120}/>}
+    {['sign-in','sign-up','forgot-password'].includes(mode) && <div className="claim-stack">
+      <Input name="email" label="Email address" type="email" autoComplete="email"
+        aria-invalid={enrollmentEmailError?true:undefined} aria-describedby={enrollmentEmailError?'claim-email-error':undefined}/>
+      <Notice id="claim-email-error" message={enrollmentEmailError}/>
+    </div>}
+    {mode==='sign-up'&&!enrollmentToken&&!authNext && <Link href="/sign-up?next=%2Fsetup">Set up a company</Link>}
+    {(mode==='sign-in'||mode==='reset-password'||enrollmentToken) && <Input name="password" label={mode==='reset-password' ? 'New password (at least 12 characters)' : 'Password'} type="password" minLength={mode==='sign-in' ? 1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}/>}
+    {mode==='setup' && <><Input name="name" label="Company name" maxLength={120}/><Currency/><Input name="receiptThresholdMinor" label="Receipt threshold in minor units" aria-describedby="receipt-example" defaultValue="0" pattern="[0-9]{1,15}"/><small id="receipt-example">Example: EUR 10.00 = 1000</small></>}
+    {mode==='invitation' && invitationSession===false ? <div className="claim-links"><Link href={authHref('/sign-in')}>Sign in</Link><Link href={authHref('/sign-up')}>Create account</Link></div> : <Button disabled={busy || (mode==='invitation' && invitationSession!==true)} className="claim-primary">{busy?'Working…':mode==='invitation'?'Accept invitation':mode==='setup'?'Create company':mode==='forgot-password'?'Send reset email':mode==='reset-password'?'Save new password':mode==='sign-up'?'Create account':'Sign in'}</Button>}</form>
+    {claimError ? <div className="claim-auth-error" ref={setupError} tabIndex={-1}><Notice message={claimError}/></div> : <Notice message={enrollmentEmailError?'':message}/>}
+    {mode!=='invitation' && <div className="claim-links">{mode!=='sign-in' && <Link href={authHref('/sign-in')}>Sign in</Link>}<Link href={authHref('/sign-up')} onClick={()=>{setMessage('');setSubmitFailed(false);}}>Create account</Link><Link href="/forgot-password">Forgot password?</Link><Link href="/account">Verify email</Link></div>}</Card></Frame>;
 }
 export function AuthScreen({mode}:{mode:'sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup'}) { return <Suspense fallback={<Frame><p>Loading…</p></Frame>}><AuthScreenContent mode={mode}/></Suspense>; }
+type WorkspaceUser = { name:string; email:string; emailVerified:boolean };
+type WorkspaceData = { user:WorkspaceUser; companies:Company[] };
+
 export function useWorkspace() {
-  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<{name:string;email:string;emailVerified:boolean}|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
-  const load=useCallback(async()=>{
-    try { const result=await api('/api/me'); setCompanies(result.companies);setUser(result.user);setMessage(''); const stored=localStorage.getItem('claim-company');setSelected(result.companies.some((c:Company)=>c.company_id===stored)?stored:result.companies[0]?.company_id||''); }
-    catch(error) {
+  const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<WorkspaceUser|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
+  const load=useCallback(async(shouldApply?:(workspace?:WorkspaceData)=>boolean)=>{
+    try {
+      const result:WorkspaceData=await api('/api/me');
+      if(shouldApply && !shouldApply(result))return;
+      setCompanies(result.companies);setUser(result.user);setMessage('');
+      const stored=localStorage.getItem('claim-company');
+      setSelected(result.companies.find(c=>c.company_id===stored)?.company_id??result.companies[0]?.company_id??'');
+    }catch(error) {
+      if(shouldApply && !shouldApply())return;
       if (error instanceof ApiError && error.status===401) {
         setUser(null);setCompanies([]);setSelected('');setMessage('You are not signed in. Sign in or create an account to open your workspace.');
       } else setMessage((error as Error).message);
     } finally {setLoaded(true);}
   },[]);
-  useEffect(()=>{ void Promise.resolve().then(load); },[load]);
+  useEffect(()=>{ void Promise.resolve().then(()=>load()); },[load]);
   function choose(value:string) {localStorage.setItem('claim-company',value);setSelected(value);}
   return {companies,selected,choose,user,message,setMessage,loaded,load};
 }
@@ -78,12 +119,34 @@ export function Workspace() {
 export function SettingsScreen() {
   const state=useWorkspace(),[settings,setSettings]=useState<Settings|null>(null),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
   const sequence=useRef(0);
+  const heading=useRef<HTMLHeadingElement>(null);
+  useEffect(()=>{
+    if(state.selected&&sessionStorage.getItem('claim-focus-company-settings')===state.selected){
+      sessionStorage.removeItem('claim-focus-company-settings');
+      heading.current?.focus();
+    }
+  },[state.selected]);
   const refresh=useCallback(async()=>{ const current=++sequence.current; if(!state.selected)return;setSettings(null);try{const result=await api('/api/settings',undefined,state.selected);if(current===sequence.current)setSettings(result);}catch(error){if(current===sequence.current)setNotice((error as Error).message);}},[state.selected]);
   useEffect(()=>{void Promise.resolve().then(refresh);},[refresh]);
   async function save(event:FormEvent<HTMLFormElement>,action:string,extra:Record<string,unknown>={}) { const body=fields(event);setBusy(true);setNotice('');try{await api('/api/settings',{...body,action,...extra},state.selected);setNotice('Saved.');await refresh();}catch(error){setNotice((error as Error).message);}finally{setBusy(false);} }
-  async function perform(body:Record<string,unknown>) {setBusy(true);try{await api('/api/settings',body,state.selected);setNotice('Saved.');await refresh();}catch(error){setNotice((error as Error).message);}finally{setBusy(false);}}
-  return <Frame><p className="claim-eyebrow">Company administration</p><h1>Company settings</h1><p className="claim-muted">Build the foundation for clearer expense decisions.</p><Notice message={state.message||notice}/>{!state.loaded?<p>Loading your workspace…</p>:!state.user?<p><Link href="/sign-in">Sign in</Link> to manage your company.</p>:!state.selected?<p><Link href="/setup">Set up a company</Link> or accept the invitation in your email.</p>:<><CompanyPicker {...state}/>{settings?.company.id===state.selected && <><section className="claim-card"><h2>Company policy</h2><p>Receipt thresholds use the company’s minor units. Equality requires a receipt. Currency changes apply to future reports.</p>{settings.role==='admin'?<form key={`${state.selected}-${settings.company.version}`} onSubmit={e=>save(e,'policy',{version:settings.company.version})} className="claim-form-grid"><Input name="name" label="Company name" defaultValue={settings.company.name} maxLength={120}/><Currency value={settings.company.currency}/><Input name="receiptThresholdMinor" label="Receipt threshold (minor units)" defaultValue={settings.company.receipt_threshold_minor} pattern="[0-9]{1,15}"/><button disabled={busy} className="claim-primary">Save policy</button></form>:<p>{settings.company.name} · {settings.company.currency} · Receipt threshold {settings.company.receipt_threshold_minor} minor units. Your role is {settings.role}; an administrator manages settings.</p>}</section>
+  async function perform(body:Record<string,unknown>) {setBusy(true);try{const result=await api('/api/settings',body,state.selected);const reclaimed=result.reclaimed as {receipts:number}|undefined;setNotice(reclaimed ? (reclaimed.receipts===1 ? 'Removed one unused receipt.' : `Removed ${reclaimed.receipts} unused receipts.`) : 'Saved.');await refresh();}catch(error){setNotice((error as Error).message);}finally{setBusy(false);}}
+  return <Frame><p className="claim-eyebrow">Company administration</p><h1 ref={heading} tabIndex={-1}>Company settings</h1><p className="claim-muted">Build the foundation for clearer expense decisions.</p><Notice message={state.message||notice}/>{!state.loaded?<p>Loading your workspace…</p>:!state.user?<p><Link href="/sign-in">Sign in</Link> to manage your company.</p>:!state.selected?<p><Link href="/setup">Set up a company</Link> or accept the invitation in your email.</p>:<><CompanyPicker {...state}/>{settings?.company.id===state.selected && <><section className="claim-card"><h2>Company policy</h2><p>Receipt thresholds use the company’s minor units. Equality requires a receipt. Currency changes apply to future reports.</p>{settings.role==='admin'?<form key={`${state.selected}-${settings.company.version}`} onSubmit={e=>save(e,'policy',{version:settings.company.version})} className="claim-form-grid"><Input name="name" label="Company name" defaultValue={settings.company.name} maxLength={120}/><Currency value={settings.company.currency}/><Input name="receiptThresholdMinor" label="Receipt threshold (minor units)" defaultValue={settings.company.receipt_threshold_minor} pattern="[0-9]{1,15}"/><button disabled={busy} className="claim-primary">Save policy</button></form>:<p>{settings.company.name} · {settings.company.currency} · Receipt threshold {settings.company.receipt_threshold_minor} minor units. Your role is {settings.role}; an administrator manages settings.</p>}</section>
     {settings.role==='admin' && <>
+      <section className="claim-card"><h2>Receipt storage</h2><details>
+        <summary>Free space used by removed expenses</summary>
+        <p>Permanently remove unused receipts from removed expenses, including in submitted and archived reports. Receipts used as evidence for a saved value or submitted revision are kept.</p>
+        <button type="button" disabled={busy} onClick={()=>void perform({action:'reclaimDraftReceipts',confirm:true})}>Permanently remove unused receipts</button>
+      </details>{Boolean(settings.inactiveDrafts?.length)&&<details>
+        <summary>Free space from an inactive member’s draft</summary>
+        <p>This permanently removes unused receipts from the selected draft. Receipts used as evidence for a saved value or submitted revision are kept.</p>
+        <form className="claim-form-grid" onSubmit={e=>{const {reportId}=fields(e);void perform({action:'reclaimDraftReceipts',confirm:true,reportId});}}>
+          <label className="claim-field">Draft report<select name="reportId" required>
+            <option value="">Choose a draft</option>
+            {settings.inactiveDrafts?.map(draft=><option key={draft.id} value={draft.id}>{draft.title} · {draft.owner} · {draft.receipts} to remove</option>)}
+          </select></label>
+          <button type="submit" disabled={busy}>Permanently remove selected receipts</button>
+        </form>
+      </details>}</section>
       <section className="claim-card"><h2>Category review thresholds</h2><p>Optional limits in company minor units. Expenses above the limit need a review reason.</p>{settings.categories?.map(category=><form key={category.id+'threshold'+category.threshold_minor} onSubmit={e=>save(e,'categoryThreshold',{id:category.id})} className="claim-form-grid"><Input name="thresholdMinor" label={category.name+' threshold (blank: no limit)'} defaultValue={category.threshold_minor||''} pattern="[0-9]{0,15}"/><button disabled={busy}>Save threshold</button></form>)}</section>
 
       <div className="claim-grid">{([['category','Categories',settings.categories],['costCenter','Cost centers',settings.costCenters],['team','Teams',settings.teams]] as const).map(([action,title,items])=><section className="claim-card" key={action}><h2>{title}</h2><form onSubmit={e=>save(e,action)} className="claim-stack"><Input name="name" label={`New ${action==='costCenter'?'cost center':action}`} maxLength={120}/><button disabled={busy}>Add</button></form><ul className="claim-records">{items?.map(item=><li key={item.id}><form onSubmit={e=>save(e,action,{id:item.id,active:item.active})}><label className="claim-field">Name<input name="name" defaultValue={item.name} required maxLength={120}/></label><div className="claim-links"><button disabled={busy}>Rename</button><button type="button" disabled={busy} onClick={()=>perform({action,id:item.id,name:item.name,active:!item.active})}>{item.active?'Deactivate':'Restore'}</button></div></form></li>)}</ul></section>)}</div>

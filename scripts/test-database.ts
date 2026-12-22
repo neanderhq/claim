@@ -19,7 +19,7 @@ await migrate(raw); // Replay must be a no-op with the same migration checksums.
 const suites = process.argv.includes('--claims-only') ? ['tests/claims.integration.ts'] : ['tests/foundation.integration.ts','tests/claims.integration.ts'];
 const fixture = await startAuthEmulator();
 try {
-  const env:NodeJS.ProcessEnv = {...process.env,...fixture.environment,NODE_ENV:'test',DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',COMPANY_SETUP_KEY:'isolated-test-company-setup-key-at-least-32',EMAIL_OUTBOX_KEY:'1'.repeat(64),NEANDER_EMAIL_API_URL:''};
+  const env:NodeJS.ProcessEnv = {...process.env,...fixture.environment,NODE_ENV:'test',DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',EMAIL_OUTBOX_KEY:'1'.repeat(64),NEANDER_EMAIL_API_URL:''};
   for (const suite of suites) {
     // Keep suites in separate, ordered processes so their database fixtures cannot race.
     const child = spawnSync(process.execPath,['--import','tsx','--test','--test-concurrency=1',suite], { timeout:840000, stdio:'inherit', env });
