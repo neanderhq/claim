@@ -93,7 +93,7 @@ export async function verifyReportDraftRecovery(page, {
   });
   console.info('PASS: a timed-out detail read keeps the report and both drafts open through retry.');
 
-  const policyError = 'Open this receipt or report from Claim.';
+  const policyError = 'Open this receipt or report from Neander Expenses.';
   await checkDetailFailure(route => route.fulfill({ status: 403, json: { error: policyError } }), async () => {
     await expectPoll(readNotice).toHaveText(policyError);
     await expectDraftsRestored();
