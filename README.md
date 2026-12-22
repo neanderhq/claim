@@ -1,12 +1,12 @@
-# Expenses
+# Neander Expenses
 
-Expenses is an open-source expense-management app: collect receipts, record exact currency amounts, review employee reports and export approved expenses. It covers expense-report workflows inspired by products such as Expensify, with its own implementation and branding.
+Neander Expenses is an open-source expense-management app: collect receipts, record exact currency amounts, review employee reports and export approved expenses. It covers expense-report workflows inspired by products such as Expensify, with its own implementation and branding.
 
-![Expenses expense workspace](.neander/thumbnail.png)
+![Neander Expenses expense workspace](.neander/thumbnail.png)
 
 ## Use with Neander
 
-Claim is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Open Claim and choose **Create account**, then **Set up a company**. Verify the same email address you published with in Neander. Continue to company setup, set your expense policy and invite colleagues. If you already have a verified Claim account with that address, sign in and open **Set up a company**. Use separate teammates for manager and finance approvals.
+Neander Expenses is a reusable [Neander](https://neander.ai) template. Selecting it creates a normal project from a pinned source commit. Initial Publish leaves the migrated database empty unless the project explicitly enables `CLAIM_SAMPLE_DATA=1`. Open Neander Expenses and choose **Create account**, then **Set up a company**. Verify the same email address you published with in Neander. Continue to company setup, set your expense policy and invite colleagues. If you already have a verified Neander Expenses account with that address, sign in and open **Set up a company**. Use separate teammates for manager and finance approvals.
 
 Public source includes the app, publishing recipe, migrations, fixtures and read-only CI. Neander's verifier/publisher stays private: it builds and checks committed source, scans the actual image, stores images in Artifact Registry and release metadata/gallery assets in Cloud Storage, then registers the completed release. Source stays on GitHub; no source archive or shared running app is published.
 
@@ -40,7 +40,7 @@ creates a large disposable dataset.
 
 ## Stack and checks
 
-Next.js App Router, React, TypeScript, PostgreSQL and Drizzle power the app. Neander supplies managed Firebase identity. Original receipt bytes stay in PostgreSQL with access checks and checksums. Local Tesseract and PDF.js extraction suggests values. Exact minor-unit arithmetic, retained exchange rates and frozen revisions preserve report evidence. Expenses checks Admin, Manager, Finance and Employee authorization on the server.
+Next.js App Router, React, TypeScript, PostgreSQL and Drizzle power the app. Neander supplies managed Firebase identity. Original receipt bytes stay in PostgreSQL with access checks and checksums. Local Tesseract and PDF.js extraction suggests values. Exact minor-unit arithmetic, retained exchange rates and frozen revisions preserve report evidence. Neander Expenses checks Admin, Manager, Finance and Employee authorization on the server.
 
 The app runs on Node/PostgreSQL. Repository verification additionally needs Python 3 and a public pinned YAML parser in a local virtualenv:
 
@@ -69,7 +69,7 @@ exceeds 64 MB.
 
 ## Transactional email and background work
 
-Claim uses the Neander-provisioned managed email API and AWS runtime credentials. Its mail schedule sends pending mail to Neander's queue, reads delivery receipts and creates reminders. A separate schedule processes one receipt per callback with a 60-second extraction limit. Authorized foreground retry and manual entry remain available. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. Claim excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
+Neander Expenses uses the Neander-provisioned managed email API and AWS runtime credentials. Its mail schedule sends pending mail to Neander's queue, reads delivery receipts and creates reminders. A separate schedule processes one receipt per callback with a 60-second extraction limit. Authorized foreground retry and manual entry remain available. Neander can make one more SES submission if the first remains unconfirmed, so two copies are possible. Only eligible local failures can be retried by a company administrator. Historical uncertain sends remain on hold. Neander Expenses excludes `.test` recipients from delivery, and records provider acceptance separately from inbox delivery.
 
 ## License
 

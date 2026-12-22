@@ -99,7 +99,7 @@ test('workspace distinguishes missing account configuration from anonymous acces
   }
   const response=await me(request('/api/me'));
   assert.equal(response.status,401);
-  assert.equal((await response.json()).error,'Sign in to Expenses to continue.');
+  assert.equal((await response.json()).error,'Sign in to Neander Expenses to continue.');
 });
 test('auth rate limits use canonical action buckets and prune expired rows', async () => {
   assert.equal((await auth('unknown', {})).status, 404);
@@ -1611,7 +1611,7 @@ async function mockMail(aws:Awaited<ReturnType<typeof startAwsFixture>>,testFixt
 
 test('durable queue preserves role/link checks, transaction rollback and legacy uncertain holds',async()=>{
   await clearOutbox();
-  const message={to:'queued@example.test',subject:'Reset your password · Expenses',text:'one-time-secret-test-link'};
+  const message={to:'queued@example.test',subject:'Reset your password · Neander Expenses',text:'one-time-secret-test-link'};
   await assert.rejects(transaction(async client=>{await queueEmail(message,'rolled-back',client);throw new Error('rollback');}));
   assert.equal((await query('SELECT count(*)::int n FROM delivery_jobs')).rows[0].n,0);
   await Promise.all([queueEmail(message,'dedupe'),queueEmail(message,'dedupe')]);
@@ -1769,27 +1769,27 @@ test('queued comments and legacy approval notices respect current review access'
   assert.equal((await snapshot(ownerCookie,company)).people.find((member:{id:string})=>member.id===former).active,true);
 
   for(const approval of [current,revoked]) {
-    const payload=seal({to:activeEmail,subject:'A Expenses report is ready for review',text:`Sign in to review it: ${origin}/claims?id=${approval.report}`});
+    const payload=seal({to:activeEmail,subject:'A Neander Expenses report is ready for review',text:`Sign in to review it: ${origin}/claims?id=${approval.report}`});
     await query('INSERT INTO delivery_jobs(id,company_id,event_key,payload) VALUES($1,$2,$3,$4)',[randomUUID(),company,`approval:${approval.id}`,payload]);
   }
   const allowedOwnerEvent=`decision:${ownerDecision.report}:1:manager`;
   const disabledOwnerEvent=`decision:${disabledDecision.report}:1:manager`;
   for(const [event,to,report] of [[allowedOwnerEvent,ownerEmail,ownerDecision.report],[disabledOwnerEvent,retiredEmail,disabledDecision.report]]) {
-    await queueEmail({to,subject:'Changes were requested on your Expenses report',text:`Sign in to see feedback: ${origin}/claims?id=${report}`},event,undefined,company);
+    await queueEmail({to,subject:'Changes were requested on your Neander Expenses report',text:`Sign in to see feedback: ${origin}/claims?id=${report}`},event,undefined,company);
   }
   const archivedOwnerEvent=`decision:${archivedApproval.report}:1:finance`;
   await queueEmail({report:{id:archivedApproval.report,recipientId:owner},to:ownerEmail,
-    subject:'Your Expenses report was approved',text:`Sign in: ${origin}/claims?id=${archivedApproval.report}`},archivedOwnerEvent,undefined,company);
+    subject:'Your Neander Expenses report was approved',text:`Sign in: ${origin}/claims?id=${archivedApproval.report}`},archivedOwnerEvent,undefined,company);
   const legacyFinance=`decision:${financeReport.report}:1:manager:${finance}`;
   const legacyStoppedFinance=`decision:${financeReport.report}:1:manager:${former}`;
   for (const [event,to] of [[legacyFinance,financeEmail],[legacyStoppedFinance,formerEmail]]) {
-    await queueEmail({to,subject:'A Expenses report is ready for finance review',text:`Sign in: ${origin}/claims?id=${financeReport.report}`},event,undefined,company);
+    await queueEmail({to,subject:'A Neander Expenses report is ready for finance review',text:`Sign in: ${origin}/claims?id=${financeReport.report}`},event,undefined,company);
   }
   const legacyOwnerReminder=`report-due:${reminderReport.report}:2030-01-03:7:${ownerEmail}`;
   const legacyRevokedReminder=`report-due:${reminderReport.report}:2030-01-03:7:${formerEmail}`;
   const {title:reminderTitle}=(await query('SELECT title FROM expense_reports WHERE company_id=$1 AND id=$2',[company,reminderReport.report])).rows[0];
   for (const [event,to] of [[legacyOwnerReminder,ownerEmail],[legacyRevokedReminder,formerEmail]]) {
-    await queueEmail({to,subject:'Expenses report due date reminder · '+reminderTitle,text:`Sign in: ${origin}/claims?id=${reminderReport.report}`},event,undefined,company);
+    await queueEmail({to,subject:'Neander Expenses report due date reminder · '+reminderTitle,text:`Sign in: ${origin}/claims?id=${reminderReport.report}`},event,undefined,company);
   }
   const aws=await startAwsFixture();
   await mockMail(aws,async()=>{
@@ -2046,7 +2046,7 @@ test('legacy reminder jobs retain their receipt key across the revision migratio
       VALUES($1,$2,$3,0,now()-interval '3 minutes')`,[company,report,date]);
   }
   const key=(report:string)=>`report-due:${report}:${date}:0:${email}`;
-  const message={to:email,subject:'Expenses report due date reminder · Same title',text:'Fixture legacy reminder'};
+  const message={to:email,subject:'Neander Expenses report due date reminder · Same title',text:'Fixture legacy reminder'};
   await queueEmail(message,key(throttled),undefined,company);
   const throttleGateway=await startAwsFixture({emailResponses:[429]});
   try { await mockMail(throttleGateway,async()=>{ await runJobs(); }); }
@@ -2453,7 +2453,7 @@ test('deferred enrollment keeps password reset and invitation delivery available
       const expiresAt=Date.now()+60*60*1000;
       await query('INSERT INTO auth_verification (id,identifier,value,expires_at) VALUES ($1,$2,$3,$4)',
         [randomUUID(),identifier,email,new Date(expiresAt)]);
-      await queueEmail({to:email,subject:'Verify your email · Expenses',text:'Fictional enrollment link',
+      await queueEmail({to:email,subject:'Verify your email · Neander Expenses',text:'Fictional enrollment link',
         enrollmentIdentifier:identifier,expiresAt,verification:true},'enrollment:'+identifier);
     }
 
@@ -2526,10 +2526,10 @@ test('deferred enrollment keeps password reset and invitation delivery available
       const recipients=aws.emailRequests.flatMap(request=>request.recipients);
       assert.ok(recipients.includes(ownerEmail),'The managed tick sends the password reset despite older enrollments');
       const mail=aws.emailRequests.filter(request=>request.recipients.includes(inviteEmail)).map(request=>JSON.parse(request.body).subject);
-      assert.ok(mail.includes('Your invitation · Expenses'),'The managed tick sends the invitation despite older enrollments');
-      assert.equal(mail.filter(subject=>subject==='Verify your email · Expenses').length,1,'Only the replacement enrollment is sent');
+      assert.ok(mail.includes('Your invitation · Neander Expenses'),'The managed tick sends the invitation despite older enrollments');
+      assert.equal(mail.filter(subject=>subject==='Verify your email · Neander Expenses').length,1,'Only the replacement enrollment is sent');
       const obsolete=aws.emailRequests.filter(request=>request.recipients.some((recipient:string)=>obsoleteRecipients.includes(recipient)));
-      assert.ok(obsolete.every(request=>JSON.parse(request.body).subject!=='Verify your email · Expenses'));
+      assert.ok(obsolete.every(request=>JSON.parse(request.body).subject!=='Verify your email · Neander Expenses'));
       const operatorMail=aws.emailRequests.find(request=>request.recipients.includes(operatorEmail));
       assert.ok(operatorMail,'The managed tick sends company setup mail while public enrollment is full');
       assert.ok(operatorMail.body.includes('/sign-up?'));

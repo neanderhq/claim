@@ -28,7 +28,7 @@ async function pdfPacket(items:ExportLine[],currency:string,grand:bigint,batchId
   }
   if(line)draw(line);
  };
- write(`Claim finance packet - Batch ${batchId} v${version}`,16,true);write('Expense reports approved for export; export does not indicate payment.',9);y-=8;
+ write(`Neander Expenses finance packet - Batch ${batchId} v${version}`,16,true);write('Expense reports approved for export; export does not indicate payment.',9);y-=8;
  let check=0n;
  for(const item of items){
   const {report,revision,line,receipts,approvals,owner,previousBatch}=item,amount=BigInt(String(line.company_minor??'0'));check+=amount;

@@ -178,7 +178,7 @@ export async function updateSettings(request: Request) {
       const token = randomBytes(32).toString('hex'); target = randomUUID();
       await client.query('UPDATE invitations SET revoked_at=now() WHERE company_id=$1 AND email=$2 AND accepted_at IS NULL AND revoked_at IS NULL',[member.company_id,email]);
       await client.query("INSERT INTO invitations (id,company_id,email,role,team_id,token_hash,invited_by,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '7 days')",[target,member.company_id,email,nextRole,teamId,hash(token),member.id]);
-      const message = { to:email, subject:'Your invitation · Expenses', text:`You have been invited to Expenses. Sign in or create an account with this email, verify it, then accept within 7 days: ${appOrigin()}/invitation?token=${token}` };
+      const message = { to:email, subject:'Your invitation · Neander Expenses', text:`You have been invited to Neander Expenses. Sign in or create an account with this email, verify it, then accept within 7 days: ${appOrigin()}/invitation?token=${token}` };
       await queueEmail(message, `invitation:${target}`, client, member.company_id);
     } else if (action === 'reclaimDraftReceipts') {
       if (body.confirm !== true) throw new HttpError(400,'Confirm removal of unused draft receipts.');

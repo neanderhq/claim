@@ -1,20 +1,20 @@
 // One layout for every transactional email: product header, clear heading, short details,
 // a prominent action button, a small footer, and a matching plain-text fallback.
-export const PRODUCT_NAME = "Expenses";
+export const PRODUCT_NAME = "Neander Expenses";
 
 const escapeHtml = (v: string) => v.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 
 const copy: Record<string, { heading: string; action: string }> = {
-  reset: { heading: 'Reset your Expenses password', action: 'Reset password' },
-  invitation: { heading: 'Join your company on Expenses', action: 'Open invitation' },
-  verification: { heading: 'Verify your Expenses email', action: 'Verify email' },
-  manager_review: { heading: 'An Expenses report is ready for your review', action: 'Open report' },
-  finance_review: { heading: 'An Expenses report is ready for finance review', action: 'Open report' },
-  changes_requested: { heading: 'Changes were requested on your Expenses report', action: 'Open report' },
-  approved: { heading: 'Your Expenses report was approved', action: 'Open report' },
-  comment: { heading: 'There is a new comment on an Expenses report', action: 'Open report' },
-  reminder: { heading: 'An Expenses report has a due date', action: 'Open report' },
-  report_update: { heading: 'There is an update to an Expenses report', action: 'Open report' }
+  reset: { heading: 'Reset your Neander Expenses password', action: 'Reset password' },
+  invitation: { heading: 'Join your company on Neander Expenses', action: 'Open invitation' },
+  verification: { heading: 'Verify your Neander Expenses email', action: 'Verify email' },
+  manager_review: { heading: 'An Neander Expenses report is ready for your review', action: 'Open report' },
+  finance_review: { heading: 'An Neander Expenses report is ready for finance review', action: 'Open report' },
+  changes_requested: { heading: 'Changes were requested on your Neander Expenses report', action: 'Open report' },
+  approved: { heading: 'Your Neander Expenses report was approved', action: 'Open report' },
+  comment: { heading: 'There is a new comment on a Neander Expenses report', action: 'Open report' },
+  reminder: { heading: 'An Neander Expenses report has a due date', action: 'Open report' },
+  report_update: { heading: 'There is an update to a Neander Expenses report', action: 'Open report' }
 };
 
 function legacyContent(text: string) {
@@ -51,7 +51,7 @@ export function renderEmail(v: { kind: string; subject: string; text: string; co
   const dueState = updated && v.kind === "reminder"
     ? /” is (due today|\d+ days overdue)\. Sign in to review it$/.exec(body)?.[1]
     : undefined;
-  const heading = dueState ? "An Expenses report is " + (dueState === "due today" ? dueState : "overdue") : c.heading;
+  const heading = dueState ? "An Neander Expenses report is " + (dueState === "due today" ? dueState : "overdue") : c.heading;
   const company = v.company?.trim() || PRODUCT_NAME;
   const color = /^#[0-9a-fA-F]{6}$/.test(v.brandColor ?? "") ? v.brandColor! : updated ? "#244f3e" : "#2563eb";
   const logo = v.logo && /^(https:|data:image\/(png|jpeg|webp);base64,)/.test(v.logo) ? `<img src="${escapeHtml(v.logo)}" alt="${escapeHtml(company)}" height="32" style="display:block;height:32px;margin:0 0 16px"/>` : "";

@@ -63,7 +63,7 @@ async function waitForEnrollment(timeout = 180_000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     for (const listed of (await mailbox('/messages'))['hydra:member']) {
-      if (inspected.has(listed.id) || !/^Verify your email.*Claim$/.test(listed.subject)) continue;
+      if (inspected.has(listed.id) || !/^Verify your email.*Neander Expenses$/.test(listed.subject)) continue;
       inspected.add(listed.id);
       const message = await mailbox(`/messages/${encodeURIComponent(listed.id)}`);
       if (!message.to.some(item => item.address === inbox)) continue;

@@ -410,7 +410,7 @@ export async function restoreCompany(request:Request){
    }
   },signal,undefined,restoreCommitAcknowledgementMs);
  } catch(error) {
-  if(error instanceof CommitUnconfirmed)throw new HttpError(503,'Claim could not confirm whether the restore completed. Check your companies before trying again.');
+  if(error instanceof CommitUnconfirmed)throw new HttpError(503,'Neander Expenses could not confirm whether the restore completed. Check your companies before trying again.');
   if(request.signal.aborted)throw new HttpError(408,'The restore request was cancelled.');
   if(deadline.aborted||(error as {code?:string})?.code==='57014')throw timedOut();
   if(error instanceof BackupCheckoutUnavailable)throw new HttpError(503,'Company restores are busy. Try again shortly.');
@@ -420,9 +420,9 @@ export async function restoreCompany(request:Request){
 
 export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=transaction,checkDeadline?:()=>void){
  checkDeadline?.();
- let parsed:unknown;try{parsed=JSON.parse(raw);}catch{throw new HttpError(400,'Provide a valid Claim backup JSON file.');}
+ let parsed:unknown;try{parsed=JSON.parse(raw);}catch{throw new HttpError(400,'Provide a valid Neander Expenses backup JSON file.');}
  checkDeadline?.();
- if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new HttpError(400,'Provide a valid Claim backup JSON file.');
+ if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new HttpError(400,'Provide a valid Neander Expenses backup JSON file.');
  const backup=parsed as RecoveryRow,supplied=backup.signature;delete backup.signature;if(backup.format!=='claim-company-backup-v1'||typeof supplied!=='string'||! /^[0-9a-f]{64}$/.test(supplied))throw new HttpError(400,'Backup signature is invalid.');const expected=Buffer.from(sign(backup),'hex'),actual=Buffer.from(supplied,'hex');if(expected.length!==actual.length||!timingSafeEqual(expected,actual))throw new HttpError(400,'Backup signature is invalid.');
  if(backup.companyId!==a.company_id)throw new HttpError(403,'Restore a backup created for the currently selected company.');
  const data=backup.tables as Data;if(!data||tables.some(t=>!Array.isArray(data[t])))throw new HttpError(400,'Backup is missing company tables.');
