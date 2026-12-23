@@ -28,6 +28,7 @@ import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, round
 import { parseCsv } from '../lib/csv';
 import { seal, sealRequest, unseal } from '../server/email';
 import { transaction } from '../server/transaction';
+import { importPreviewQuota } from '../server/claim-import';
 import { seedSyntheticCompany } from '../scripts/seed-synthetic';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000';
@@ -141,6 +142,45 @@ before(async()=>{
 });
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
 after(async()=>{await Promise.all([getPool().end(),getCommentNoticeReservationPool().end()]);});
+
+test('company CSV previews enforce byte and count quotas and expire without blocking backup',async()=>{
+ const prefix=`preview-quota-${randomUUID()}`;
+ const csv='report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes\ninvalid,Train,,,,,,,,,,Fictional preview';
+ const preview=(key:string,who='owner')=>importPOST(request('/api/import',who,{
+  type:'expenses',csv,
+ },{'Idempotency-Key':`${prefix}-${key}`}));
+ const seed=(count:number,bytes:number)=>query(`
+  INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv)
+  SELECT gen_random_uuid(),$1,$2,'expenses',$3||'-seed-'||n,repeat('a',64),repeat('x',$5)
+  FROM generate_series(1,$4::int) AS n`,[company,people.owner.id,prefix,count,bytes]);
+ const removeFixtures=()=>query('DELETE FROM csv_import_batches WHERE idempotency_key LIKE $1',[`${prefix}-%`]);
+ try {
+  // Leave room for the request CSV alone. The parsed result also counts towards the quota.
+  await seed(1,importPreviewQuota.bytes-Buffer.byteLength(csv));
+  await result(await preview('byte-limit'),429);
+  assert.equal((await query('SELECT count(*)::int AS n FROM csv_import_batches WHERE company_id=$1 AND idempotency_key LIKE $2',[company,`${prefix}-%`])).rows[0].n,1);
+  const backup=await result(await backupGET(request('/api/recovery','admin')));
+  assert.deepEqual(backup.tables.csv_import_batches,[]);
+  await removeFixtures();
+
+  await seed(importPreviewQuota.count-1,1);
+  const candidates=['first','second'];
+  const responses=await Promise.all(candidates.map(key=>preview(key)));
+  assert.deepEqual(responses.map(response=>response.status).sort(),[200,429]);
+  const acceptedIndex=responses.findIndex(response=>response.ok);
+  const accepted=await result(responses[acceptedIndex]);
+  assert.equal(accepted.errorCount,1);
+  const repeated=await result(await preview(candidates[acceptedIndex]));
+  assert.equal(repeated.batchId,accepted.batchId,'repeating a key uses its existing quota slot');
+  assert.equal((await result(await preview('other-company','foreignQuota'))).errorCount,1);
+  await query("UPDATE csv_import_batches SET created_at=now()-interval '25 hours' WHERE id=$1",[accepted.batchId]);
+  const renewed=await result(await preview(candidates[acceptedIndex]));
+  assert.notEqual(renewed.batchId,accepted.batchId);
+  assert.equal((await query('SELECT id FROM csv_import_batches WHERE id=$1',[accepted.batchId])).rowCount,0);
+ } finally {
+  await removeFixtures();
+ }
+});
 
 async function withCommentMailFixture(
  run:(aws:Awaited<ReturnType<typeof startAwsFixture>>)=>Promise<void>,
@@ -1588,6 +1628,12 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  const applied=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));assert.equal(applied.appliedCount,1);
  const previewReplay=await result(await importPOST(request('/api/import','admin',{type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));assert.equal(previewReplay.replayed,true);assert.equal(previewReplay.result.appliedCount,1);await query("UPDATE memberships SET role='admin' WHERE id=$1",[people.peer.id]);assert.equal((await importPOST(request('/api/import','peer',{type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey}))).status,409);await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.peer.id]);
  const replay=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));assert.equal(replay.replayed,true);assert.equal((await query("SELECT count(*)::int AS n FROM categories WHERE company_id=$1 AND name='Transport'",[company])).rows[0].n,1);
+ assert.deepEqual(replay.result,{batchId:applied.batchId,appliedCount:applied.appliedCount,ids:applied.ids});
+ assert.equal((await query('SELECT csv FROM csv_import_batches WHERE id=$1',[applied.batchId])).rows[0].csv,'');
+ // Simulate an applied record from before raw CSV was discarded on apply.
+ await query("UPDATE csv_import_batches SET csv=$2,created_at=now()-interval '25 hours' WHERE id=$1",[applied.batchId,categoryCsv]);
+ const legacyReplay=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));
+ assert.deepEqual(legacyReplay,replay,'applied replay survives the preview retention cutoff');
  const badEmployeeKey='bad-employee-'+randomUUID(),badEmployee=await result(await importPOST(request('/api/import','admin',{type:'employees',csv:'email,role,team_id\nnot-an-email,employee,'},{'Idempotency-Key':badEmployeeKey})));assert.equal(badEmployee.errorCount,1);assert.equal((await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:'email,role,team_id\nnot-an-email,employee,'},{'Idempotency-Key':badEmployeeKey}))).status,409);
  const employeeKey='employee-import-'+randomUUID(),employeeCsv=`email,role,team_id\nimport-${randomUUID()}@example.test,employee,`;
  const employeePreview=await result(await importPOST(request('/api/import','admin',{type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})));assert.equal(employeePreview.errorCount,0);const employeeApplied=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})));assert.equal(employeeApplied.appliedCount,1);const employeeReplayResponse=await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})),employeeReplayBody=await employeeReplayResponse.json() as {replayed:boolean};assert.equal(employeeReplayBody.replayed,true);
@@ -1603,9 +1649,20 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  const sourceCounts:Record<string,number>={};for(const table of ['memberships','teams','team_members','categories','cost_centers','expense_reports','expense_lines','receipts','receipt_jobs','report_revisions','report_approvals','report_comments','report_comment_history','export_batches','delivery_jobs','csv_import_batches','report_due_reminders'])sourceCounts[table]=Number((await query(`SELECT count(*)::int AS n FROM "${table}" WHERE company_id=$1`,[company])).rows[0].n);const sourceBytes=(await query('SELECT id,original FROM receipts WHERE company_id=$1 ORDER BY id',[company])).rows.map(r=>({id:r.id,digest:createHash('sha256').update(r.original as Buffer).digest('hex')}));
  const sourceReport=(await query('SELECT id,title,created_at FROM expense_reports WHERE company_id=$1 AND id=$2',[company,id])).rows[0];const restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.restored,true);assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));
  const legacy=structuredClone(backup);
+ assert.ok(backup.tables.csv_import_batches.some((row:{id:string})=>row.id===applied.batchId));
+ assert.ok(backup.tables.csv_import_batches.every((row:{status:string;csv:string})=>row.status==='applied'&&row.csv===''));
+ const legacyApplied=legacy.tables.csv_import_batches.find((row:{id:string})=>row.id===applied.batchId);
+ legacyApplied.csv=categoryCsv;
+ const legacyPreview=(await query('SELECT * FROM csv_import_batches WHERE id=$1',[widePreview.batchId])).rows[0];
+ assert.equal(legacyPreview.status,'previewed');
+ legacy.tables.csv_import_batches.push(legacyPreview);
  assert.ok(legacy.tables.report_due_reminders.length,'legacy fixture includes a reminder row');
  for(const reminder of legacy.tables.report_due_reminders)delete reminder.report_revision;
  const legacyRestore=await result(await restorePOST(request('/api/recovery','admin',signBackup(legacy))));
+ assert.equal(legacyRestore.counts.csv_import_batches,backup.tables.csv_import_batches.length);
+ const savedImport=(await query('SELECT csv,result FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2',[legacyRestore.companyId,categoryKey])).rows[0];
+ assert.equal(savedImport.csv,'');
+ assert.deepEqual(savedImport.result,replay.result);
  assert.equal(legacyRestore.counts.report_due_reminders,legacy.tables.report_due_reminders.length);
  const legacyReminders=await query('SELECT report_revision FROM report_due_reminders WHERE company_id=$1',[legacyRestore.companyId]);
  assert.ok(legacyReminders.rows.every(row=>row.report_revision===0));
