@@ -34,8 +34,8 @@ export async function verifyReportDraftRecovery(page, {
   const expectPoll = expect.configure({ timeout: 12000 });
   const readNotice = page.locator('#claim-report-read-feedback');
   const actionNotice = page.locator('#claim-report-action-feedback');
-  const connectionError = 'Could not connect to Neander Expenses. Check your connection and try again.';
-  const unconfirmedSave = 'Neander Expenses could not confirm this save. It may already have been saved. Check the report before retrying.';
+  const connectionError = 'Could not connect to Neander Expense Management. Check your connection and try again.';
+  const unconfirmedSave = 'Neander Expense Management could not confirm this save. It may already have been saved. Check the report before retrying.';
   const ownerList = request => matchesRead(request, null, owner.memberId);
   const ownerDetail = request => matchesRead(request, reportId, owner.memberId);
 
@@ -93,7 +93,7 @@ export async function verifyReportDraftRecovery(page, {
   });
   console.info('PASS: a timed-out detail read keeps the report and both drafts open through retry.');
 
-  const policyError = 'Open this receipt or report from Neander Expenses.';
+  const policyError = 'Open this receipt or report from Neander Expense Management.';
   await checkDetailFailure(route => route.fulfill({ status: 403, json: { error: policyError } }), async () => {
     await expectPoll(readNotice).toHaveText(policyError);
     await expectDraftsRestored();

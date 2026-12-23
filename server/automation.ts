@@ -35,9 +35,9 @@ const reminderRecipients = `
     AND (m.id=r.owner_id OR ${reviewerAssignment('m.id','m.role',true)})
 `;
 const reminderDateChanged = 'Report due date changed before this reminder was sent';
-const reminderSubject = 'Neander Expenses report due date reminder · ';
+const reminderSubject = 'Neander Expense Management report due date reminder · ';
 const reminderText = (title:string, dueDate:string, reportId:string) =>
-  `The due date for your Neander Expenses report “${title}” is ${dueDate}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(reportId)}`;
+  `The due date for your Neander Expense Management report “${title}” is ${dueDate}. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(reportId)}`;
 const reminderDays = `CASE WHEN r.due_date-current_date>=2 THEN 7 WHEN r.due_date-current_date=1 THEN 1
   WHEN r.due_date-current_date=0 THEN 0 ELSE -7*((current_date-r.due_date+6)/7) END`;
 // A legacy message has no revision in its key. Timestamps cannot identify
@@ -377,7 +377,7 @@ async function attempt(client: PoolClient, id: string, result: Delivery) {
 }
 export function authenticateTick(request: Request) {
   const secret=tickToken(false);
-  if(!secret)throw new HttpError(503,'Neander Expenses job authentication is not configured.');
+  if(!secret)throw new HttpError(503,'Neander Expense Management job authentication is not configured.');
   const header=request.headers.get('authorization')??'';
   if(matchesTick(header,tickToken(true)!))return true;
   if(matchesTick(header,secret))return false;
@@ -513,7 +513,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
     try {
       result=await deliver(job,transport);
     } catch {
-      result={status:'uncertain',detail:'Neander Expenses could not read or finalize the queued request'};
+      result={status:'uncertain',detail:'Neander Expense Management could not read or finalize the queued request'};
     }
     if (!result) continue;
     let delivery = result;

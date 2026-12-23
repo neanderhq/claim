@@ -85,7 +85,7 @@ async function withPasswordMutation<T>(email:string,work:(client:PoolClient)=>Pr
   pool=getPasswordMutationPool(),waitForReservation=false) {
   const attempt=async()=>{
     const client=await pool.connect().catch(()=>{
-      throw new HttpError(503,'Neander Expenses account services are busy. Try again shortly.');
+      throw new HttpError(503,'Neander Expense Management account services are busy. Try again shortly.');
     });
     try {
       await client.query('BEGIN');
@@ -116,7 +116,7 @@ async function queuePasswordReset(email:string) {
     });
     if(complete)return;
     const remaining=deadline-Date.now();
-    if(remaining<=0)throw new HttpError(503,'Neander Expenses account services are busy. Try again shortly.');
+    if(remaining<=0)throw new HttpError(503,'Neander Expense Management account services are busy. Try again shortly.');
     await delay(Math.min(wait,remaining));
     wait=Math.min(wait*2,250);
   }
@@ -172,7 +172,7 @@ export async function eligibleVersionedAccountLink(client:PoolClient,identifier:
     WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier,id])).rowCount);
 }
 
-function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Neander Expenses account.');}
+function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Neander Expense Management account.');}
 function validPassword(value:unknown) {
   if(typeof value!=='string'||value.length<12||value.length>128)throw new HttpError(400,'Enter a password between 12 and 128 characters.');
   return value;
@@ -188,7 +188,7 @@ function redirectPath(value:unknown,fallback:string) {
     const target=new URL(String(value),appOrigin());
     if(target.origin===appOrigin())return safeNextPath(target.pathname+target.search)||fallback;
   } catch {}
-  throw new HttpError(403,'Open Neander Expenses from its configured address and try again.');
+  throw new HttpError(403,'Open Neander Expense Management from its configured address and try again.');
 }
 
 async function profile(email:string, client?:PoolClient):Promise<Profile|undefined>{
@@ -224,7 +224,7 @@ async function finishRecovery(client:PoolClient,id:string) {
 async function linkProfile(client:PoolClient,id:string,uid:string) {
   await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-identity-uid'),hashtext($1))",[uid]);
   const linked=await client.query('SELECT user_id FROM auth_account WHERE provider_id=$1 AND account_id=$2',[identityProvider,uid]);
-  if(linked.rowCount&&linked.rows[0].user_id!==id)throw new HttpError(409,'This identity already belongs to another Neander Expenses profile.');
+  if(linked.rowCount&&linked.rows[0].user_id!==id)throw new HttpError(409,'This identity already belongs to another Neander Expense Management profile.');
   if(!linked.rowCount)await client.query('INSERT INTO auth_account (id,account_id,provider_id,user_id) VALUES ($1,$2,$3,$4)',[randomUUID(),uid,identityProvider,id]);
   await client.query("UPDATE auth_account SET password=NULL,updated_at=now() WHERE user_id=$1 AND provider_id='credential'",[id]);
 }
@@ -279,8 +279,8 @@ async function issueLink(client:PoolClient,p:Pick<Profile,'id'|'email'>,kind:'ve
   target.searchParams.set('token',token);
   if(kind==='verify-email')target.searchParams.set('callbackURL',callback);
   await writeAccountLink(client,identifier,p.id,expiry,p.id);
-  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Neander Expenses',text:`Verify your email for Neander Expenses: ${target.href}`},'verification:'+identifier,client);
-  else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Neander Expenses',text:`Reset your Neander Expenses password (expires in one hour): ${target.href}`},'reset:'+identifier,client);
+  if(kind==='verify-email')await queueEmail({accountId:p.id,expiresAt:+expiry,verification:true,to:p.email,subject:'Verify your email · Neander Expense Management',text:`Verify your email for Neander Expense Management: ${target.href}`},'verification:'+identifier,client);
+  else await queueEmail({accountId:p.id,expiresAt:+expiry,resetIdentifier:identifier,to:p.email,subject:'Reset your password · Neander Expense Management',text:`Reset your Neander Expense Management password (expires in one hour): ${target.href}`},'reset:'+identifier,client);
 }
 async function activeEnrollmentInvitation(email:string,next:string) {
   const destination=new URL(next,appOrigin());
@@ -489,11 +489,11 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
       const priority=invitationId ? ':invited:'+invitationId : companySetup ? ':setup' : '';
       const {target,identifier,expiresAt}=await enrollmentLink(client,email,next,{priority});
       const eventKey=enrollmentPrefix+identifier+(invitationId ? ':'+invitationId : '');
-      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Neander Expenses',text:`Verify your email and choose your password for Neander Expenses: ${target.href}`},eventKey,client);
+      const queued=await queueEmail({enrollmentIdentifier:identifier,enrollmentInvitationId:invitationId,expiresAt,verification:true,to:email,subject:'Verify your email · Neander Expense Management',text:`Verify your email and choose your password for Neander Expense Management: ${target.href}`},eventKey,client);
       if(!queued)await client.query('DELETE FROM auth_verification WHERE identifier=$1',[identifier]);
       return queued;
     });
-    if(!emailQueued)throw new HttpError(503,'Neander Expenses could not queue your signup email. Try again.');
+    if(!emailQueued)throw new HttpError(503,'Neander Expense Management could not queue your signup email. Try again.');
     return Response.json({success:true});
   }
   if(action==='complete-sign-up') {
@@ -505,7 +505,7 @@ export async function authPost(request:Request,action:AuthPostAction,body:Record
     await limit(`auth:/api/auth/${action}:${email}`,40);
     if(validEmail(body.email)!==email)throw new HttpError(400,'This link does not match the email address you entered.');
     const signupKey=process.env.BETTER_AUTH_SECRET;
-    if(!signupKey||signupKey.length<32)throw new HttpError(503,'Neander Expenses account services are not configured yet.');
+    if(!signupKey||signupKey.length<32)throw new HttpError(503,'Neander Expense Management account services are not configured yet.');
     const existingProfile=async (client?:PoolClient)=>{
       const p=await profile(email,client);
       if(user_id&&p?.id!==user_id)throw invalidLink();

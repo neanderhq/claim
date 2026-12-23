@@ -1,6 +1,6 @@
 {
   "slug": "claim",
-  "name": "Neander Expenses",
+  "name": "Neander Expense Management",
   "lifecycle": "template",
   "initialRepositoryVisibility": "private",
   "deliveryAccepted": true,

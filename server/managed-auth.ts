@@ -4,17 +4,17 @@ import { appOrigin } from './config';
 import { HttpError } from './http';
 import { importTenantPasswordUser, withEnrollmentSlot } from './tenant-password-enrollment';
 
-const invalidCredentials = 'Sign in with the email and password for your Neander Expenses account.';
+const invalidCredentials = 'Sign in with the email and password for your Neander Expense Management account.';
 
 function configuration() {
   const projectId = process.env.NEANDER_AUTH_PROJECT_ID;
   const tenantId = process.env.NEANDER_AUTH_TENANT_ID;
   const apiKey = process.env.NEANDER_AUTH_API_KEY;
   const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-  if (!projectId || !tenantId || !apiKey) throw new HttpError(503,'Neander Expenses identity has not been provisioned.');
+  if (!projectId || !tenantId || !apiKey) throw new HttpError(503,'Neander Expense Management identity has not been provisioned.');
   if (emulator && (!['127.0.0.1','localhost'].includes(new URL(appOrigin()).hostname) ||
       !/^(127\.0\.0\.1|localhost|host\.docker\.internal):\d{1,5}$/.test(emulator))) {
-    throw new HttpError(503,'Neander Expenses identity has not been provisioned.');
+    throw new HttpError(503,'Neander Expense Management identity has not been provisioned.');
   }
   return {projectId,tenantId,apiKey,emulator};
 }
@@ -61,9 +61,9 @@ export async function passwordSignIn(email: string, password: string) {
       throw new HttpError(401,invalidCredentials);
     }
     if(reason==='TOO_MANY_ATTEMPTS_TRY_LATER')throw new HttpError(429,'Too many sign-in attempts. Try again shortly.');
-    throw new HttpError(503,'Neander Expenses identity is temporarily unavailable.');
+    throw new HttpError(503,'Neander Expense Management identity is temporarily unavailable.');
   }
-  if(typeof payload.idToken!=='string')throw new HttpError(503,'Neander Expenses identity is temporarily unavailable.');
+  if(typeof payload.idToken!=='string')throw new HttpError(503,'Neander Expense Management identity is temporarily unavailable.');
   const claims=await tenantAuth().verifyIdToken(payload.idToken,true);
   if(claims.email?.toLowerCase()!==email)throw new HttpError(401,invalidCredentials);
   return claims;
