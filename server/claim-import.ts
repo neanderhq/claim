@@ -11,6 +11,7 @@ import { assertInvitationCapacity } from './invitation-budget';
 
 type ImportType='employees'|'categories'|'expenses';
 type Parsed={row:number;values:Record<string,string>;errors:string[];duplicates:string[]};
+export const importPreviewQuota={count:50,bytes:8*1024*1024};
 const digest=(v:string)=>createHash('sha256').update(v).digest('hex');
 const columns:Record<ImportType,string[]>={employees:['email','role','team_id'],categories:['name','threshold_minor'],expenses:['report_id','merchant','expense_date','category_id','purpose','amount','currency','rate','rate_date','billable','cost_center_id','notes']};
 function parse(type:ImportType,csv:string){
@@ -60,12 +61,31 @@ export async function handleImport(request:Request){
     await assertWritable(c,a.company_id);
     const active=(await c.query('SELECT role FROM memberships WHERE id=$1 AND company_id=$2 AND user_id=$3 AND active FOR SHARE',[a.id,a.company_id,a.user_id])).rows[0];if(!active)throw new HttpError(403,'Company access is no longer active.');
     if((type==='employees'||type==='categories')&&active.role!=='admin')throw new HttpError(403,'Only administrators can import employees or categories.');
-    const old=(await c.query('SELECT * FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2 FOR UPDATE',[a.company_id,key])).rows[0];
+    // Use the company lock for expiry, admission and applying an import.
+    await c.query(`DELETE FROM csv_import_batches WHERE company_id=$1 AND status='previewed'
+      AND created_at<=statement_timestamp()-interval '24 hours'`,[a.company_id]);
+    const old=(await c.query(`SELECT id,created_by,sha256,import_type,status,CASE WHEN status='applied' THEN result END AS result
+      FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2 FOR UPDATE`,[a.company_id,key])).rows[0];
     if(old){if(old.created_by!==a.id)throw new HttpError(409,'Import key belongs to another user.');if(old.sha256!==fileHash||old.import_type!==type)throw new HttpError(409,'This idempotency key was already used for different import contents.');if(old.status==='applied')return Response.json({batchId:old.id,applied:true,result:old.result,replayed:true});}
     const rows=await inspect(c,a,type,csv),errors=rows.filter(r=>r.errors.length),preview={rows:rows.map(r=>({row:r.row,values:r.values,errors:r.errors,duplicates:r.duplicates})),valid:rows.length-errors.length,errorCount:errors.length};
     const batchId=old?.id??randomUUID();
-    if(!old)await c.query("INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv) VALUES($1,$2,$3,$4,$5,$6,$7)",[batchId,a.company_id,a.id,type,key,fileHash,csv]);
-    if(body.action!=='apply'){await c.query('UPDATE csv_import_batches SET result=$1::jsonb WHERE id=$2',[JSON.stringify(preview),batchId]);return Response.json({batchId,...preview});}
+    if(body.action!=='apply'){
+      const payload=JSON.stringify(preview);
+      // Exclude the replaced row and measure both payloads in their stored form.
+      const {rows:[usage]}=await c.query<{count:number;bytes:string}>(`
+        SELECT count(*)::int AS count,
+          COALESCE(sum(octet_length(csv)::bigint+COALESCE(octet_length(result::text),0)),0)
+            + octet_length($3::text) + octet_length(($4::jsonb)::text) AS bytes
+        FROM csv_import_batches WHERE company_id=$1 AND status='previewed' AND id<>$2`,
+        [a.company_id,batchId,csv,payload]);
+      if(usage.count>=importPreviewQuota.count||Number(usage.bytes)>importPreviewQuota.bytes){
+        return Response.json({error:'This company has reached its saved CSV preview limit. Apply a valid preview or wait for previews to expire.'},{status:429});
+      }
+      await c.query(`INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv,result)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb) ON CONFLICT(id) DO UPDATE SET result=EXCLUDED.result`,
+        [batchId,a.company_id,a.id,type,key,fileHash,csv,payload]);
+      return Response.json({batchId,...preview});
+    }
     if(errors.length)throw new HttpError(409,'Fix the row errors before applying this CSV import.');
     if(type==='employees')await assertInvitationCapacity(c,a.company_id,rows.length);
     const applied:string[]=[];
@@ -84,7 +104,11 @@ export async function handleImport(request:Request){
       }
     }
     if(type==='expenses')for(const reportId of [...new Set(rows.map(r=>uuid(r.values.report_id)))])await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2',[a.company_id,reportId]);
-    const result={batchId,appliedCount:applied.length,ids:applied};await c.query("UPDATE csv_import_batches SET status='applied',result=$1::jsonb,applied_at=now() WHERE id=$2",[JSON.stringify(result),batchId]);
+    const result={batchId,appliedCount:applied.length,ids:applied};
+    await c.query(`INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv,status,result,applied_at)
+      VALUES($1,$2,$3,$4,$5,$6,'','applied',$7::jsonb,now())
+      ON CONFLICT(id) DO UPDATE SET csv='',status='applied',result=EXCLUDED.result,applied_at=EXCLUDED.applied_at`,
+      [batchId,a.company_id,a.id,type,key,fileHash,JSON.stringify(result)]);
     return Response.json({...result,applied:true});
   });
 }

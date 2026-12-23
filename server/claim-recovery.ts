@@ -98,8 +98,10 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
  for(const [tableIndex,table] of tables.entries()){
   // Project binary-free rows before converting to JSON.
   const columns=table==='receipts'?'id,company_id,line_id,filename,mime,size,sha256,uploaded_by,created_at'
-   :table==='export_batches'?'id,company_id,version,created_by,created_at,report_revision_ids,csv_sha256,pdf_sha256':'*';
-  const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)':'company_id=$1';
+   :table==='export_batches'?'id,company_id,version,created_by,created_at,report_revision_ids,csv_sha256,pdf_sha256'
+   :table==='csv_import_batches'?"id,company_id,created_by,import_type,idempotency_key,sha256,''::text AS csv,status,result,created_at,applied_at":'*';
+  const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)'
+   :table==='csv_import_batches'?"company_id=$1 AND status='applied'":'company_id=$1';
   append(`${tableIndex?',':''}"${table}":[`);
   const order=table==='receipts'?'ORDER BY t.id ':'';
   // A metadata fetch returns at most 32 rows of 128 KiB each. Fetch larger
@@ -358,7 +360,7 @@ function rewrite(table:Table,row:RecoveryRow,newCompany:string,m:Record<string,M
  }
  if(table==='export_batches'&&Array.isArray(v.report_revision_ids))v.report_revision_ids=(v.report_revision_ids as unknown[]).map(value=>{const revision=object(value);if('reportId'in revision)revision.reportId=mapped(m,'expense_reports',revision.reportId);if('revisionId'in revision)revision.revisionId=mapped(m,'report_revisions',revision.revisionId);return revision;});
  if(table==='report_audit_links'||table==='foundation_audit'){const mapId=(value:unknown)=>{for(const byTable of Object.values(m))if(byTable.has(String(value)))return byTable.get(String(value));return value;};if(table==='foundation_audit'&&typeof v.target==='string')v.target=mapId(v.target);if(table==='report_audit_links'&&typeof v.detail==='string')v.detail=v.detail.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi,id=>String(mapId(id)));}
- if(table==='delivery_jobs'){v.status='cancelled';v.event_key=`restored:${newCompany}:${v.id}`;v.managed_request=null;v.managed_phase=null;}
+ if(table==='delivery_jobs'){v.status='cancelled';v.event_key=`restored:${newCompany}:${v.id}`;v.managed_request=null;v.managed_phase=null;v.approval_receipt_started_at=null;}
  return v;
 }
 async function insertRow(c:PoolClient,table:Table,row:RecoveryRow,restorerId:string,columnCache:Map<Table,Set<string>>){
@@ -426,6 +428,8 @@ export async function restoreCompanyBackup(a:Actor,raw:string,runTransaction=tra
  const backup=parsed as RecoveryRow,supplied=backup.signature;delete backup.signature;if(backup.format!=='claim-company-backup-v1'||typeof supplied!=='string'||! /^[0-9a-f]{64}$/.test(supplied))throw new HttpError(400,'Backup signature is invalid.');const expected=Buffer.from(sign(backup),'hex'),actual=Buffer.from(supplied,'hex');if(expected.length!==actual.length||!timingSafeEqual(expected,actual))throw new HttpError(400,'Backup signature is invalid.');
  if(backup.companyId!==a.company_id)throw new HttpError(403,'Restore a backup created for the currently selected company.');
  const data=backup.tables as Data;if(!data||tables.some(t=>!Array.isArray(data[t])))throw new HttpError(400,'Backup is missing company tables.');
+ // Legacy v1 backups contain preview rows and may include the original CSV on applied rows.
+ data.csv_import_batches=data.csv_import_batches.filter(row=>row.status!=='previewed').map(row=>({...row,csv:''}));
  if(!Array.isArray(backup.bytes)||backup.bytes.length!==data.receipts.length||!Array.isArray(backup.manifest)||backup.manifest.length!==data.receipts.length)throw new HttpError(400,'Backup receipt manifest is incomplete.');
  const byteRows=backup.bytes as ReceiptBytes[],summaryRows=backup.manifest as ReceiptSummary[];
  const receiptManifest=new Map<string,ReceiptBytes>(byteRows.map(r=>[String(r.id),r]));if(receiptManifest.size!==data.receipts.length)throw new HttpError(400,'Backup receipt manifest contains duplicate IDs.');

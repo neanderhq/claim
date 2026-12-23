@@ -28,6 +28,7 @@ import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, round
 import { parseCsv } from '../lib/csv';
 import { seal, sealRequest, unseal } from '../server/email';
 import { transaction } from '../server/transaction';
+import { importPreviewQuota } from '../server/claim-import';
 import { seedSyntheticCompany } from '../scripts/seed-synthetic';
 import { startAwsFixture } from '../scripts/test-native-aws.mjs';
 const origin='http://127.0.0.1:3000';
@@ -141,6 +142,45 @@ before(async()=>{
 });
 beforeEach(async()=>{for(const p of Object.values(people))for(const key of [`member:${p.id}`,`claim-read:${p.id}`])await query('DELETE FROM request_limits WHERE key=$1',[createHash('sha256').update(key).digest('hex')]);});
 after(async()=>{await Promise.all([getPool().end(),getCommentNoticeReservationPool().end()]);});
+
+test('company CSV previews enforce byte and count quotas and expire without blocking backup',async()=>{
+ const prefix=`preview-quota-${randomUUID()}`;
+ const csv='report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes\ninvalid,Train,,,,,,,,,,Fictional preview';
+ const preview=(key:string,who='owner')=>importPOST(request('/api/import',who,{
+  type:'expenses',csv,
+ },{'Idempotency-Key':`${prefix}-${key}`}));
+ const seed=(count:number,bytes:number)=>query(`
+  INSERT INTO csv_import_batches(id,company_id,created_by,import_type,idempotency_key,sha256,csv)
+  SELECT gen_random_uuid(),$1,$2,'expenses',$3||'-seed-'||n,repeat('a',64),repeat('x',$5)
+  FROM generate_series(1,$4::int) AS n`,[company,people.owner.id,prefix,count,bytes]);
+ const removeFixtures=()=>query('DELETE FROM csv_import_batches WHERE idempotency_key LIKE $1',[`${prefix}-%`]);
+ try {
+  // Leave room for the request CSV alone. The parsed result also counts towards the quota.
+  await seed(1,importPreviewQuota.bytes-Buffer.byteLength(csv));
+  await result(await preview('byte-limit'),429);
+  assert.equal((await query('SELECT count(*)::int AS n FROM csv_import_batches WHERE company_id=$1 AND idempotency_key LIKE $2',[company,`${prefix}-%`])).rows[0].n,1);
+  const backup=await result(await backupGET(request('/api/recovery','admin')));
+  assert.deepEqual(backup.tables.csv_import_batches,[]);
+  await removeFixtures();
+
+  await seed(importPreviewQuota.count-1,1);
+  const candidates=['first','second'];
+  const responses=await Promise.all(candidates.map(key=>preview(key)));
+  assert.deepEqual(responses.map(response=>response.status).sort(),[200,429]);
+  const acceptedIndex=responses.findIndex(response=>response.ok);
+  const accepted=await result(responses[acceptedIndex]);
+  assert.equal(accepted.errorCount,1);
+  const repeated=await result(await preview(candidates[acceptedIndex]));
+  assert.equal(repeated.batchId,accepted.batchId,'repeating a key uses its existing quota slot');
+  assert.equal((await result(await preview('other-company','foreignQuota'))).errorCount,1);
+  await query("UPDATE csv_import_batches SET created_at=now()-interval '25 hours' WHERE id=$1",[accepted.batchId]);
+  const renewed=await result(await preview(candidates[acceptedIndex]));
+  assert.notEqual(renewed.batchId,accepted.batchId);
+  assert.equal((await query('SELECT id FROM csv_import_batches WHERE id=$1',[accepted.batchId])).rowCount,0);
+ } finally {
+  await removeFixtures();
+ }
+});
 
 async function withCommentMailFixture(
  run:(aws:Awaited<ReturnType<typeof startAwsFixture>>)=>Promise<void>,
@@ -920,6 +960,171 @@ test('withdrawal, changes requested and inactive approver reassignment create au
  const selfOwned=await create('manager');v=await view(selfOwned,'manager');await mutate({action:'line',reportId:selfOwned,version:v.report.version,merchant:'Synthetic cafe',expenseDate:'2026-11-23',categoryId:category,purpose:'Self approval check',amount:'2.00',currency:'EUR'},'manager');v=await view(selfOwned,'manager');await mutate({action:'submit',reportId:selfOwned,version:v.report.version},'manager');v=await view(selfOwned,'manager');await mutate({action:'start_review',reportId:selfOwned,version:v.report.version,revision:1},'manager',403);
 });
 
+test('approval notices retire before delivery and retain receipts for submitted requests',async()=>{
+ const report=await create();
+ const recipient='approval-notice@example.invalid', manager=people.manager;
+ const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[manager.userId]);
+ const notices=()=>query<{id:string;status:string;attempts:number;managed_phase:string|null;receipt_started_at:string|null}>(`
+   SELECT j.id,j.status,j.attempts,j.managed_phase,
+     j.approval_receipt_started_at::text AS receipt_started_at FROM report_approvals a
+   JOIN delivery_jobs j ON j.company_id=a.company_id AND j.event_key='approval:' || a.id::text
+   WHERE a.company_id=$1 AND a.report_id=$2 ORDER BY a.revision
+ `,[company,report]);
+ const withdraw=async()=>mutate({action:'withdraw',reportId:report,version:(await view(report)).report.version});
+ await query('UPDATE auth_user SET email=$1 WHERE id=$2',[recipient,manager.userId]);
+ try {
+  const draft=await add(report,{amount:'2.00'});
+  await mutate({action:'submit',reportId:report,version:draft.report.version});
+  await withdraw();
+  const {rows:[retired]}=await notices();
+  assert.deepEqual([retired.status,retired.attempts],['cancelled',0]);
+
+  await mutate({action:'submit',reportId:report,version:(await view(report)).report.version});
+  const {rows:[,current]}=await notices();
+  assert.equal(current.status,'pending');
+  // Model an unsent job carried over from the old outbox alongside the current notice.
+  await query("UPDATE delivery_jobs SET status='pending',next_at='-infinity',created_at='2001-01-01' WHERE id=$1",[retired.id]);
+  // A long wait before the first attempt must not eat into the receipt window.
+  await query("UPDATE delivery_jobs SET next_at='-infinity',created_at=now()-interval '49 hours' WHERE id=$1",[current.id]);
+  assert.equal(current.receipt_started_at,null);
+  await withCommentMailFixture(async aws=>{
+   assert.equal((await runJobs(fetch,1,'company')).processed,1);
+   const {rows:[stale,reserved]}=await notices();
+   assert.deepEqual([stale.status,stale.attempts],['cancelled',0]);
+   assert.deepEqual([reserved.status,reserved.managed_phase,reserved.attempts],['retry','unknown',1]);
+   assert.ok(reserved.receipt_started_at);
+   assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+current.id]);
+
+   await withdraw();
+   const {rows:[,unknown]}=await notices();
+   assert.deepEqual([unknown.status,unknown.managed_phase],['retry','unknown']);
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[current.id]);
+   assert.equal((await runJobs(fetch,1,'company')).processed,1);
+   assert.deepEqual(aws.receiptReads,['claim-'+current.id]);
+   assert.equal(aws.emailRequests.length,1);
+   const {rows:[,reconciled]}=await notices();
+   assert.deepEqual([reconciled.status,reconciled.attempts],['provider_accepted',1]);
+   assert.equal(reconciled.receipt_started_at,reserved.receipt_started_at);
+  },{emailResponses:['lost']});
+ } finally {
+  await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,manager.userId]);
+ }
+});
+
+test('approval notice admission and retries share a company backlog limit',async()=>{
+ const who='foreignQuota', owner=people[who], reviewer=people.foreignAdmin;
+ const {rows:[{currency}]}=await query<{currency:string}>('SELECT currency FROM companies WHERE id=$1',[second]);
+ const fixtureCategory=randomUUID();
+ await query("INSERT INTO categories(id,company_id,name) VALUES($1,$2,'Approval backlog fixture')",[fixtureCategory,second]);
+ const fixture=await query<{id:string;event_key:string}>(`
+  WITH reports AS (
+   INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision)
+   SELECT gen_random_uuid(),$1,$2,'Synthetic approval backlog',$4,'submitted',1
+   FROM generate_series(1,100) RETURNING id
+  ), approvals AS (
+   INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id)
+   SELECT gen_random_uuid(),$1,id,1,'manager',$3 FROM reports RETURNING id,report_id
+  )
+  INSERT INTO delivery_jobs(id,company_id,event_key,payload,next_at,status)
+  SELECT gen_random_uuid(),$1,'approval:' || id::text,$5,'infinity',
+    CASE WHEN row_number() OVER (ORDER BY id)=1 THEN 'failed' ELSE 'pending' END
+  FROM approvals RETURNING id,event_key
+ `,[second,owner.id,reviewer.id,currency,seal({to:'approval-budget@example.invalid',subject:'Fixture',text:'Fixture'})]);
+ const ids=fixture.rows.map(({id})=>id), keys=fixture.rows.map(({event_key})=>event_key);
+ const notices=(report:string)=>query<{id:string;status:string}>(`
+   SELECT j.id,j.status FROM report_approvals a
+   JOIN delivery_jobs j ON j.company_id=a.company_id AND j.event_key='approval:' || a.id::text
+   WHERE a.company_id=$1 AND a.report_id=$2
+ `,[second,report]);
+ const retryFixture=async(status:number)=>{
+  const failed=(await query<{id:string}>("SELECT id FROM delivery_jobs WHERE id=ANY($1) AND status='failed'",[ids])).rows[0];
+  await result(await settingsPOST(request('/api/settings','foreignAdmin',{action:'retryDelivery',id:failed.id})),status);
+ };
+ const draftSubmission=async()=>{
+  const reportId=await create(who);
+  const draft=await add(reportId,{amount:'2.00',currency,categoryId:fixtureCategory,costCenterId:null},who);
+  return {action:'submit',reportId,version:draft.report.version};
+ };
+ try {
+  const drafts=[await draftSubmission(),await draftSubmission()];
+  const submissions=await Promise.all(drafts.map(draft=>mutate(draft,who)));
+  assert.deepEqual(submissions.map(({state})=>state),['submitted','submitted']);
+  const queued=await Promise.all(drafts.map(({reportId})=>notices(reportId)));
+  assert.equal(queued.flatMap(({rows})=>rows).length,1);
+  await retryFixture(409);
+
+  const other=await create(), draft=await add(other,{amount:'2.00'});
+  await mutate({action:'submit',reportId:other,version:draft.report.version});
+  const eligible=(await query(`
+   SELECT j.id FROM delivery_jobs j JOIN report_approvals a ON j.event_key='approval:' || a.id::text
+   WHERE j.company_id=$1 AND a.report_id=$2 AND j.status='pending'
+  `,[company,other])).rows[0];
+  assert.ok(eligible);
+  await mutate({action:'withdraw',reportId:other,version:(await view(other)).report.version});
+
+  const admitted=drafts[queued.findIndex(({rows})=>rows.length>0)].reportId;
+  await mutate({action:'withdraw',reportId:admitted,version:(await view(admitted,who)).report.version},who);
+  assert.equal((await notices(admitted)).rows[0].status,'cancelled');
+  await retryFixture(200);
+
+  // A full legacy outbox must leave room for a current notice even before a worker runs.
+  await query("UPDATE report_approvals SET decision='revoked' WHERE company_id=$1 AND ('approval:' || id::text)=ANY($2)",[second,keys]);
+  const afterUpgrade=await draftSubmission();
+  await mutate(afterUpgrade,who);
+  assert.equal((await notices(afterUpgrade.reportId)).rows[0].status,'pending');
+  await mutate({action:'withdraw',reportId:afterUpgrade.reportId,version:(await view(afterUpgrade.reportId,who)).report.version},who);
+
+  const receiptId=ids[0], recipient='approval-budget@example.invalid';
+  const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[reviewer.userId]);
+  const storedRequest=sealRequest(JSON.stringify({to:[recipient],subject:'Fixture',text:'Fixture'}));
+  await query(`
+   UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$3,attempts=1,
+     approval_receipt_started_at=now(),
+     next_at=CASE WHEN id=$2 THEN '-infinity'::timestamptz ELSE 'infinity'::timestamptz END
+   WHERE id=ANY($1)
+  `,[ids,receiptId,storedRequest]);
+  const blocked=await draftSubmission();
+  await mutate(blocked,who);
+  assert.equal((await notices(blocked.reportId)).rowCount,0);
+  await query('UPDATE auth_user SET email=$1 WHERE id=$2',[recipient,reviewer.userId]);
+  try {
+   await withCommentMailFixture(async aws=>{
+    await runJobs(fetch,1,'company');
+    assert.deepEqual(aws.receiptReads,['claim-'+receiptId]);
+    assert.equal(aws.emailRequests.length,0);
+
+    await query("UPDATE delivery_jobs SET approval_receipt_started_at=now()-interval '49 hours',next_at='-infinity' WHERE id=ANY($1)",[ids]);
+    const fresh=await draftSubmission();
+    await mutate(fresh,who);
+    const {rows:[queued]}=await notices(fresh.reportId);
+    assert.equal(queued.status,'pending');
+    await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[queued.id]);
+    assert.equal((await runJobs(fetch,1,'company')).processed,1);
+    assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+queued.id]);
+    assert.deepEqual(aws.receiptReads,['claim-'+receiptId]);
+    const {rows:[expired]}=await query<{
+     status:string;attempts:number;parked:boolean;managed_phase:string;managed_request:string;last_error:string;
+    }>(`
+     SELECT status,attempts,next_at='infinity' AS parked,managed_phase,managed_request,last_error
+     FROM delivery_jobs WHERE id=$1
+    `,[receiptId]);
+    assert.deepEqual([expired.status,expired.attempts,expired.parked,expired.managed_phase,expired.managed_request],
+     ['uncertain',1,true,'unknown',storedRequest]);
+    assert.match(expired.last_error,/receipt lookup window ended without confirmation/);
+   });
+  } finally {
+   await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,reviewer.userId]);
+  }
+ } finally {
+  await query('DELETE FROM delivery_attempts WHERE job_id=ANY($1)',[ids]);
+  await query('DELETE FROM delivery_jobs WHERE id=ANY($1)',[ids]);
+  const removed=await query<{report_id:string}>(`
+   DELETE FROM report_approvals WHERE company_id=$1 AND ('approval:' || id::text)=ANY($2) RETURNING report_id
+  `,[second,keys]);
+  await query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2)',[second,removed.rows.map(({report_id})=>report_id)]);
+ }
+});
+
 test('reviewer access follows the current report assignment',async()=>{
  const id=await create(),draft=await add(id,{amount:'3.00'});
  const image=await sharp(await readFile(new URL('fixtures/coffee.png',import.meta.url))).resize(237).png().toBuffer();
@@ -1423,6 +1628,12 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  const applied=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));assert.equal(applied.appliedCount,1);
  const previewReplay=await result(await importPOST(request('/api/import','admin',{type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));assert.equal(previewReplay.replayed,true);assert.equal(previewReplay.result.appliedCount,1);await query("UPDATE memberships SET role='admin' WHERE id=$1",[people.peer.id]);assert.equal((await importPOST(request('/api/import','peer',{type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey}))).status,409);await query("UPDATE memberships SET role='employee' WHERE id=$1",[people.peer.id]);
  const replay=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));assert.equal(replay.replayed,true);assert.equal((await query("SELECT count(*)::int AS n FROM categories WHERE company_id=$1 AND name='Transport'",[company])).rows[0].n,1);
+ assert.deepEqual(replay.result,{batchId:applied.batchId,appliedCount:applied.appliedCount,ids:applied.ids});
+ assert.equal((await query('SELECT csv FROM csv_import_batches WHERE id=$1',[applied.batchId])).rows[0].csv,'');
+ // Simulate an applied record from before raw CSV was discarded on apply.
+ await query("UPDATE csv_import_batches SET csv=$2,created_at=now()-interval '25 hours' WHERE id=$1",[applied.batchId,categoryCsv]);
+ const legacyReplay=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'categories',csv:categoryCsv},{'Idempotency-Key':categoryKey})));
+ assert.deepEqual(legacyReplay,replay,'applied replay survives the preview retention cutoff');
  const badEmployeeKey='bad-employee-'+randomUUID(),badEmployee=await result(await importPOST(request('/api/import','admin',{type:'employees',csv:'email,role,team_id\nnot-an-email,employee,'},{'Idempotency-Key':badEmployeeKey})));assert.equal(badEmployee.errorCount,1);assert.equal((await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:'email,role,team_id\nnot-an-email,employee,'},{'Idempotency-Key':badEmployeeKey}))).status,409);
  const employeeKey='employee-import-'+randomUUID(),employeeCsv=`email,role,team_id\nimport-${randomUUID()}@example.test,employee,`;
  const employeePreview=await result(await importPOST(request('/api/import','admin',{type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})));assert.equal(employeePreview.errorCount,0);const employeeApplied=await result(await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})));assert.equal(employeeApplied.appliedCount,1);const employeeReplayResponse=await importPOST(request('/api/import','admin',{action:'apply',type:'employees',csv:employeeCsv},{'Idempotency-Key':employeeKey})),employeeReplayBody=await employeeReplayResponse.json() as {replayed:boolean};assert.equal(employeeReplayBody.replayed,true);
@@ -1438,9 +1649,20 @@ test('operations filters, comments and reminders, retry-safe CSV, archive restor
  const sourceCounts:Record<string,number>={};for(const table of ['memberships','teams','team_members','categories','cost_centers','expense_reports','expense_lines','receipts','receipt_jobs','report_revisions','report_approvals','report_comments','report_comment_history','export_batches','delivery_jobs','csv_import_batches','report_due_reminders'])sourceCounts[table]=Number((await query(`SELECT count(*)::int AS n FROM "${table}" WHERE company_id=$1`,[company])).rows[0].n);const sourceBytes=(await query('SELECT id,original FROM receipts WHERE company_id=$1 ORDER BY id',[company])).rows.map(r=>({id:r.id,digest:createHash('sha256').update(r.original as Buffer).digest('hex')}));
  const sourceReport=(await query('SELECT id,title,created_at FROM expense_reports WHERE company_id=$1 AND id=$2',[company,id])).rows[0];const restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.restored,true);assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));
  const legacy=structuredClone(backup);
+ assert.ok(backup.tables.csv_import_batches.some((row:{id:string})=>row.id===applied.batchId));
+ assert.ok(backup.tables.csv_import_batches.every((row:{status:string;csv:string})=>row.status==='applied'&&row.csv===''));
+ const legacyApplied=legacy.tables.csv_import_batches.find((row:{id:string})=>row.id===applied.batchId);
+ legacyApplied.csv=categoryCsv;
+ const legacyPreview=(await query('SELECT * FROM csv_import_batches WHERE id=$1',[widePreview.batchId])).rows[0];
+ assert.equal(legacyPreview.status,'previewed');
+ legacy.tables.csv_import_batches.push(legacyPreview);
  assert.ok(legacy.tables.report_due_reminders.length,'legacy fixture includes a reminder row');
  for(const reminder of legacy.tables.report_due_reminders)delete reminder.report_revision;
  const legacyRestore=await result(await restorePOST(request('/api/recovery','admin',signBackup(legacy))));
+ assert.equal(legacyRestore.counts.csv_import_batches,backup.tables.csv_import_batches.length);
+ const savedImport=(await query('SELECT csv,result FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2',[legacyRestore.companyId,categoryKey])).rows[0];
+ assert.equal(savedImport.csv,'');
+ assert.deepEqual(savedImport.result,replay.result);
  assert.equal(legacyRestore.counts.report_due_reminders,legacy.tables.report_due_reminders.length);
  const legacyReminders=await query('SELECT report_revision FROM report_due_reminders WHERE company_id=$1',[legacyRestore.companyId]);
  assert.ok(legacyReminders.rows.every(row=>row.report_revision===0));
