@@ -5,7 +5,7 @@ import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
 import { inspectReceipt, receiptBody } from './receipts';
-import { queueEmail } from './email';
+import { queueApprovalNotice, queueEmail, retireApprovalNotices } from './email';
 import { assertWritable } from './company-writable';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 import { commentNoticeCapacity, pendingCommentNotices } from './comment-notices';
@@ -395,7 +395,16 @@ async function assignedManager(c:PoolClient,a:Actor,report:Row){
 async function assignFinance(c:PoolClient,a:Actor,report:Row,revision:number,managerId:string){
  const member=(await c.query("SELECT id,role FROM memberships WHERE company_id=$1 AND active AND role='finance' AND id<>$2 AND id<>$3 ORDER BY id LIMIT 1",[a.company_id,report.owner_id,managerId])).rows[0]??(await c.query("SELECT id,role FROM memberships WHERE company_id=$1 AND active AND role='admin' AND id<>$2 AND id<>$3 AND NOT EXISTS(SELECT 1 FROM memberships f WHERE f.company_id=$1 AND f.active AND f.role='finance') ORDER BY id LIMIT 1",[a.company_id,report.owner_id,managerId])).rows[0];
  if(!member)throw new HttpError(409,'No active finance reviewer or fallback administrator is available.');
- const approvalId=randomUUID();await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,'finance',$5)",[approvalId,a.company_id,report.id,revision,member.id]);if(member.role==='admin'){const recipient=(await c.query('SELECT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2',[a.company_id,member.id])).rows[0]?.email;if(recipient)await queueEmail({report:{id:String(report.id),recipientId:member.id,approvalId},to:String(recipient),subject:'A Claim report is ready for finance review',text:`A Claim report has been assigned to you for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`approval:${approvalId}`,c,a.company_id);}
+ const approvalId=randomUUID();
+ await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,'finance',$5)",[approvalId,a.company_id,report.id,revision,member.id]);
+ if(member.role==='admin'){
+  const recipient=(await c.query('SELECT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2',[a.company_id,member.id])).rows[0]?.email;
+  if(recipient)await queueApprovalNotice(c,a.company_id,{
+   report:{id:String(report.id),recipientId:member.id,approvalId},
+   to:String(recipient),subject:'A Claim report is ready for finance review',
+   text:`A Claim report has been assigned to you for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+  });
+ }
 }
 async function submitLocked(c:PoolClient,a:Actor,report:Row){
  if(report.owner_id!==a.id||!['draft','changes_requested'].includes(String(report.state)))throw new HttpError(409,'Only the report owner can submit a draft or requested correction.');
@@ -404,7 +413,11 @@ async function submitLocked(c:PoolClient,a:Actor,report:Row){
  const revision=Number(report.revision)+1,manager=await assignedManager(c,a,report),frozen=await freezeRevision(c,a,report,revision,previous?.id??null),approvalId=randomUUID();
  await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,'manager',$5)",[approvalId,a.company_id,report.id,revision,manager.id]);
  const managerEmail=(await c.query('SELECT email FROM auth_user WHERE id=$1',[manager.user_id])).rows[0]?.email;
- if(managerEmail)await queueEmail({report:{id:String(report.id),recipientId:manager.id,approvalId},to:String(managerEmail),subject:'A Claim report is ready for review',text:`A Claim report has been assigned to you for manager review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`approval:${approvalId}`,c,a.company_id);
+ if(managerEmail)await queueApprovalNotice(c,a.company_id,{
+  report:{id:String(report.id),recipientId:manager.id,approvalId},
+  to:String(managerEmail),subject:'A Claim report is ready for review',
+  text:`A Claim report has been assigned to you for manager review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+ });
  if(manager.role==='admin'){await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,revision,'fallback_approver',a.user_id,`Fallback administrator ${manager.id} assigned because no eligible team manager was available`]);await audit(c,a,'report.fallback_approver.assigned',String(report.id));}
  await c.query("UPDATE expense_reports SET revision=$1,state='submitted',version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3",[revision,a.company_id,report.id]);
  await audit(c,a,'report.submitted',String(report.id));return Response.json({state:'submitted',revision,sha256:frozen.sha256});
@@ -434,6 +447,7 @@ async function decideLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  const decision=body.decision;if(!['approved','changes_requested'].includes(String(decision)))throw new HttpError(400,'Choose approve or request changes.');
  const reason=decision==='changes_requested'?text(body.reason,'Reason',2000):null;
  const changed=await c.query("UPDATE report_approvals SET decision=$1,reason=$2,decided_at=now() WHERE id=$3 AND decision='pending' RETURNING id",[decision,reason,row.id]);if(!changed.rowCount)throw new HttpError(409,'This approval was already decided.');
+ await retireApprovalNotices(c,a.company_id,[row.id]);
  let next:string;
  if(decision==='changes_requested')next='changes_requested';else if(stage==='manager'){next='finance_review';await assignFinance(c,a,report,revision,String(row.approver_id));}else next='approved';
  if(stage==='finance')await c.query('UPDATE report_approvals SET approver_id=$1 WHERE id=$2',[a.id,row.id]);
@@ -450,7 +464,9 @@ async function decideLocked(c:PoolClient,a:Actor,report:Row,body:Row){
 }
 async function withdrawLocked(c:PoolClient,a:Actor,report:Row){
  if(report.owner_id!==a.id||!['submitted','manager_review','finance_review','changes_requested'].includes(String(report.state)))throw new HttpError(409,'Only the owner can withdraw a report awaiting review.');
- const from=Number(report.revision),to=from+1;await c.query("UPDATE report_approvals SET decision='revoked',reason='withdrawn by owner',decided_at=now() WHERE company_id=$1 AND report_id=$2 AND revision=$3 AND decision='pending'",[a.company_id,report.id,from]);
+ const from=Number(report.revision),to=from+1;
+ const revoked=await c.query<{id:string}>("UPDATE report_approvals SET decision='revoked',reason='withdrawn by owner',decided_at=now() WHERE company_id=$1 AND report_id=$2 AND revision=$3 AND decision='pending' RETURNING id",[a.company_id,report.id,from]);
+ await retireApprovalNotices(c,a.company_id,revoked.rows.map(({id})=>id));
  await c.query("UPDATE expense_reports SET state='draft',revision=$1,version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3",[to,a.company_id,report.id]);await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[randomUUID(),a.company_id,report.id,from,to,'withdraw',a.user_id,'Owner withdrew; next submission requires fresh approvals']);await audit(c,a,'report.withdrawn',String(report.id));return Response.json({state:'draft',revision:to});
 }
 async function reviseLocked(c:PoolClient,a:Actor,report:Row){
@@ -472,7 +488,20 @@ async function reassignLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  if(!approval||approval.decision!=='pending'||approval.active)throw new HttpError(409,'Only a pending approval assigned to an inactive member can be reassigned.');
  const replacement=uuid(body.approverId),member=(await c.query('SELECT id,role,user_id FROM memberships WHERE company_id=$1 AND id=$2 AND active',[a.company_id,replacement])).rows[0];
  if(!member||member.id===report.owner_id||(approval.stage==='manager'&&!['manager','admin'].includes(member.role))||(approval.stage==='finance'&&!['finance','admin'].includes(member.role)))throw new HttpError(400,'Choose an active, eligible reviewer other than the report owner.');
- await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,approval.revision,'approver_reassigned',a.user_id,`Inactive approver ${approval.approver_id} reassigned to ${member.id} for ${approval.stage} review`]);await c.query("UPDATE report_approvals SET decision='reassigned',reason='inactive approver reassigned',decided_at=now() WHERE id=$1 AND decision='pending'",[approval.id]);const newApprovalId=randomUUID();await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,$5,$6)",[newApprovalId,a.company_id,report.id,approval.revision,approval.stage,replacement]);const recipient=(await c.query('SELECT email FROM auth_user WHERE id=$1',[member.user_id])).rows[0]?.email;if(recipient)await queueEmail({report:{id:String(report.id),recipientId:member.id,approvalId:newApprovalId},to:String(recipient),subject:'A Claim report is ready for review',text:`A Claim report has been reassigned to you for ${approval.stage} review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`approval:${newApprovalId}`,c,a.company_id);await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2',[a.company_id,report.id]);await audit(c,a,'report.approver.reassigned',approval.id);return Response.json({reassigned:true});
+ await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,approval.revision,'approver_reassigned',a.user_id,`Inactive approver ${approval.approver_id} reassigned to ${member.id} for ${approval.stage} review`]);
+ await c.query("UPDATE report_approvals SET decision='reassigned',reason='inactive approver reassigned',decided_at=now() WHERE id=$1 AND decision='pending'",[approval.id]);
+ await retireApprovalNotices(c,a.company_id,[approval.id]);
+ const newApprovalId=randomUUID();
+ await c.query("INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id) VALUES($1,$2,$3,$4,$5,$6)",[newApprovalId,a.company_id,report.id,approval.revision,approval.stage,replacement]);
+ const recipient=(await c.query('SELECT email FROM auth_user WHERE id=$1',[member.user_id])).rows[0]?.email;
+ if(recipient)await queueApprovalNotice(c,a.company_id,{
+  report:{id:String(report.id),recipientId:member.id,approvalId:newApprovalId},
+  to:String(recipient),subject:'A Claim report is ready for review',
+  text:`A Claim report has been reassigned to you for ${approval.stage} review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+ });
+ await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2',[a.company_id,report.id]);
+ await audit(c,a,'report.approver.reassigned',approval.id);
+ return Response.json({reassigned:true});
 }
 async function receiptAllowance(c:PoolClient,a:Actor,lineId:string) {
   const { rows: [usage] } = await c.query(`

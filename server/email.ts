@@ -28,6 +28,63 @@ export const seal = (message: Message) => encrypt(message);
 export const unseal = (value: string): Message => decrypt(value);
 export const sealRequest = (body: string) => encrypt(body);
 export const unsealRequest = (value: string): string => decrypt(value);
+
+const approvalNoticeLimit = 100;
+export const approvalNoticeRetired = 'The report approval was superseded before this notice was sent';
+export const unsentApprovalNotice = `status IN ('pending','retry','processing','not_configured','disabled','failed')
+  AND provider_id IS NULL AND COALESCE(managed_phase='prepared',attempts=0)`;
+export const currentApprovalNotice = `EXISTS (
+  SELECT 1 FROM report_approvals ap
+  JOIN expense_reports r ON r.company_id=ap.company_id AND r.id=ap.report_id AND r.revision=ap.revision
+  WHERE ap.company_id=delivery_jobs.company_id
+    AND ap.id=substring(delivery_jobs.event_key from '^approval:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid
+    AND ap.decision='pending'
+    AND ((ap.stage='manager' AND r.state IN ('submitted','manager_review'))
+      OR (ap.stage='finance' AND r.state='finance_review'))
+)`;
+export const obsoleteApprovalNotice = `event_key LIKE 'approval:%' AND (${unsentApprovalNotice})
+  AND NOT (${currentApprovalNotice})`;
+// Reconcile for 48 hours from the first attempt that might have reached the gateway.
+export const overdueApprovalReceipt = `event_key LIKE 'approval:%'
+  AND COALESCE(managed_phase IN ('unknown','receipted'),false)
+  AND approval_receipt_started_at IS NOT NULL
+  AND approval_receipt_started_at <= now() - interval '48 hours'`;
+
+// Admission and administrative retries hold the company row lock.
+export async function hasApprovalNoticeCapacity(client: PoolClient, companyId: string) {
+  const {rows:[usage]} = await client.query<{ outstanding:number }>(`
+    SELECT count(*)::int AS outstanding FROM (
+      SELECT 1 FROM delivery_jobs
+      WHERE company_id=$1 AND event_key LIKE 'approval:%' AND (
+        status IN ('pending','retry','processing','not_configured','disabled','queued')
+        OR (status='uncertain' AND managed_phase IN ('unknown','receipted'))
+      )
+      AND NOT (${obsoleteApprovalNotice})
+      AND NOT (${overdueApprovalReceipt})
+      LIMIT $2
+    ) notices
+  `,[companyId,approvalNoticeLimit]);
+  return usage.outstanding<approvalNoticeLimit;
+}
+
+export async function queueApprovalNotice(
+  client: PoolClient, companyId: string,
+  message: Omit<Message,'templateOrigin'|'report'> & {report: NonNullable<Message['report']> & {approvalId:string}},
+) {
+  // Reports stay in the in-app review queue when the email backlog is full.
+  if (await hasApprovalNoticeCapacity(client,companyId)) {
+    await queueEmail(message,`approval:${message.report.approvalId}`,client,companyId);
+  }
+}
+
+export async function retireApprovalNotices(client: PoolClient, companyId: string, approvalIds: string[]) {
+  if (!approvalIds.length) return;
+  await client.query(`
+    UPDATE delivery_jobs SET status='cancelled',next_at='infinity',last_error=$3
+    WHERE company_id=$1 AND event_key=ANY($2) AND (${unsentApprovalNotice})
+  `,[companyId,approvalIds.map(id=>`approval:${id}`),approvalNoticeRetired]);
+}
+
 // Adapted from team_esignature/server/automation.ts; private links stay encrypted.
 export async function queueEmail(message: Omit<Message, 'templateOrigin'>, eventKey = createHash('sha256').update(JSON.stringify(message)).digest('hex'), client?: PoolClient, companyId?: string) {
   // The origin also marks the new template. Older encrypted jobs keep their original
