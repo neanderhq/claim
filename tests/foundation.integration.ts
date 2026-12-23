@@ -94,7 +94,7 @@ test('workspace distinguishes missing account configuration from anonymous acces
       const response=await me(request('/api/me'));
       assert.equal(response.status,503);
       assert.equal(response.headers.get('cache-control'),'no-store');
-      assert.match((await response.json()).error,/Expenses account services are not configured yet/);
+      assert.match((await response.json()).error,/Neander Expense Management account services are not configured yet/);
     } finally { if(saved===undefined) delete process.env[key]; else process.env[key]=saved; }
   }
   const response=await me(request('/api/me'));
