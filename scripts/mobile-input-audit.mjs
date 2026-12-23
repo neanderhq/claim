@@ -85,7 +85,7 @@ export async function auditMobileInputs(page, origin) {
         if (Number.parseFloat(control.fontSize) < 16) failures.push(`${width}px ${path}: ${control.tag}[type=${control.type || 'default'}][name=${control.name}] computed ${control.fontSize}`);
       }
       for (const label of result.labels) {
-        if (label.fontSize !== '13px') failures.push(`${width}px ${path}: label ${label.text} computed ${label.fontSize}, expected 13px`);
+        if (label.fontSize !== '14px') failures.push(`${width}px ${path}: label ${label.text} computed ${label.fontSize}, expected 14px`);
       }
       for (const date of result.dates) {
         if (date.inputRight > date.cardRight + 1) failures.push(`${width}px ${path}: date input ${date.name} exceeds its card (${date.inputRight.toFixed(1)} > ${date.cardRight.toFixed(1)})`);
