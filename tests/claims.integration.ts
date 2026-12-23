@@ -924,8 +924,9 @@ test('approval notices retire before delivery and retain receipts for submitted 
  const report=await create();
  const recipient='approval-notice@example.invalid', manager=people.manager;
  const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[manager.userId]);
- const notices=()=>query<{id:string;status:string;attempts:number;managed_phase:string|null}>(`
-   SELECT j.id,j.status,j.attempts,j.managed_phase FROM report_approvals a
+ const notices=()=>query<{id:string;status:string;attempts:number;managed_phase:string|null;receipt_started_at:string|null}>(`
+   SELECT j.id,j.status,j.attempts,j.managed_phase,
+     j.approval_receipt_started_at::text AS receipt_started_at FROM report_approvals a
    JOIN delivery_jobs j ON j.company_id=a.company_id AND j.event_key='approval:' || a.id::text
    WHERE a.company_id=$1 AND a.report_id=$2 ORDER BY a.revision
  `,[company,report]);
@@ -943,12 +944,15 @@ test('approval notices retire before delivery and retain receipts for submitted 
   assert.equal(current.status,'pending');
   // Model an unsent job carried over from the old outbox alongside the current notice.
   await query("UPDATE delivery_jobs SET status='pending',next_at='-infinity',created_at='2001-01-01' WHERE id=$1",[retired.id]);
-  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[current.id]);
+  // A long wait before the first attempt must not eat into the receipt window.
+  await query("UPDATE delivery_jobs SET next_at='-infinity',created_at=now()-interval '49 hours' WHERE id=$1",[current.id]);
+  assert.equal(current.receipt_started_at,null);
   await withCommentMailFixture(async aws=>{
    assert.equal((await runJobs(fetch,1,'company')).processed,1);
    const {rows:[stale,reserved]}=await notices();
    assert.deepEqual([stale.status,stale.attempts],['cancelled',0]);
    assert.deepEqual([reserved.status,reserved.managed_phase,reserved.attempts],['retry','unknown',1]);
+   assert.ok(reserved.receipt_started_at);
    assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+current.id]);
 
    await withdraw();
@@ -960,6 +964,7 @@ test('approval notices retire before delivery and retain receipts for submitted 
    assert.equal(aws.emailRequests.length,1);
    const {rows:[,reconciled]}=await notices();
    assert.deepEqual([reconciled.status,reconciled.attempts],['provider_accepted',1]);
+   assert.equal(reconciled.receipt_started_at,reserved.receipt_started_at);
   },{emailResponses:['lost']});
  } finally {
   await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,manager.userId]);
@@ -1034,6 +1039,7 @@ test('approval notice admission and retries share a company backlog limit',async
   const storedRequest=sealRequest(JSON.stringify({to:[recipient],subject:'Fixture',text:'Fixture'}));
   await query(`
    UPDATE delivery_jobs SET status='uncertain',managed_phase='unknown',managed_request=$3,attempts=1,
+     approval_receipt_started_at=now(),
      next_at=CASE WHEN id=$2 THEN '-infinity'::timestamptz ELSE 'infinity'::timestamptz END
    WHERE id=ANY($1)
   `,[ids,receiptId,storedRequest]);
@@ -1047,7 +1053,7 @@ test('approval notice admission and retries share a company backlog limit',async
     assert.deepEqual(aws.receiptReads,['claim-'+receiptId]);
     assert.equal(aws.emailRequests.length,0);
 
-    await query("UPDATE delivery_jobs SET created_at=now()-interval '49 hours',next_at='-infinity' WHERE id=ANY($1)",[ids]);
+    await query("UPDATE delivery_jobs SET approval_receipt_started_at=now()-interval '49 hours',next_at='-infinity' WHERE id=ANY($1)",[ids]);
     const fresh=await draftSubmission();
     await mutate(fresh,who);
     const {rows:[queued]}=await notices(fresh.reportId);

@@ -281,6 +281,8 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
   const reserve = (body:string) => {
     const sql = `
     UPDATE delivery_jobs SET managed_request=COALESCE(managed_request,$3),
+      approval_receipt_started_at=CASE WHEN event_key LIKE 'approval:%'
+        THEN COALESCE(approval_receipt_started_at,clock_timestamp()) END,
       managed_phase='unknown',attempts=attempts+1
     WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz
     `;
@@ -529,6 +531,9 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         UPDATE delivery_jobs SET status=$3,last_error=$4,provider_id=$5,
           managed_phase=CASE WHEN $8 THEN $9 ELSE COALESCE($6,managed_phase) END,
           managed_request=CASE WHEN $8 THEN $11 ELSE managed_request END,
+          approval_receipt_started_at=CASE
+            WHEN ($8 AND ($9 IS NULL OR $9='prepared')) OR $6='prepared' THEN NULL
+            ELSE approval_receipt_started_at END,
           attempts=CASE WHEN $8 THEN $10 ELSE attempts END,
           next_at=now()+$7::int*interval '1 second'
         WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz

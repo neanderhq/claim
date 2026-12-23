@@ -44,10 +44,11 @@ export const currentApprovalNotice = `EXISTS (
 )`;
 export const obsoleteApprovalNotice = `event_key LIKE 'approval:%' AND (${unsentApprovalNotice})
   AND NOT (${currentApprovalNotice})`;
-// Reconcile possible submissions for up to 48 hours from queueing, the same window as comment receipts.
+// Reconcile for 48 hours from the first attempt that might have reached the gateway.
 export const overdueApprovalReceipt = `event_key LIKE 'approval:%'
   AND COALESCE(managed_phase IN ('unknown','receipted'),false)
-  AND created_at <= now() - interval '48 hours'`;
+  AND approval_receipt_started_at IS NOT NULL
+  AND approval_receipt_started_at <= now() - interval '48 hours'`;
 
 // Admission and administrative retries hold the company row lock.
 export async function hasApprovalNoticeCapacity(client: PoolClient, companyId: string) {

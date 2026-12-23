@@ -127,6 +127,13 @@
       "when": 1797841932485,
       "tag": "0017_report_comment_history_index",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797995105084,
+      "tag": "0018_approval_receipt_window",
+      "breakpoints": true
     }
   ]
 }
