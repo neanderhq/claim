@@ -1,4 +1,5 @@
 'use client';
+import ProductImage from "next/image";
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -20,7 +21,7 @@ async function api(path:string, body?:unknown, company?:string) {
   return result;
 }
 function fields(event:FormEvent<HTMLFormElement>) { event.preventDefault(); return Object.fromEntries(new FormData(event.currentTarget).entries()); }
-export function Frame({ children }: { children:ReactNode }) { return <div className="claim-foundation"><header className="claim-header"><Link href="/" className="claim-wordmark">◈ Claim</Link><nav aria-label="Main navigation"><Link href="/">Workspace</Link><Link href="/claims">Expenses</Link><Link href="/settings">Settings</Link><Link href="/account">Account</Link></nav></header><main className="claim-main">{children}</main><footer className="claim-footer">Claim · Expenses, with clarity.</footer></div>; }
+export function Frame({ children }: { children:ReactNode }) { return <div className="claim-foundation"><header className="claim-header"><Link href="/" className="claim-wordmark"><ProductImage unoptimized data-brand-mark="" src="/brand.svg" width={28} height={28} alt="" style={{ display: "inline-block", verticalAlign: "middle", marginRight: 8 }} />Claim</Link><nav aria-label="Main navigation"><Link href="/">Workspace</Link><Link href="/claims">Expenses</Link><Link href="/settings">Settings</Link><Link href="/account">Account</Link></nav></header><main className="claim-main">{children}</main><footer className="claim-footer">Claim · Expenses, with clarity.</footer></div>; }
 function Input({ name,label,type='text',...props }: { name:string;label:string;type?:string;required?:boolean;defaultValue?:string;minLength?:number;maxLength?:number;pattern?:string;autoComplete?:string;'aria-describedby'?:string;'aria-invalid'?:boolean }) { return <label className="claim-field">{label}<SharedInput name={name} type={type} required {...props}/></label>; }
 function Role({ value='employee' }: {value?:string}) { return <label className="claim-field">Role<select name="role" defaultValue={value}>{['admin','finance','manager','employee'].map(role=><option key={role}>{role}</option>)}</select></label>; }
 function Currency({ value='EUR' }: { value?:string }) { return <label className="claim-field">Company currency<select name="currency" defaultValue={value}>{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</select></label>; }
