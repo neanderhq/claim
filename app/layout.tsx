@@ -9,7 +9,7 @@ export const metadata = {
     ],
     apple: [{url: "/brand-180.png", type: "image/png", sizes: "180x180"}]
   },
- title: { default: 'Workspace · Claim', template: '%s · Claim' } };
+ title: { default: 'Workspace · Neander Expense Management', template: '%s · Neander Expense Management' } };
 export default function Layout({ children }: { children: ReactNode }) {
   return <html lang="en"><body>{children}</body></html>;
 }

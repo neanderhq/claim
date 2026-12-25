@@ -23,13 +23,13 @@ type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
   const expectedMember=request.headers.get('x-claim-member');
-  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Claim account has changed.', 'account');
+  if(expectedMember!==null && expectedMember!==a.id)throw new HttpError(403,'Your Neander Expense Management account has changed.', 'account');
   if(request.method==='GET'){
     const origin=request.headers.get('origin');
     if(origin) sameOrigin(request);
     else {
       const referer=request.headers.get('referer');
-      if(request.headers.get('sec-fetch-site')!=='same-origin' || !referer || new URL(referer).origin!==appOrigin())throw new HttpError(403,'Open this receipt or report from Claim.');
+      if(request.headers.get('sec-fetch-site')!=='same-origin' || !referer || new URL(referer).origin!==appOrigin())throw new HttpError(403,'Open this receipt or report from Neander Expense Management.');
     }
     await limit(`claim-read:${a.id}`,120);
   }
@@ -279,8 +279,8 @@ export async function mutateReport(request:Request){
         }else if(remaining>0){
           await queueEmail({
             report:{id:String(report.id),recipientId:recipient.id},
-            to:recipient.email, subject:`Comment on ${report.title} · Claim`,
-            text:`There is a new comment on the Claim report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+            to:recipient.email, subject:`Comment on ${report.title} · Neander Expense Management`,
+            text:`There is a new comment on the Neander Expense Management report “${report.title}”. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
           },`report-comment:${commentId}:${recipient.email}`,c,a.company_id);
           remaining--;
         }
@@ -401,8 +401,8 @@ async function assignFinance(c:PoolClient,a:Actor,report:Row,revision:number,man
   const recipient=(await c.query('SELECT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2',[a.company_id,member.id])).rows[0]?.email;
   if(recipient)await queueApprovalNotice(c,a.company_id,{
    report:{id:String(report.id),recipientId:member.id,approvalId},
-   to:String(recipient),subject:'A Claim report is ready for finance review',
-   text:`A Claim report has been assigned to you for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+   to:String(recipient),subject:'A Neander Expense Management report is ready for finance review',
+   text:`A Neander Expense Management report has been assigned to you for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
   });
  }
 }
@@ -415,8 +415,8 @@ async function submitLocked(c:PoolClient,a:Actor,report:Row){
  const managerEmail=(await c.query('SELECT email FROM auth_user WHERE id=$1',[manager.user_id])).rows[0]?.email;
  if(managerEmail)await queueApprovalNotice(c,a.company_id,{
   report:{id:String(report.id),recipientId:manager.id,approvalId},
-  to:String(managerEmail),subject:'A Claim report is ready for review',
-  text:`A Claim report has been assigned to you for manager review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+  to:String(managerEmail),subject:'A Neander Expense Management report is ready for review',
+  text:`A Neander Expense Management report has been assigned to you for manager review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
  });
  if(manager.role==='admin'){await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,revision,'fallback_approver',a.user_id,`Fallback administrator ${manager.id} assigned because no eligible team manager was available`]);await audit(c,a,'report.fallback_approver.assigned',String(report.id));}
  await c.query("UPDATE expense_reports SET revision=$1,state='submitted',version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3",[revision,a.company_id,report.id]);
@@ -453,11 +453,11 @@ async function decideLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  if(stage==='finance')await c.query('UPDATE report_approvals SET approver_id=$1 WHERE id=$2',[a.id,row.id]);
  if(decision==='changes_requested'||next==='approved'){
   const ownerEmail=(await c.query('SELECT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2',[a.company_id,report.owner_id])).rows[0]?.email;
-  if(ownerEmail){const key=`decision:${report.id}:${revision}:${stage}`;await queueEmail({report:{id:String(report.id),recipientId:String(report.owner_id)},to:String(ownerEmail),subject:decision==='approved'?'Your Claim report was approved':'Changes were requested on your Claim report',text:decision==='approved'?`Your Claim report has been approved. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`:`Changes were requested on your Claim report. Sign in to review the feedback: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},key,c,a.company_id);}
+  if(ownerEmail){const key=`decision:${report.id}:${revision}:${stage}`;await queueEmail({report:{id:String(report.id),recipientId:String(report.owner_id)},to:String(ownerEmail),subject:decision==='approved'?'Your Neander Expense Management report was approved':'Changes were requested on your Neander Expense Management report',text:decision==='approved'?`Your Neander Expense Management report has been approved. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`:`Changes were requested on your Neander Expense Management report. Sign in to review the feedback: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},key,c,a.company_id);}
  }
  if(stage==='manager'&&decision==='approved'){
   const finance=(await c.query("SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND m.role='finance' AND m.id<>$2 AND m.id<>$3 ORDER BY m.id",[a.company_id,report.owner_id,row.approver_id])).rows;
-  for(const recipient of finance)await queueEmail({report:{id:String(report.id),recipientId:recipient.id,role:'finance'},to:String(recipient.email),subject:'A Claim report is ready for finance review',text:`A Claim report has completed manager review and is ready for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`decision:${report.id}:${revision}:manager:${recipient.id}`,c,a.company_id);
+  for(const recipient of finance)await queueEmail({report:{id:String(report.id),recipientId:recipient.id,role:'finance'},to:String(recipient.email),subject:'A Neander Expense Management report is ready for finance review',text:`A Neander Expense Management report has completed manager review and is ready for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`decision:${report.id}:${revision}:manager:${recipient.id}`,c,a.company_id);
  }
  await c.query('UPDATE expense_reports SET state=$1,version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3',[next,a.company_id,report.id]);await audit(c,a,`report.${stage}.${decision}`,String(report.id));
  return Response.json({state:next,revision});
@@ -496,8 +496,8 @@ async function reassignLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  const recipient=(await c.query('SELECT email FROM auth_user WHERE id=$1',[member.user_id])).rows[0]?.email;
  if(recipient)await queueApprovalNotice(c,a.company_id,{
   report:{id:String(report.id),recipientId:member.id,approvalId:newApprovalId},
-  to:String(recipient),subject:'A Claim report is ready for review',
-  text:`A Claim report has been reassigned to you for ${approval.stage} review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
+  to:String(recipient),subject:'A Neander Expense Management report is ready for review',
+  text:`A Neander Expense Management report has been reassigned to you for ${approval.stage} review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`,
  });
  await c.query('UPDATE expense_reports SET version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2',[a.company_id,report.id]);
  await audit(c,a,'report.approver.reassigned',approval.id);

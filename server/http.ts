@@ -8,7 +8,7 @@ export class IdentityLockBusy extends HttpError {
 }
 
 export function sameOrigin(request: Request) {
-  if (request.headers.get('origin') !== appOrigin() || request.headers.get('sec-fetch-site') === 'cross-site') throw new HttpError(403, 'Open Claim from its configured address and try again.');
+  if (request.headers.get('origin') !== appOrigin() || request.headers.get('sec-fetch-site') === 'cross-site') throw new HttpError(403, 'Open Neander Expense Management from its configured address and try again.');
 }
 export async function limit(key: string, max = 60) {
   const hash = createHash('sha256').update(key).digest('hex');
@@ -17,7 +17,7 @@ export async function limit(key: string, max = 60) {
 }
 export async function identity(request: Request) {
   const session = await getSession(request);
-  if (!session) throw new HttpError(401, 'Sign in to Claim to continue.');
+  if (!session) throw new HttpError(401, 'Sign in to Neander Expense Management to continue.');
   return session;
 }
 export type Actor = { id: string; company_id: string; user_id: string; role: string; email: string; name: string };
@@ -79,6 +79,6 @@ export async function handle(work: () => Promise<Response>) {
     if (error instanceof HttpError) return Response.json({ error: error.message, access: error.access }, { status: error.status, headers: { 'Cache-Control':'no-store' } });
     const code = (error as { code?: string }).code;
     if (code === '23505') return Response.json({ error:'That record already exists.' }, { status:409 });
-    return Response.json({ error: 'Claim could not complete this request. Check the service configuration and try again.' }, { status:503 });
+    return Response.json({ error: 'Neander Expense Management could not complete this request. Check the service configuration and try again.' }, { status:503 });
   }
 }

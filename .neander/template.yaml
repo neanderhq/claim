@@ -1,11 +1,11 @@
 contract_version: 1
 minimum_neander_release: "2026.12.1796554755"
 id: claim
-title: Claim
+title: Neander Expense Management
 description: |
   **Bring expenses, receipts and approvals into one clear workflow.**
 
-  Claim is an expense-management application with personal reports, original receipt attachments, local OCR and assigned manager/finance approvals. Record exact currency amounts, retain the exchange rates used, request corrections and export immutable CSV/PDF batches.
+  Neander Expense Management is an expense-management application with personal reports, original receipt attachments, local OCR and assigned manager/finance approvals. Record exact currency amounts, retain the exchange rates used, request corrections and export immutable CSV/PDF batches.
 
   Create a company, configure its expense policy and invite your team. Neander provides account identity, transactional email and scheduled processing. A separate fictional studio fixture includes six teammates and sample expense reports for verification and demonstrations.
 category: Expense Management
@@ -17,7 +17,7 @@ features:
   - Corrections, audit history and role-based company isolation
   - Immutable CSV/PDF export batches and signed backup restoration
 included:
-  - Claim application and responsive expense workspace
+  - Neander Expense Management application and responsive expense workspace
   - PostgreSQL migrations and Neander-managed identity
   - Fictional teammates, expense reports and receipt bytes
   - Neander-managed transactional email and scheduled jobs
