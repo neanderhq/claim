@@ -29,12 +29,23 @@ function importIds(rows:Parsed[],column:string){
   return [...ids];
 }
 
+function importEmail(value:string){
+  const email=text(value,'Email',254).toLowerCase();
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.includes('\0'))throw new Error('Enter a valid email.');
+  return email;
+}
+
 async function inspect(c:PoolClient,a:Actor,type:ImportType,parsed:Parsed[],mode:'preview'|'preflight'|'apply'){
   const rows=parsed.map(row=>({...row,values:{...row.values},errors:[...row.errors],duplicates:[] as string[]}));
   const seen=new Set<string>();
   const reports=new Map<string,string>();
   if(type==='employees'){
-    const emails=[...new Set(rows.map(({values})=>values.email.toLowerCase()).filter(email=>email.length<=254&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)&&!email.includes('\0')))];
+    const emailsByRow=new Map<Parsed,string>();
+    for(const row of rows){
+      try{emailsByRow.set(row,importEmail(row.values.email));}
+      catch(e){row.errors.push((e as Error).message);}
+    }
+    const emails=[...new Set(emailsByRow.values())];
     const existing=new Set((await c.query<{email:string}>(`
       SELECT lower(u.email) AS email FROM memberships m JOIN auth_user u ON u.id=m.user_id
       WHERE m.company_id=$1 AND lower(u.email)=ANY($2::text[])
@@ -43,11 +54,9 @@ async function inspect(c:PoolClient,a:Actor,type:ImportType,parsed:Parsed[],mode
         AND accepted_at IS NULL AND revoked_at IS NULL`,[a.company_id,emails])).rows.map(row=>row.email));
     const teams=new Set((await c.query<{id:string}>('SELECT id FROM teams WHERE company_id=$1 AND id=ANY($2::uuid[]) AND active',
       [a.company_id,importIds(rows,'team_id')])).rows.map(row=>row.id));
-    for(const row of rows){
+    for(const [row,email] of emailsByRow){
       const v=row.values;
       try{
-        const email=text(v.email,'Email',254).toLowerCase();
-        if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.includes('\0'))throw new Error('Enter a valid email.');
         if(!['employee','manager','finance','admin'].includes(v.role))throw new Error('Choose a valid role.');
         if(seen.has(email))row.errors.push('Repeated email in this file.');
         seen.add(email);

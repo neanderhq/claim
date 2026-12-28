@@ -262,6 +262,26 @@ test('expense CSV validation allows unrelated writes and apply rechecks draft el
   await Promise.allSettled(pending);
   connect.mock.restore();
   await query('DELETE FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=ANY($2::text[])',[company,[previewKey,applyKey]]);
+  const report=(await view(target)).report;
+  // Withdraw through the application so the fixture's pending approval notice is retired.
+  if(report.state==='submitted')await mutate({action:'withdraw',reportId:target,version:report.version});
+ }
+});
+
+test('employee CSV lookup checks existing invitations after Unicode case folding',async()=>{
+ const inviteId=randomUUID(),key=randomUUID(),domain='@example.invalid';
+ const email=`\u0130${'a'.repeat(253-domain.length)}${domain}`;
+ await query(`INSERT INTO invitations(id,company_id,email,role,token_hash,invited_by,expires_at)
+  VALUES($1,$2,$3,'employee',$4,$5,now()+interval '1 day')`,
+  [inviteId,company,email.toLowerCase(),createHash('sha256').update(inviteId).digest('hex'),people.admin.id]);
+ try{
+  const preview=await result(await importPOST(request('/api/import','admin',{
+   type:'employees',csv:`email,role,team_id\n${email},employee,`,
+  },{'Idempotency-Key':key})));
+  assert.deepEqual(preview.rows[0].errors,['This email already has a member or open invitation.']);
+ }finally{
+  await query('DELETE FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2',[company,key]);
+  await query('DELETE FROM invitations WHERE company_id=$1 AND id=$2',[company,inviteId]);
  }
 });
 
