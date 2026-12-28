@@ -31,7 +31,7 @@ export const unsealRequest = (value: string): string => decrypt(value);
 
 const approvalNoticeLimit = 100;
 const uuidPattern = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
-const financeNoticePattern = `^decision:(${uuidPattern}):([1-9][0-9]{0,8}):manager:(${uuidPattern})$`;
+const financeNoticePattern = `^decision:(${uuidPattern}):([1-9][0-9]{0,9}):manager:(${uuidPattern})$`;
 export const financeNoticeKey = new RegExp(financeNoticePattern, 'i');
 export const financeNoticePrefix = (reportId: string, revision: number) => `decision:${reportId}:${revision}:manager:`;
 export const isApprovalNotice = `(event_key LIKE 'approval:%' OR event_key ~* '${financeNoticePattern}')`;
@@ -48,12 +48,10 @@ export const currentApprovalNotice = `(EXISTS (
       OR (ap.stage='finance' AND r.state='finance_review'))
 ) OR EXISTS (
   SELECT 1 FROM expense_reports r
-  JOIN memberships m ON m.company_id=r.company_id
-    AND m.id=substring(lower(delivery_jobs.event_key) from ':(${uuidPattern})$')::uuid
   WHERE r.company_id=delivery_jobs.company_id
     AND r.id=substring(lower(delivery_jobs.event_key) from '${financeNoticePattern}')::uuid
     AND r.revision::text=split_part(delivery_jobs.event_key,':',3)
-    AND r.state='finance_review' AND m.active AND m.role='finance'
+    AND r.state='finance_review'
 ))`;
 export const obsoleteApprovalNotice = `${isApprovalNotice} AND (${unsentApprovalNotice})
   AND NOT (${currentApprovalNotice})`;

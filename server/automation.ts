@@ -143,7 +143,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
       SELECT 1 FROM expense_reports r
       JOIN memberships m ON m.company_id=r.company_id AND m.id::text=lower($4)
       JOIN auth_user u ON u.id=m.user_id
-      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision=$3 AND r.state='finance_review'
+      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision::text=$3 AND r.state='finance_review'
         AND m.active AND m.role='finance' AND lower(u.email)=lower($5)
     `,[job.company_id,reportId,revision,recipientId,message.to])).rowCount);
   }
