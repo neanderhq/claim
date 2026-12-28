@@ -1821,26 +1821,83 @@ test('an unfinished line with no merchant does not need duplicate expense eviden
  } finally {connect.mock.restore();}
 });
 
+test('expense edit history and backups retain applied fields and OCR provenance',async()=>{
+ const id=await create();
+ const draft=await add(id,{amount:''});
+ const line=draft.lines[0];
+ const image=await readFile(new URL('fixtures/coffee.png',import.meta.url));
+ const receipt=await result(await uploadBytes(id,line.id,image,'image/png','edit-history.png'),201);
+ await query("UPDATE receipt_jobs SET status='ok',result=$1 WHERE receipt_id=$2",[
+  JSON.stringify({amount:{value:'5.00',confidence:94,state:'ok'}}),receipt.id,
+ ]);
+ await mutate({action:'apply_ocr',reportId:id,version:(await view(id)).report.version,lineId:line.id,receiptId:receipt.id,fields:['amount']});
+
+ await add(id,{lineId:line.id,merchant:'  Fictional rail  ',expenseDate:'2026-11-24',purpose:'  Site visit  ',
+  billable:false,notes:'  Rail fare  ',currency:'BHD',amount:'1.2',rate:'2.000000000001',rateDate:'2026-11-24',
+  rateConfirmed:true,fixtureLabel:'unused form field'});
+ const values={merchant:'Fictional rail',expenseDate:'2026-11-24',categoryId:category,purpose:'Site visit',
+  billable:false,costCenterId:center,notes:'Rail fare',currency:'BHD',amount:'1.200',rate:'2.000000000001',rateDate:'2026-11-24'};
+ type HistoryEdit={id:string;line_id:string;actor_id:string;source:string;values:Record<string,unknown>;
+  receipt_id:string|null;field:string|null;confidence:number|null;state:string|null};
+ const {rows:edits}=await query<HistoryEdit & {created_at:Date}>(
+  'SELECT * FROM expense_line_edits WHERE company_id=$1 AND line_id=$2',[company,line.id],
+ );
+ const updated=edits.find(edit=>edit.source==='user'&&edit.values.merchant===values.merchant);
+ assert.ok(updated);
+ assert.deepEqual(updated.values,values);
+ assert.equal(updated.actor_id,people.owner.userId);
+ const ocr=edits.find(edit=>edit.source==='ocr');
+ assert.ok(ocr);
+
+ const legacyValues={merchant:'Fictional cafe',amount:'9.00',billable:true};
+ const legacyEdits=[
+  {input:{currency:'EUR',rate:'2.5',rateDate:'2026-11-20'},applied:{currency:'EUR',rate:'1',rateDate:null}},
+  {input:{rate:'2.5',rateDate:'2026-11-20'},applied:{currency:'EUR',rate:'1',rateDate:null}},
+  {input:{currency:'BHD',rate:'2.5',rateDate:'2026-11-20'},applied:{currency:'BHD',rate:'2.5',rateDate:'2026-11-20'}},
+  {input:{currency:'BHD',rate:'',rateDate:'2026-11-20'},applied:{currency:'BHD',rate:null,rateDate:null}},
+ ].map(edit=>({...edit,id:randomUUID()}));
+ for(const edit of legacyEdits){
+  await query('INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values) VALUES($1,$2,$3,$4,$5)',[
+   edit.id,company,line.id,people.owner.userId,JSON.stringify({...legacyValues,...edit.input,reportId:id,action:'line',fixtureLabel:'older form field'}),
+  ]);
+ }
+ const backup=await result(await backupGET(request('/api/recovery','admin')));
+ const exported=backup.tables.expense_line_edits as (HistoryEdit & {created_at:string})[];
+ const current=exported.find(edit=>edit.id===updated.id);
+ assert.ok(current);
+ assert.deepEqual(current.values,values);
+ assert.equal(current.actor_id,updated.actor_id);
+ assert.equal(current.line_id,line.id);
+ assert.equal(new Date(current.created_at).getTime(),updated.created_at.getTime());
+ for(const edit of legacyEdits){
+  const legacy=exported.find(row=>row.id===edit.id);
+  assert.ok(legacy);
+  assert.deepEqual(legacy.values,{...legacyValues,...edit.applied});
+  assert.equal(legacy.actor_id,people.owner.userId);
+ }
+ const provenance=exported.find(edit=>edit.id===ocr.id);
+ assert.ok(provenance);
+ assert.deepEqual([provenance.source,provenance.receipt_id,provenance.field,provenance.confidence,provenance.state,provenance.values],
+  ['ocr',receipt.id,'amount',94,'ok',{value:'5.00'}]);
+});
+
 test('three 9.9 MB receipts are backed up once each and restore under the size limit',async context=>{
  const id=await create(),fixture=await readFile(new URL('fixtures/coffee.png',import.meta.url)),receiptIds:string[]=[];
  for(let i=0;i<3;i++){const viewNow=await add(id,{amount:`${i+1}.00`}),line=viewNow.lines.at(-1)!,source=await sharp(fixture).resize(321+i).jpeg({quality:80}).toBuffer(),large=Buffer.concat([source,Buffer.alloc(9_900_000-source.length)]);const receipt=await result(await uploadBytes(id,line.id,large,'image/jpeg',`large-${i}.jpg`),201);receiptIds.push(receipt.id);}
  const started=performance.now(),backupResponse=await backupGET(request('/api/recovery','admin')),backupBytes=Buffer.from(await backupResponse.arrayBuffer()),backup=JSON.parse(backupBytes.toString('utf8')) as {bytes:{id:string;base64:string}[];tables:{receipts:Record<string,unknown>[]};signature:string};assert.equal(backupResponse.status,200);for(const receiptId of receiptIds){const byteRows=backup.bytes.filter(r=>r.id===receiptId);assert.equal(byteRows.length,1);assert.equal(backup.tables.receipts.some(r=>r.id===receiptId&&'original_base64'in r),false);assert.equal(backupBytes.toString('utf8').split(byteRows[0].base64).length-1,1);}
  const backedUp=performance.now(),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));assert.equal(restored.receiptSha256Verified,Number(restored.counts.receipts));console.log(`Large receipt backup+restore: ${backupBytes.length} bytes, ${(performance.now()-started).toFixed(0)} ms total; backup ${(backedUp-started).toFixed(0)} ms`);
 
- const editReport=await create(),numbers=Array.from({length:1400},()=>1e-260);
- const edit=await add(editReport,{fixtureNumbers:numbers});
- const editLine=edit.lines[0].id;
- const {rows:[expanded]}=await query<{bytes:number}>(`SELECT octet_length("values"::text) AS bytes
-   FROM expense_line_edits WHERE line_id=$1`,[editLine]);
- assert.ok(expanded.bytes>300*1024,'PostgreSQL expands the exponent-form values');
+ // Use a second member for padding so the company backup cap can be reached
+ // even when this test runs alone and the first member hits its receipt quota.
+ const paddingReport=await create('admin');
  const cap=64*1024*1024;
  let padding=Math.floor((cap-backupBytes.length-64*1024)*3/4);
  for(let count=0;padding>0;count++){
-  const row=await add(editReport,{amount:`${count+1}.00`}),line=row.lines.at(-1)!;
+  const row=await add(paddingReport,{amount:`${count+1}.00`},'admin'),line=row.lines.at(-1)!;
   const source=await sharp(fixture).resize(290+count).jpeg().toBuffer();
   const size=Math.min(9_900_000,padding);
   if(size<source.length)break;
-  await result(await uploadBytes(editReport,line.id,Buffer.concat([source,Buffer.alloc(size-source.length)]),'image/jpeg',`padding-${count}.jpg`),201);
+  await result(await uploadBytes(paddingReport,line.id,Buffer.concat([source,Buffer.alloc(size-source.length)]),'image/jpeg',`padding-${count}.jpg`,'admin'),201);
   padding-=size;
  }
  const nearCapResponse=await backupGET(request('/api/recovery','admin'));
@@ -1849,9 +1906,7 @@ test('three 9.9 MB receipts are backed up once each and restore under the size l
  assert.ok(nearCapBytes.length<cap&&cap-nearCapBytes.length<128*1024);
  const nearCap=JSON.parse(nearCapBytes.toString('utf8'));
  const nearCapRestore=await result(await restorePOST(request('/api/recovery','admin',nearCap)));
- const {rows:[restoredEdit]}=await query<{numbers:number[]}>(`SELECT "values"->'fixtureNumbers' AS numbers
-   FROM expense_line_edits WHERE company_id=$1 AND "values"?'fixtureNumbers'`,[nearCapRestore.companyId]);
- assert.deepEqual(restoredEdit.numbers,numbers);
+ assert.equal(nearCapRestore.receiptSha256Verified,Number(nearCapRestore.counts.receipts));
 
  const revisionId=randomUUID();
  await query(`INSERT INTO report_revisions(id,company_id,report_id,revision,created_by,snapshot,sha256)
