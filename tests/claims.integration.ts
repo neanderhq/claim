@@ -283,6 +283,85 @@ async function withCommentMailFixture(
  }
 }
 
+test('finance audience shares the approval budget and retires unsent notices before delivery',async()=>{
+ const reportId=await create();
+ await add(reportId,{amount:'2.00'});
+ const advance=async()=>{
+  const submitted=await mutate({action:'submit',reportId,version:(await view(reportId)).report.version});
+  const revision=submitted.revision as number;
+  await mutate({action:'start_review',reportId,version:(await view(reportId,'manager')).report.version,revision},'manager');
+  const decision=await mutate({action:'decide',reportId,version:(await view(reportId,'manager')).report.version,
+   revision,stage:'manager',decision:'approved'},'manager');
+  assert.equal(decision.state,'finance_review');
+  return `decision:${reportId}:${revision}:manager:`;
+ };
+ const withdraw=async()=>mutate({action:'withdraw',reportId,version:(await view(reportId)).report.version});
+ const notices=(prefix:string)=>query<{id:string;event_key:string;status:string;attempts:number;managed_phase:string|null;receipt_started:boolean}>(`
+  SELECT id,event_key,status,attempts,managed_phase,approval_receipt_started_at IS NOT NULL AS receipt_started
+  FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2 ORDER BY event_key
+ `,[company,`${prefix}%`]);
+ const {rows:backlog}=await query<{id:string;report_id:string}>(`
+  WITH reports AS (
+   INSERT INTO expense_reports(id,company_id,owner_id,title,currency,state,revision)
+   SELECT gen_random_uuid(),$1,$2,'Synthetic approval backlog','EUR','submitted',1
+   FROM generate_series(1,99) RETURNING id
+  ), approvals AS (
+   INSERT INTO report_approvals(id,company_id,report_id,revision,stage,approver_id)
+   SELECT gen_random_uuid(),$1,id,1,'manager',$3 FROM reports RETURNING id,report_id
+  ), jobs AS (
+   INSERT INTO delivery_jobs(id,company_id,event_key,payload,next_at)
+   SELECT gen_random_uuid(),$1,'approval:' || id::text,$4,'infinity' FROM approvals RETURNING id,event_key
+  )
+  SELECT jobs.id,approvals.report_id FROM jobs JOIN approvals ON jobs.event_key='approval:' || approvals.id::text
+ `,[company,people.owner.id,people.manager.id,seal({to:'backlog@example.invalid',subject:'Fixture',text:'Fixture'})]);
+ const finance=people.finance;
+ const {rows:[account]}=await query<{email:string}>('SELECT email FROM auth_user WHERE id=$1',[finance.userId]);
+ const recipient='finance-notice@example.invalid';
+ try {
+  await query('UPDATE auth_user SET email=$1 WHERE id=$2',[recipient,finance.userId]);
+  const obsoletePrefix=await advance();
+  const {rows:first}=await notices(obsoletePrefix);
+  assert.deepEqual(first.map(job=>[job.event_key,job.status]),[[obsoletePrefix+finance.id,'pending']]);
+  const waiting=await result(await GET(request('/api/claims?queue=mine','financePeer')));
+  assert.ok(waiting.reports.some((report:{id:string})=>report.id===reportId));
+
+  const failedId=randomUUID();
+  await query(`INSERT INTO delivery_jobs(id,company_id,event_key,payload,status) VALUES($1,$2,$3,$4,'failed')`,
+   [failedId,company,obsoletePrefix+people.financePeer.id,seal({to:'finance-peer@example.invalid',subject:'Fixture',text:'Fixture'})]);
+  await result(await settingsPOST(request('/api/settings','admin',{action:'retryDelivery',id:failedId})),409);
+  await withdraw();
+  assert.deepEqual((await notices(obsoletePrefix)).rows.map(job=>[job.status,job.attempts]),[['cancelled',0],['cancelled',0]]);
+
+  // Represent an outstanding unsent row from an older deployment.
+  await query("UPDATE delivery_jobs SET status='pending',next_at='-infinity',created_at='2001-01-01' WHERE id=$1",[first[0].id]);
+  const currentPrefix=await advance();
+  const {rows:current}=await notices(currentPrefix);
+  assert.deepEqual(current.map(job=>[job.event_key,job.status]),[[currentPrefix+finance.id,'pending']]);
+  await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[current[0].id]);
+
+  await withCommentMailFixture(async aws=>{
+   assert.equal((await runJobs(fetch,1,'company')).processed,1);
+   assert.deepEqual(aws.emailRequests.map(({key})=>key),['claim-'+current[0].id]);
+   assert.equal((await notices(obsoletePrefix)).rows[0].status,'cancelled');
+   const {rows:[reserved]}=await notices(currentPrefix);
+   assert.deepEqual([reserved.status,reserved.managed_phase,reserved.receipt_started],['retry','unknown',true]);
+
+   await withdraw();
+   assert.equal((await notices(currentPrefix)).rows[0].status,'retry');
+   await query("UPDATE delivery_jobs SET next_at='-infinity' WHERE id=$1",[reserved.id]);
+   assert.equal((await runJobs(fetch,1,'company')).processed,1);
+   assert.deepEqual(aws.receiptReads,['claim-'+reserved.id]);
+   assert.equal(aws.emailRequests.length,1);
+   assert.equal((await notices(currentPrefix)).rows[0].status,'provider_accepted');
+  },{emailResponses:['lost']});
+ } finally {
+  await query('UPDATE auth_user SET email=$1 WHERE id=$2',[account.email,finance.userId]);
+  await query('DELETE FROM delivery_jobs WHERE id=ANY($1)',[backlog.map(job=>job.id)]);
+  await query('DELETE FROM report_approvals WHERE company_id=$1 AND report_id=ANY($2)',[company,backlog.map(job=>job.report_id)]);
+  await query('DELETE FROM expense_reports WHERE company_id=$1 AND id=ANY($2)',[company,backlog.map(job=>job.report_id)]);
+ }
+});
+
 test('another app process shares backup limits and admits an unrelated company',async()=>{
  const crossCompanyMembership=randomUUID();
  await query("INSERT INTO memberships(id,company_id,user_id,role) VALUES($1,$2,$3,'admin')",
@@ -1674,6 +1753,10 @@ test('withdrawal and correction cancel decision emails about superseded revision
  }
  const financeReview=await view(corrected,'finance');
  await mutate({action:'decide',reportId:corrected,version:financeReview.report.version,revision:1,stage:'finance',decision:'approved'},'finance');
+ const finishedFinanceNotices=await query<{status:string;attempts:number}>(`
+   SELECT status,attempts FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE $2
+ `,[company,`decision:${corrected}:1:manager:%`]);
+ assert.deepEqual(finishedFinanceNotices.rows,[{status:'cancelled',attempts:0},{status:'cancelled',attempts:0}]);
  const targeted=[`decision:${withdrawn}:1:manager:%`,`decision:${corrected}:1:finance`];
  const readJobs=()=>query<{status:string; attempts:number}>(`
    SELECT status,attempts FROM delivery_jobs WHERE company_id=$1 AND event_key LIKE ANY($2)
