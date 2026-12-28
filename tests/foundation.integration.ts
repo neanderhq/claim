@@ -66,11 +66,18 @@ async function mutate(cookie:string,company:string,body:unknown,status=200) {con
 async function queued(to:string,subject:string) {const rows=await query("SELECT payload AS encrypted_message FROM delivery_jobs WHERE payload<>'' ORDER BY created_at DESC");for(const row of rows.rows) {const message=unseal(String(row.encrypted_message));if(message.to===to&&message.subject.includes(subject))return message;}throw new Error('Durable email not queued');}
 async function requestReset(email:string) {
   assert.equal((await auth('request-password-reset',{email,redirectTo:origin+'/reset-password'})).status,200);
+  return queuedReset(email);
+}
+async function queuedReset(email:string) {
   const message=await queued(email,'Reset');
   const token=new URL(message.text.split(' ').at(-1)!).searchParams.get('token');
   assert.ok(token);
   assert.ok(message.resetIdentifier);
   return {token,identifier:message.resetIdentifier};
+}
+async function ageResetDelivery(identifier:string) {
+  assert.equal((await query("UPDATE delivery_jobs SET created_at=now()-interval '2 minutes' WHERE event_key=$1",
+    ['reset:'+identifier])).rowCount,1);
 }
 async function enrollmentToken(email:string) {
   const mail=await queued(email,'Verify');
@@ -777,6 +784,50 @@ test('an interrupted reset releases the same unexpired mailbox link',async()=>{
   await signin(email,reset.newPassword);
 });
 
+test('concurrent and repeated reset requests share one delivery until the cooldown ends',async()=>{
+  const email='reset-cooldown@example.test';
+  await signup(email);
+  const requestLink=(address:string)=>auth('request-password-reset',{email:address});
+  const acknowledge=async(response:Response)=>{
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{success:true});
+  };
+  const jobs=async()=>(await query<{identifier:string;status:string}>(`
+    SELECT v.identifier,j.status FROM auth_verification v
+    JOIN delivery_jobs j ON j.event_key='reset:'||v.identifier
+    JOIN auth_user u ON u.id=v.value
+    WHERE u.email=$1
+  `,[email])).rows;
+
+  await Promise.all([requestLink(email),requestLink(email)].map(async response=>acknowledge(await response)));
+  const first=await queuedReset(email);
+  await acknowledge(await requestLink(email));
+  await acknowledge(await requestLink('unknown-reset-cooldown@example.test'));
+  assert.deepEqual(await jobs(),[{identifier:first.identifier,status:'pending'}]);
+
+  await ageResetDelivery(first.identifier);
+  const budget=createHash('sha256').update('auth:/api/auth/request-password-reset:'+email).digest('hex');
+  await query("UPDATE request_limits SET expires_at=now()-interval '1 second' WHERE key=$1",[budget]);
+  const later=await requestReset(email);
+  assert.notEqual(later.identifier,first.identifier);
+  assert.equal((await jobs()).length,2);
+  assert.equal((await auth('reset-password',{token:first.token,newPassword:randomUUID()})).status,200);
+});
+
+test('reset delivery coalesces an uncertain submission and can retry after a definite rejection',async()=>{
+  const email='reset-delivery-rejected@example.test';
+  await signup(email);
+  const first=await requestReset(email);
+  const jobKey='reset:'+first.identifier;
+  await query("UPDATE delivery_jobs SET status='uncertain' WHERE event_key=$1",[jobKey]);
+  assert.deepEqual(await requestReset(email),first);
+  await query("UPDATE delivery_jobs SET status='rejected' WHERE event_key=$1",[jobKey]);
+  const replacement=await requestReset(email);
+  assert.notEqual(replacement.identifier,first.identifier);
+  assert.equal((await state('reset:'+replacement.identifier)).status,'pending');
+  assert.equal((await auth('reset-password',{token:replacement.token,newPassword:randomUUID()})).status,200);
+});
+
 test('reset expired/used tokens, password changes and session revocation',async()=>{
   // Clear rate state only in this isolated test DB between independent scenarios.
   await query('DELETE FROM auth_rate_limit'); await query("DELETE FROM request_limits WHERE key<>''");
@@ -800,7 +851,9 @@ test('reset expired/used tokens, password changes and session revocation',async(
   const expired=await requestReset(email);
   await query("UPDATE auth_verification SET expires_at=now()-interval '1 minute' WHERE identifier=$1",[expired.identifier]);
   assert.equal((await redeem(expired.token)).status,400);
-  const {token}=await requestReset(email), second=await requestReset(email);
+  const {token,identifier}=await requestReset(email);
+  await ageResetDelivery(identifier);
+  const second=await requestReset(email);
   assert.notEqual(token,second.token);
   const results=await Promise.all([redeem(token),redeem(second.token)]);
   const statuses=results.map(result=>result.status).sort();
@@ -829,7 +882,9 @@ for(const action of ['change-password','reset-password'] as const) {
     await query('DELETE FROM auth_rate_limit');await query('DELETE FROM request_limits');
     const email=`${action}-revoke-failure@example.test`,cookie=await signup(email);
     const account=(await query<{id:string}>('SELECT id FROM auth_user WHERE email=$1',[email])).rows[0];
-    const earlier=await requestReset(email),selected=await requestReset(email);
+    const earlier=await requestReset(email);
+    await ageResetDelivery(earlier.identifier);
+    const selected=await requestReset(email);
     assert.notEqual(earlier.identifier,selected.identifier);
     for(const {identifier} of [earlier,selected]) {
       assert.equal(await transaction(c=>eligibleVersionedAccountLink(c,identifier,account.id)),true);
@@ -1447,6 +1502,7 @@ test('a managed tick advances an eligible reset replay alongside new mail and re
       await query("UPDATE delivery_jobs SET next_at=now()-interval '4 minutes' WHERE id=$1 AND status='retry'",[retry.id]);
       const { templateOrigin: _templateOrigin, ...legacyMessage } = reset;
       const legacyKey=createHash('sha256').update(JSON.stringify(legacyMessage)).digest('hex');
+      await ageResetDelivery(reset.resetIdentifier);
       await query('UPDATE delivery_jobs SET event_key=$2 WHERE id=$1',[retry.id,legacyKey]);
 
       assert.equal((await auth('request-password-reset',{email:message.to})).status,200);

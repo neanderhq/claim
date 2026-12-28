@@ -111,7 +111,18 @@ async function queuePasswordReset(email:string) {
     const complete=await transaction(async client=>{
       if(!await reservePasswordMutation(client,email))return false;
       const p=await profile(email,client);
-      if(p)await issueLink(client,p,'reset-password','/reset-password');
+      if(!p)return true;
+
+      // Suppress another send during the cooldown without shortening the existing link's lifetime.
+      const recent=await client.query(`
+        SELECT 1 FROM auth_verification v
+        JOIN delivery_jobs j ON j.event_key='reset:'||v.identifier
+        WHERE v.value=$1 AND v.expires_at>clock_timestamp() AND ${resetVersionMatches}
+          AND j.created_at>clock_timestamp()-interval '1 minute'
+          AND j.status NOT IN ('failed','cancelled','rejected','expired')
+        LIMIT 1
+      `,[p.id]);
+      if(!recent.rowCount)await issueLink(client,p,'reset-password','/reset-password');
       return true;
     });
     if(complete)return;

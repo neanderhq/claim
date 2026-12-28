@@ -4,7 +4,7 @@ import { actor, expenseNotes, HttpError, jsonBody, optionalText, text, uuid, sam
 import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
-import { inspectReceipt, receiptBody } from './receipts';
+import { inspectReceipt, receiptBody, withReceiptUpload } from './receipts';
 import { financeNoticePrefix, queueApprovalNotice, queueEmail, remainingApprovalNoticeCapacity, retireApprovalNotices } from './email';
 import { assertWritable } from './company-writable';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
@@ -550,20 +550,22 @@ export async function uploadReceipt(request:Request,reportId:string){
   let filename:string;try{filename=decodeURIComponent(request.headers.get('x-claim-filename')??'');}catch{throw new HttpError(400,'Invalid filename.');}
   filename=text(filename,'Filename',200).replace(/[\r\n/\\]/g,'_');
   const locale=request.headers.get('x-claim-locale')??'en-GB';if(!['en-GB','en-US','it-IT','de-DE'].includes(locale))throw new HttpError(400,'Choose a supported receipt date locale.');
-  const mime=request.headers.get('content-type')??'',bytes=await receiptBody(request);
-  assertReceiptAllowance(allowance,bytes.length);
-  const file=await inspectReceipt(bytes,mime,filename);
-  return transaction(async c=>{
-    // Read usage after acquiring the company lock, including uploads that committed while we waited.
-    await c.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-    const a=await companyLock(c,initial);await assertWritable(c,a.company_id);const report=await scopedReport(c,a,id,true);
-    version(report,expected);
-    if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL FOR UPDATE',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');
-    assertReceiptAllowance(await receiptAllowance(c,a,lineId),file.size);
-    const receiptId=randomUUID();
-    await c.query('INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[receiptId,a.company_id,lineId,filename,mime,file.size,file.sha256,bytes,a.user_id]);
-    await c.query('INSERT INTO receipt_jobs(id,company_id,receipt_id,locale) VALUES($1,$2,$3,$4)',[randomUUID(),a.company_id,receiptId,locale]);
-    await bump(c,id);await audit(c,a,'receipt.uploaded',receiptId);return Response.json({id:receiptId,status:'queued',sha256:file.sha256},{status:201});
+  return withReceiptUpload(async ()=>{
+    const mime=request.headers.get('content-type')??'',bytes=await receiptBody(request);
+    assertReceiptAllowance(allowance,bytes.length);
+    const file=await inspectReceipt(bytes,mime,filename);
+    return transaction(async c=>{
+      // Read usage after acquiring the company lock, including uploads that committed while we waited.
+      await c.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      const a=await companyLock(c,initial);await assertWritable(c,a.company_id);const report=await scopedReport(c,a,id,true);
+      version(report,expected);
+      if(!(await c.query('SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3 AND removed_at IS NULL FOR UPDATE',[a.company_id,id,lineId])).rowCount)throw new HttpError(404,'Line not found.');
+      assertReceiptAllowance(await receiptAllowance(c,a,lineId),file.size);
+      const receiptId=randomUUID();
+      await c.query('INSERT INTO receipts(id,company_id,line_id,filename,mime,size,sha256,original,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',[receiptId,a.company_id,lineId,filename,mime,file.size,file.sha256,bytes,a.user_id]);
+      await c.query('INSERT INTO receipt_jobs(id,company_id,receipt_id,locale) VALUES($1,$2,$3,$4)',[randomUUID(),a.company_id,receiptId,locale]);
+      await bump(c,id);await audit(c,a,'receipt.uploaded',receiptId);return Response.json({id:receiptId,status:'queued',sha256:file.sha256},{status:201});
+    });
   });
 }
 export async function accessReceipt(request:Request,id:string,retry=false){

@@ -1966,6 +1966,91 @@ test('three 9.9 MB receipts are backed up once each and restore under the size l
  }
 });
 
+test('receipt upload capacity is reserved before reading and released after interruption', {timeout:10_000}, async context => {
+ const report=await create();
+ const draft=await add(report);
+ const line=draft.lines[0].id;
+ const bytes=new Uint8Array(await readFile(new URL('fixtures/coffee.png',import.meta.url)));
+ const realTimeout=AbortSignal.timeout.bind(AbortSignal);
+ const deadlines:AbortController[]=[];
+ context.mock.method(AbortSignal,'timeout',(ms:number)=>{
+   if(ms!==30_000)return realTimeout(ms);
+   const deadline=new AbortController();
+   deadlines.push(deadline);
+   return deadline.signal;
+ });
+
+ const post=(body:ReadableStream<Uint8Array>,signal?:AbortSignal)=>{
+   const init:RequestInit & {duplex:'half'}={
+     method:'POST',duplex:'half',body,signal,
+     headers:{
+       Origin:origin,cookie:people.owner.cookie,'x-claim-company':company,
+       'x-claim-version':String(draft.report.version),'x-claim-filename':'coffee.png','content-type':'image/png',
+     },
+   };
+   return upload(new Request(`${origin}/api/claims/${report}/receipts?lineId=${line}`,init),{params:Promise.resolve({reportId:report})});
+ };
+ const holdBody=()=>{
+   const abort=new AbortController();
+   const waiting=Promise.withResolvers<void>();
+   let source!:ReadableStreamDefaultController<Uint8Array>;
+   let started=false;
+   let cancelled=false;
+   const body=new ReadableStream<Uint8Array>({
+     start(controller){source=controller;},
+     pull(controller){
+       if(started)waiting.resolve();
+       else {
+         started=true;
+         controller.enqueue(bytes.subarray(0,1));
+       }
+     },
+     cancel(){cancelled=true;},
+   },{highWaterMark:0});
+   const response=post(body,abort.signal);
+   return {
+     response,
+     waiting:Promise.race([waiting.promise,response.then(res=>assert.fail(`Upload returned ${res.status} before reading the fixture`))]),
+     abort:()=>abort.abort(),
+     close:()=>source.error(new Error('Fixture cleanup')),
+     cancelled:()=>cancelled,
+   };
+ };
+ const first=holdBody();
+ const held=[first];
+ try {
+   await first.waiting;
+   const second=holdBody();
+   held.push(second);
+   await second.waiting;
+
+   let reads=0;
+   const overflow=new ReadableStream<Uint8Array>({
+     pull(controller){reads++;controller.enqueue(bytes);controller.close();},
+   },{highWaterMark:0});
+   assert.equal((await post(overflow)).status,503);
+   assert.equal(reads,0);
+
+   first.abort();
+   assert.equal((await result(await first.response,408)).error,'Receipt upload was cancelled.');
+   assert.ok(first.cancelled());
+   await result(await uploadBytes(report,line,Buffer.from([0]),'image/png','invalid.png'),415);
+   const replacement=holdBody();
+   held.push(replacement);
+   await replacement.waiting;
+
+   deadlines[1].abort();
+   assert.equal((await result(await second.response,408)).error,'Receipt upload timed out.');
+   assert.ok(second.cancelled());
+   // The replacement is still waiting while both successful uploads reuse the freed slot.
+   await result(await uploadBytes(report,line,Buffer.from(bytes),'image/png','coffee.png'),201);
+   await result(await uploadBytes(report,line,Buffer.from(bytes),'image/png','another-coffee.png'),201);
+ } finally {
+   for(const fixture of held)fixture.close();
+   await Promise.allSettled(held.map(fixture=>fixture.response));
+ }
+});
+
 test('the company receipt allowance includes retained originals and concurrent uploads', async context => {
  const who = 'foreignAdmin';
  const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).png().toBuffer();
