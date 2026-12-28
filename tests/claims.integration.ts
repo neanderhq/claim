@@ -167,6 +167,10 @@ test('company CSV previews enforce byte and count quotas and expire without bloc
   const candidates=['first','second'];
   const responses=await Promise.all(candidates.map(key=>preview(key)));
   assert.deepEqual(responses.map(response=>response.status).sort(),[200,429]);
+  const full=await importPOST(request('/api/import','owner',{
+   type:'expenses',csv:'This fixture would fail CSV header validation',
+  },{'Idempotency-Key':`${prefix}-full`}));
+  assert.equal(full.status,429,'a full count quota rejects a new preview before CSV inspection');
   const acceptedIndex=responses.findIndex(response=>response.ok);
   const accepted=await result(responses[acceptedIndex]);
   assert.equal(accepted.errorCount,1);
@@ -179,6 +183,85 @@ test('company CSV previews enforce byte and count quotas and expire without bloc
   assert.equal((await query('SELECT id FROM csv_import_batches WHERE id=$1',[accepted.batchId])).rowCount,0);
  } finally {
   await removeFixtures();
+ }
+});
+
+test('expense CSV validation allows unrelated writes and apply rechecks draft eligibility',async context=>{
+ const target=await create(),unrelated=await create();
+ const draft=await add(target,{amount:'1.00'});
+ const header='report_id,merchant,expense_date,category_id,purpose,amount,currency,rate,rate_date,billable,cost_center_id,notes';
+ const validRow=`${target},Fixture Rail,2026-11-23,${category},Business visit,2.00,EUR,,,false,,Fictional expense`;
+ const invalidCsv=[header,...Array.from({length:300},()=>validRow.replace(',false,',',invalid,'))].join('\n');
+ const validCsv=[header,validRow].join('\n');
+ const previewKey=randomUUID(),applyKey=randomUUID();
+ const importRequest=(action:'preview'|'apply',csv:string,key:string)=>
+  importPOST(request('/api/import','owner',{action,type:'expenses',csv},{'Idempotency-Key':key}));
+ assert.equal((await result(await importRequest('preview',validCsv,applyKey))).valid,1);
+
+ const started=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+ const readDraft=Promise.withResolvers<void>(),resumeApply=Promise.withResolvers<void>();
+ const phases=new AsyncLocalStorage<'preview'|'apply'>();
+ const pool=getPool(),realConnect=pool.connect.bind(pool);
+ let previewReads=0,applyReads=0;
+ const connect=context.mock.method(pool,'connect',(...args:unknown[])=>{
+  if(args.length||!phases.getStore())return Reflect.apply(realConnect,undefined,args);
+  return realConnect().then(client=>{
+   const read=client.query.bind(client),release=client.release.bind(client);
+   const mocked=context.mock.method(client,'query',async(sql:unknown,...args:unknown[])=>{
+    if(typeof sql==='string'&&sql.includes('FROM expense_reports')){
+     if(phases.getStore()==='preview'){
+      previewReads++;
+      if(previewReads===1){started.resolve();await resume.promise;}
+     }else if(phases.getStore()==='apply'&&applyReads++===0){
+      const reports=await Reflect.apply(read,undefined,[sql,...args]);
+      readDraft.resolve();
+      await resumeApply.promise;
+      return reports;
+     }
+    }
+    return Reflect.apply(read,undefined,[sql,...args]);
+   });
+   client.release=(error?:Error|boolean)=>{
+    mocked.mock.restore();
+    client.release=release;
+    release(error);
+   };
+   return client;
+  });
+ });
+ const pending:Promise<unknown>[]=[];
+ try{
+  const preview=phases.run('preview',()=>importRequest('preview',invalidCsv,previewKey));
+  pending.push(preview);
+  await Promise.race([started.promise,preview.then(()=>assert.fail('Preview finished before the validation gate'))]);
+  const current=await view(unrelated);
+  const write=mutate({action:'title',reportId:unrelated,version:current.report.version,title:'Edited during CSV validation'});
+  pending.push(write);
+  assert.equal(await Promise.race([write.then(()=>true),delay(3000,false,{ref:false})]),true,
+   'the unrelated report update completes while preview validation is paused');
+  resume.resolve();
+  assert.equal((await result(await preview)).errorCount,300);
+  assert.equal(previewReads,1,'preview reads the requested drafts in one batch');
+
+  const apply=phases.run('apply',()=>importRequest('apply',validCsv,applyKey));
+  pending.push(apply);
+  await Promise.race([readDraft.promise,apply.then(()=>assert.fail('Apply finished before reading the editable draft'))]);
+  const submit=mutate({action:'submit',reportId:target,version:draft.report.version});
+  pending.push(submit);
+  assert.equal(await Promise.race([submit.then(()=>true),delay(3000,false,{ref:false})]),true,
+   'the draft can be submitted before the apply write transaction');
+  resumeApply.resolve();
+  await result(await apply,409);
+  const submitted=await view(target);
+  assert.equal(submitted.report.state,'submitted');
+  assert.deepEqual(submitted.lines.map((line:{id:string})=>line.id),draft.lines.map((line:{id:string})=>line.id));
+  assert.equal((await query('SELECT status FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=$2',[company,applyKey])).rows[0].status,'previewed');
+ }finally{
+  resume.resolve();
+  resumeApply.resolve();
+  await Promise.allSettled(pending);
+  connect.mock.restore();
+  await query('DELETE FROM csv_import_batches WHERE company_id=$1 AND idempotency_key=ANY($2::text[])',[company,[previewKey,applyKey]]);
  }
 });
 
