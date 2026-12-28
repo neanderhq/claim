@@ -4,8 +4,23 @@ import { PDFDocument, PDFName, PDFDict, PDFArray } from 'pdf-lib';
 import { HttpError } from './http';
 export const MAX_RECEIPT_BYTES=10000000;
 export const MAX_PIXELS=20000000;
+const MAX_CONCURRENT_RECEIPT_UPLOADS=2;
+const RECEIPT_BODY_TIMEOUT_MS=30_000;
 const MAX_CONCURRENT_RECEIPT_DECODES=2;
+const receiptBusyMessage='Receipt processing is busy. Try again shortly.';
+let activeReceiptUploads=0;
 let activeReceiptDecodes=0;
+
+export async function withReceiptUpload<T>(work:()=>Promise<T>):Promise<T> {
+  if(activeReceiptUploads>=MAX_CONCURRENT_RECEIPT_UPLOADS)throw new HttpError(503,receiptBusyMessage);
+  activeReceiptUploads++;
+  try {
+    return await work();
+  } finally {
+    activeReceiptUploads--;
+  }
+}
+
 // PDF safety checks adapted from team_esignature/server/pdf.ts. Preserve the
 // original bytes; rejecting active content is preferable to rewriting evidence.
 export async function inspectReceipt(bytes:Buffer,mime:string,filename:string) {
@@ -18,7 +33,7 @@ export async function inspectReceipt(bytes:Buffer,mime:string,filename:string) {
   const ext=extensions[actual];
   if(!actual || actual!==mime || !ext?.test(filename))throw new HttpError(415,'Choose a JPEG, PNG or PDF whose file type matches its contents.');
   // Both decoders use resources in this web process. Reject excess work without queueing it.
-  if(activeReceiptDecodes>=MAX_CONCURRENT_RECEIPT_DECODES)throw new HttpError(503,'Receipt processing is busy. Try again shortly.');
+  if(activeReceiptDecodes>=MAX_CONCURRENT_RECEIPT_DECODES)throw new HttpError(503,receiptBusyMessage);
   activeReceiptDecodes++;
   try {
     if(pdf) {
@@ -45,8 +60,35 @@ export async function inspectReceipt(bytes:Buffer,mime:string,filename:string) {
 }
 export async function receiptBody(request:Request) {
   if(Number(request.headers.get('content-length'))>MAX_RECEIPT_BYTES)throw new HttpError(413,'Receipt exceeds 10 MB.');
-  const reader=request.body?.getReader();if(!reader)throw new HttpError(400,'Choose a receipt.');
-  let size=0;const chunks:Uint8Array[]=[];
-  try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>MAX_RECEIPT_BYTES){await reader.cancel();throw new HttpError(413,'Receipt exceeds 10 MB.');}chunks.push(value);}}finally{reader.releaseLock();}
-  return Buffer.concat(chunks);
+  const signal=AbortSignal.any([request.signal,AbortSignal.timeout(RECEIPT_BODY_TIMEOUT_MS)]);
+  const interrupted=()=>new HttpError(408,request.signal.aborted?'Receipt upload was cancelled.':'Receipt upload timed out.');
+  if(signal.aborted)throw interrupted();
+
+  const reader=request.body?.getReader();
+  if(!reader)throw new HttpError(400,'Choose a receipt.');
+  // Cancel the pending read without waiting for the stream's cleanup.
+  const cancel=()=>{void reader.cancel(signal.reason).catch(()=>{});};
+  signal.addEventListener('abort',cancel,{once:true});
+  let size=0;
+  const chunks:Uint8Array[]=[];
+  try {
+    while(true){
+      const {done,value}=await reader.read();
+      signal.throwIfAborted();
+      if(done)break;
+      size+=value.byteLength;
+      if(size>MAX_RECEIPT_BYTES){
+        cancel();
+        throw new HttpError(413,'Receipt exceeds 10 MB.');
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks,size);
+  } catch(error) {
+    if(signal.aborted)throw interrupted();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort',cancel);
+    reader.releaseLock();
+  }
 }
