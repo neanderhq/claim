@@ -4,7 +4,7 @@ import type { PoolClient, QueryResultRow } from 'pg';
 import { BackupCheckoutUnavailable, CommitUnconfirmed, transaction } from './transaction';
 import { actor, boundedText, HttpError, type Actor } from './http';
 import { stableJson } from '../lib/expense-money';
-import { currentDecisionIds as findCurrentDecisionIds, refreshExceptionEvidenceForDecisions } from './claims';
+import { currentDecisionIds as findCurrentDecisionIds, expenseEditTextLimits, refreshExceptionEvidenceForDecisions } from './claims';
 
 const tables=['company_policy','memberships','teams','team_members','categories','cost_centers','invitations','expense_reports','expense_lines','receipts','receipt_jobs','expense_exception_decisions','expense_line_edits','report_revisions','report_approvals','report_audit_links','report_comments','report_comment_history','export_batches','foundation_audit','delivery_jobs','delivery_attempts','csv_import_batches','report_due_reminders'] as const;
 type Table=typeof tables[number];type RecoveryRow=Record<string,unknown>;type Data=Record<Table,RecoveryRow[]>;
@@ -31,9 +31,20 @@ const backupChunkCharacters=64*1024;
 const smallRowBytes=128*1024;
 const maxReceiptBatchBytes=10_000_000;
 const maxReceiptBatchRows=128;
-// Line edits retain a request body capped at 16 KB. PostgreSQL can expand each
-// exponent-form number into hundreds of decimal characters before transmission.
-const expandedEditRowBytes=1024*1024;
+// Older user edits contain the request body. Project its audit fields in PostgreSQL
+// before measuring the row. OCR edits already use a separate provenance format.
+const expenseEditFields=Object.entries(expenseEditTextLimits).map(([field,max])=>`('${field}',${max})`).join(',');
+const expenseEditColumns=`id,company_id,line_id,actor_id,created_at,source,receipt_id,field,confidence,state,
+ CASE WHEN source='user' THEN COALESCE((
+   SELECT jsonb_object_agg(field_name, "values" -> field_name)
+   FROM (VALUES ${expenseEditFields},('billable',NULL)) AS allowed(field_name,max_length)
+   WHERE CASE jsonb_typeof("values" -> field_name)
+     WHEN 'string' THEN length("values" ->> field_name) <= max_length
+     WHEN 'boolean' THEN max_length IS NULL
+     WHEN 'null' THEN max_length IS NOT NULL
+     ELSE false
+   END
+ ),'{}'::jsonb) ELSE "values" END AS "values"`;
 function backupTooLarge(){
  return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
 }
@@ -99,7 +110,8 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
   // Project binary-free rows before converting to JSON.
   const columns=table==='receipts'?'id,company_id,line_id,filename,mime,size,sha256,uploaded_by,created_at'
    :table==='export_batches'?'id,company_id,version,created_by,created_at,report_revision_ids,csv_sha256,pdf_sha256'
-   :table==='csv_import_batches'?"id,company_id,created_by,import_type,idempotency_key,sha256,''::text AS csv,status,result,created_at,applied_at":'*';
+   :table==='csv_import_batches'?"id,company_id,created_by,import_type,idempotency_key,sha256,''::text AS csv,status,result,created_at,applied_at"
+   :table==='expense_line_edits'?expenseEditColumns:'*';
   const where=table==='delivery_attempts'?'job_id IN (SELECT id FROM delivery_jobs WHERE company_id=$1)'
    :table==='csv_import_batches'?"company_id=$1 AND status='applied'":'company_id=$1';
   append(`${tableIndex?',':''}"${table}":[`);
@@ -119,8 +131,7 @@ async function collectCompanyBackup(c:PoolClient,a:Actor,signal?:AbortSignal){
     if(row===null){
      const {rows:[large]}=await read<{row:RecoveryRow|null}>(`SELECT
        CASE WHEN octet_length(convert_to(to_jsonb(t)::text,'UTF8')) <= $3 THEN to_jsonb(t) END AS row
-       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,
-       table==='expense_line_edits'?Math.max(remainingRowBytes(),expandedEditRowBytes):remainingRowBytes()]);
+       FROM (SELECT ${columns} FROM "${table}" WHERE ${where} AND ctid=$2::tid) t`,[a.company_id,result.tuple,remainingRowBytes()]);
      row=large?.row??null;
      if(row===null)throw backupTooLarge();
     }

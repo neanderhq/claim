@@ -129,10 +129,30 @@ try {
   const replay = await importCategories(importKey, csv, 'apply');
   assert.equal(replay.replayed, true, 'CSV apply replays the stored outcome');
   assert.deepEqual(replay.result, { batchId: applied.batchId, appliedCount: 1, ids: applied.ids });
+
+  const headers = { 'X-Claim-Company': companyId };
+  const draft = await (await app('/api/claims', {
+    method: 'POST', headers, status: 201, body: { action: 'create', title: 'Fictional rail journey' },
+  })).json();
+  const report = await (await app(`/api/claims?id=${draft.id}`, { headers })).json();
+  await app('/api/claims', { method: 'POST', headers, body: {
+    action: 'line', reportId: draft.id, version: report.report.version,
+    merchant: '  Fictional rail  ', expenseDate: '2026-11-24', amount: '5.2', currency: 'USD',
+    fixtureLabel: 'unused form field',
+  } });
+  const updated = await (await app(`/api/claims?id=${draft.id}`, { headers })).json();
   const backup = await (await app('/api/recovery', { headers: { 'X-Claim-Company': companyId } })).json();
   assert.deepEqual(backup.tables.csv_import_batches.map(batch => [batch.id, batch.status, batch.csv]),
     [[applied.batchId, 'applied', '']], 'Company backup keeps applied outcomes and omits preview payloads');
   console.log('CSV preview exclusion and applied import replay passed');
+  const edits = backup.tables.expense_line_edits.filter(edit => edit.line_id === updated.lines[0].id);
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0].source, 'user');
+  assert.deepEqual(edits[0].values, {
+    merchant: 'Fictional rail', expenseDate: '2026-11-24', categoryId: null, purpose: '', billable: false,
+    costCenterId: null, notes: '', amount: '5.20', currency: 'USD', rate: '1', rateDate: null,
+  }, 'Company backup retains applied expense values and omits unused form fields');
+  console.log('Expense edit history projection passed');
 
   const loaded = await (await app('/api/me')).json();
   assert.equal(loaded.user.emailVerified, true);
