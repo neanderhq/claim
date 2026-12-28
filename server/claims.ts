@@ -5,7 +5,7 @@ import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
 import { inspectReceipt, receiptBody } from './receipts';
-import { queueApprovalNotice, queueEmail, retireApprovalNotices } from './email';
+import { financeNoticePrefix, queueApprovalNotice, queueEmail, remainingApprovalNoticeCapacity, retireApprovalNotices } from './email';
 import { assertWritable } from './company-writable';
 import { reportVisibility, reviewerAssignment } from './reviewer-assignment';
 import { commentNoticeCapacity, pendingCommentNotices } from './comment-notices';
@@ -447,7 +447,8 @@ async function decideLocked(c:PoolClient,a:Actor,report:Row,body:Row){
  const decision=body.decision;if(!['approved','changes_requested'].includes(String(decision)))throw new HttpError(400,'Choose approve or request changes.');
  const reason=decision==='changes_requested'?text(body.reason,'Reason',2000):null;
  const changed=await c.query("UPDATE report_approvals SET decision=$1,reason=$2,decided_at=now() WHERE id=$3 AND decision='pending' RETURNING id",[decision,reason,row.id]);if(!changed.rowCount)throw new HttpError(409,'This approval was already decided.');
- await retireApprovalNotices(c,a.company_id,[row.id]);
+ const financePrefix=financeNoticePrefix(String(report.id),revision);
+ await retireApprovalNotices(c,a.company_id,[row.id],stage==='finance'?financePrefix:undefined);
  let next:string;
  if(decision==='changes_requested')next='changes_requested';else if(stage==='manager'){next='finance_review';await assignFinance(c,a,report,revision,String(row.approver_id));}else next='approved';
  if(stage==='finance')await c.query('UPDATE report_approvals SET approver_id=$1 WHERE id=$2',[a.id,row.id]);
@@ -456,8 +457,15 @@ async function decideLocked(c:PoolClient,a:Actor,report:Row,body:Row){
   if(ownerEmail){const key=`decision:${report.id}:${revision}:${stage}`;await queueEmail({report:{id:String(report.id),recipientId:String(report.owner_id)},to:String(ownerEmail),subject:decision==='approved'?'Your Neander Expense Management report was approved':'Changes were requested on your Neander Expense Management report',text:decision==='approved'?`Your Neander Expense Management report has been approved. Sign in to view it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`:`Changes were requested on your Neander Expense Management report. Sign in to review the feedback: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},key,c,a.company_id);}
  }
  if(stage==='manager'&&decision==='approved'){
-  const finance=(await c.query("SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.active AND m.role='finance' AND m.id<>$2 AND m.id<>$3 ORDER BY m.id",[a.company_id,report.owner_id,row.approver_id])).rows;
-  for(const recipient of finance)await queueEmail({report:{id:String(report.id),recipientId:recipient.id,role:'finance'},to:String(recipient.email),subject:'A Neander Expense Management report is ready for finance review',text:`A Neander Expense Management report has completed manager review and is ready for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},`decision:${report.id}:${revision}:manager:${recipient.id}`,c,a.company_id);
+  // The company lock covers admission for the whole audience. Review stays available in the app.
+  const slots=await remainingApprovalNoticeCapacity(c,a.company_id);
+  if(slots>0){
+   const finance=(await c.query(`
+    SELECT m.id,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id
+    WHERE m.company_id=$1 AND m.active AND m.role='finance' AND m.id<>$2 AND m.id<>$3
+    ORDER BY m.id LIMIT $4`,[a.company_id,report.owner_id,row.approver_id,slots])).rows;
+   for(const recipient of finance)await queueEmail({report:{id:String(report.id),recipientId:recipient.id,role:'finance'},to:String(recipient.email),subject:'A Neander Expense Management report is ready for finance review',text:`A Neander Expense Management report has completed manager review and is ready for finance review. Sign in to review it: ${appOrigin()}/claims?id=${encodeURIComponent(String(report.id))}`},financePrefix+recipient.id,c,a.company_id);
+  }
  }
  await c.query('UPDATE expense_reports SET state=$1,version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3',[next,a.company_id,report.id]);await audit(c,a,`report.${stage}.${decision}`,String(report.id));
  return Response.json({state:next,revision});
@@ -466,7 +474,8 @@ async function withdrawLocked(c:PoolClient,a:Actor,report:Row){
  if(report.owner_id!==a.id||!['submitted','manager_review','finance_review','changes_requested'].includes(String(report.state)))throw new HttpError(409,'Only the owner can withdraw a report awaiting review.');
  const from=Number(report.revision),to=from+1;
  const revoked=await c.query<{id:string}>("UPDATE report_approvals SET decision='revoked',reason='withdrawn by owner',decided_at=now() WHERE company_id=$1 AND report_id=$2 AND revision=$3 AND decision='pending' RETURNING id",[a.company_id,report.id,from]);
- await retireApprovalNotices(c,a.company_id,revoked.rows.map(({id})=>id));
+ await retireApprovalNotices(c,a.company_id,revoked.rows.map(({id})=>id),
+  report.state==='finance_review'?financeNoticePrefix(String(report.id),from):undefined);
  await c.query("UPDATE expense_reports SET state='draft',revision=$1,version=version+1,updated_at=now() WHERE company_id=$2 AND id=$3",[to,a.company_id,report.id]);await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[randomUUID(),a.company_id,report.id,from,to,'withdraw',a.user_id,'Owner withdrew; next submission requires fresh approvals']);await audit(c,a,'report.withdrawn',String(report.id));return Response.json({state:'draft',revision:to});
 }
 async function reviseLocked(c:PoolClient,a:Actor,report:Row){
