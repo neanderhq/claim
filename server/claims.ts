@@ -19,6 +19,10 @@ const RECEIPT_MEMBER_BYTE_LIMIT = 50_000_000;
 const COMMENT_PAGE_SIZE = 50;
 const REPORT_COMMENT_LIMIT = 500;
 const REPORT_COMMENT_EDIT_LIMIT = 1_000;
+export const expenseEditTextLimits = {
+  merchant:160, expenseDate:10, categoryId:120, purpose:2000, costCenterId:120,
+  notes:4000, amount:40, currency:3, rate:40, rateDate:10,
+} as const;
 type Row=Record<string,unknown>;
 async function claimActor(request:Request) {
   const a=await actor(request);
@@ -361,12 +365,18 @@ export async function mutateReport(request:Request){
       const existing=body.lineId?(await c.query('SELECT original_currency,rate,rate_date FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND id=$3',[a.company_id,report.id,id])).rows[0]:undefined;
       const currencyChanged=Boolean(existing)&&String(body.currency)!==existing.original_currency;
       if(currencyChanged&&existing.original_currency===report.currency&&existing.rate==='1'&&String(body.rate)==='1'&&body.rateConfirmed!==true&&body.rateConfirmed!=='true')throw new HttpError(400,'Enter an exchange rate for the changed currency.');
-      const m=money(body,report.currency),merchant=optionalText(body.merchant,'Merchant',160);
-      const values=[id,a.company_id,report.id,merchant,normalizeMerchant(merchant),date(body.expenseDate),category,optionalText(body.purpose,'Business purpose',2000),body.billable??false,costCenter,expenseNotes(body.notes),m.minor,m.currency,m.originalExponent,m.companyMinor,report.currency,m.companyExponent,m.rate,m.scaled,m.rateDate,a.user_id,m.originalAmount];
+      const m=money(body,report.currency),merchant=optionalText(body.merchant,'Merchant',expenseEditTextLimits.merchant);
+      const edit={
+        merchant,expenseDate:date(body.expenseDate),categoryId:category,
+        purpose:optionalText(body.purpose,'Business purpose',expenseEditTextLimits.purpose),
+        billable:body.billable??false,costCenterId:costCenter,notes:expenseNotes(body.notes),
+        amount:m.originalAmount,currency:m.currency,rate:m.rate,rateDate:m.rateDate,
+      } satisfies Record<keyof typeof expenseEditTextLimits,string|null> & {billable:boolean};
+      const values=[id,a.company_id,report.id,edit.merchant,normalizeMerchant(edit.merchant),edit.expenseDate,edit.categoryId,edit.purpose,edit.billable,edit.costCenterId,edit.notes,m.minor,edit.currency,m.originalExponent,m.companyMinor,report.currency,m.companyExponent,edit.rate,m.scaled,edit.rateDate,a.user_id,edit.amount];
       await c.query(`INSERT INTO expense_lines(id,company_id,report_id,merchant,normalized_merchant,expense_date,category_id,purpose,billable,cost_center_id,notes,original_minor,original_currency,original_exponent,company_minor,company_currency,company_exponent,rate,rate_scaled,rate_date,entered_by,original_amount,edited_fields) VALUES(${values.map((_,i)=>'$'+(i+1)).join(',')},'{}') ON CONFLICT(id) DO UPDATE SET merchant=EXCLUDED.merchant,normalized_merchant=EXCLUDED.normalized_merchant,expense_date=EXCLUDED.expense_date,category_id=EXCLUDED.category_id,purpose=EXCLUDED.purpose,billable=EXCLUDED.billable,cost_center_id=EXCLUDED.cost_center_id,notes=EXCLUDED.notes,original_minor=EXCLUDED.original_minor,original_currency=EXCLUDED.original_currency,original_exponent=EXCLUDED.original_exponent,company_minor=EXCLUDED.company_minor,rate=EXCLUDED.rate,rate_scaled=EXCLUDED.rate_scaled,rate_date=EXCLUDED.rate_date,entered_by=EXCLUDED.entered_by,original_amount=EXCLUDED.original_amount,updated_at=now()`,values);
-      const confirmed=JSON.stringify({merchant,expenseDate:date(body.expenseDate),amount:body.amount??'',currency:m.currency,actor:a.user_id,at:new Date().toISOString()});
+      const confirmed=JSON.stringify({merchant,expenseDate:edit.expenseDate,amount:body.amount??'',currency:edit.currency,actor:a.user_id,at:new Date().toISOString()});
       await c.query('UPDATE expense_lines SET edited_fields=$1 WHERE id=$2 AND company_id=$3',[confirmed,id,a.company_id]);
-      await c.query('INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,id,a.user_id,JSON.stringify(body)]);
+      await c.query('INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values) VALUES($1,$2,$3,$4,$5)',[randomUUID(),a.company_id,id,a.user_id,JSON.stringify(edit)]);
     }else throw new HttpError(400,'Unknown report action.');
     await bump(c,report.id);await audit(c,a,'report.'+body.action,report.id);return Response.json({saved:true});
   });
