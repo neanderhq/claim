@@ -44,7 +44,20 @@ const expenseEditColumns=`id,company_id,line_id,actor_id,created_at,source,recei
      WHEN 'null' THEN max_length IS NOT NULL
      ELSE false
    END
- ),'{}'::jsonb) ELSE "values" END AS "values"`;
+ ),'{}'::jsonb) || CASE WHEN "values" -> 'action' = '"line"'::jsonb THEN (
+   -- Read the report currency rather than the current line currency, which may have changed.
+   SELECT CASE
+     WHEN jsonb_typeof(expense_line_edits."values" -> 'currency') IS DISTINCT FROM 'string'
+       OR expense_line_edits."values" -> 'currency' = to_jsonb(report.currency)
+       THEN jsonb_build_object('currency', report.currency, 'rate', '1', 'rateDate', NULL)
+     WHEN NULLIF(expense_line_edits."values" ->> 'rate', '') IS NULL
+       THEN jsonb_build_object('rate', NULL, 'rateDate', NULL)
+     ELSE '{}'::jsonb
+   END
+   FROM expense_lines line
+   JOIN expense_reports report ON report.company_id=line.company_id AND report.id=line.report_id
+   WHERE line.company_id=expense_line_edits.company_id AND line.id=expense_line_edits.line_id
+ ) ELSE '{}'::jsonb END ELSE "values" END AS "values"`;
 function backupTooLarge(){
  return new HttpError(413,'Backup exceeds 64 MB. Use the managed database backup service for larger recovery needs.');
 }

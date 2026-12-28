@@ -1766,11 +1766,18 @@ test('expense edit history and backups retain applied fields and OCR provenance'
  const ocr=edits.find(edit=>edit.source==='ocr');
  assert.ok(ocr);
 
- const legacyId=randomUUID(),legacyValues={merchant:'Fictional cafe',amount:'9.00',currency:'EUR',billable:true};
- await query('INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values) VALUES($1,$2,$3,$4,$5)',[
-  legacyId,company,line.id,people.owner.userId,JSON.stringify({...legacyValues,reportId:id,action:'line',
-   rate:{fixtureLabel:'ignored by same-currency edits'},fixtureLabel:'older form field'}),
- ]);
+ const legacyValues={merchant:'Fictional cafe',amount:'9.00',billable:true};
+ const legacyEdits=[
+  {input:{currency:'EUR',rate:'2.5',rateDate:'2026-11-20'},applied:{currency:'EUR',rate:'1',rateDate:null}},
+  {input:{rate:'2.5',rateDate:'2026-11-20'},applied:{currency:'EUR',rate:'1',rateDate:null}},
+  {input:{currency:'BHD',rate:'2.5',rateDate:'2026-11-20'},applied:{currency:'BHD',rate:'2.5',rateDate:'2026-11-20'}},
+  {input:{currency:'BHD',rate:'',rateDate:'2026-11-20'},applied:{currency:'BHD',rate:null,rateDate:null}},
+ ].map(edit=>({...edit,id:randomUUID()}));
+ for(const edit of legacyEdits){
+  await query('INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values) VALUES($1,$2,$3,$4,$5)',[
+   edit.id,company,line.id,people.owner.userId,JSON.stringify({...legacyValues,...edit.input,reportId:id,action:'line',fixtureLabel:'older form field'}),
+  ]);
+ }
  const backup=await result(await backupGET(request('/api/recovery','admin')));
  const exported=backup.tables.expense_line_edits as (HistoryEdit & {created_at:string})[];
  const current=exported.find(edit=>edit.id===updated.id);
@@ -1779,10 +1786,12 @@ test('expense edit history and backups retain applied fields and OCR provenance'
  assert.equal(current.actor_id,updated.actor_id);
  assert.equal(current.line_id,line.id);
  assert.equal(new Date(current.created_at).getTime(),updated.created_at.getTime());
- const legacy=exported.find(edit=>edit.id===legacyId);
- assert.ok(legacy);
- assert.deepEqual(legacy.values,legacyValues);
- assert.equal(legacy.actor_id,people.owner.userId);
+ for(const edit of legacyEdits){
+  const legacy=exported.find(row=>row.id===edit.id);
+  assert.ok(legacy);
+  assert.deepEqual(legacy.values,{...legacyValues,...edit.applied});
+  assert.equal(legacy.actor_id,people.owner.userId);
+ }
  const provenance=exported.find(edit=>edit.id===ocr.id);
  assert.ok(provenance);
  assert.deepEqual([provenance.source,provenance.receipt_id,provenance.field,provenance.confidence,provenance.state,provenance.values],
