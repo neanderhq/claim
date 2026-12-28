@@ -6,8 +6,9 @@ import { eligibleVersionedAccountLink, enrollmentVersionMatches, reservePassword
 import { emailConfigured, emailRequest } from './managed-email';
 import { transaction } from './transaction';
 import {
-  approvalNoticeRetired, currentApprovalNotice, hasApprovalNoticeCapacity, obsoleteApprovalNotice,
-  overdueApprovalReceipt, queueEmail, seal, sealRequest, unseal, unsealRequest, unsentApprovalNotice, type Message,
+  approvalNoticeRetired, currentApprovalNotice, financeNoticeKey, isApprovalNotice, obsoleteApprovalNotice,
+  overdueApprovalReceipt, queueEmail, remainingApprovalNoticeCapacity, seal, sealRequest, unseal, unsealRequest,
+  unsentApprovalNotice, type Message,
 } from './email';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
@@ -135,14 +136,14 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
   const reportReminder = job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):(-?\d+):(?:r([1-9]\d{0,8}):)?(.+)$/i);
   const reportComment = job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
   const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
-  const financeDecision = job.event_key.match(/^decision:([0-9a-f-]{36}):([1-9][0-9]{0,8}):manager:([0-9a-f-]{36})$/i);
+  const financeDecision = job.event_key.match(financeNoticeKey);
   if (financeDecision) {
     const [,reportId,revision,recipientId]=financeDecision;
     return Boolean((await c.query(`
       SELECT 1 FROM expense_reports r
       JOIN memberships m ON m.company_id=r.company_id AND m.id::text=lower($4)
       JOIN auth_user u ON u.id=m.user_id
-      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision=$3 AND r.state='finance_review'
+      WHERE r.company_id=$1 AND r.id::text=lower($2) AND r.revision::text=$3 AND r.state='finance_review'
         AND m.active AND m.role='finance' AND lower(u.email)=lower($5)
     `,[job.company_id,reportId,revision,recipientId,message.to])).rowCount);
   }
@@ -281,7 +282,7 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
   const reserve = (body:string) => {
     const sql = `
     UPDATE delivery_jobs SET managed_request=COALESCE(managed_request,$3),
-      approval_receipt_started_at=CASE WHEN event_key LIKE 'approval:%'
+      approval_receipt_started_at=CASE WHEN ${isApprovalNotice}
         THEN COALESCE(approval_receipt_started_at,clock_timestamp()) END,
       managed_phase='unknown',attempts=attempts+1
     WHERE id=$1 AND status='processing' AND next_at=$2::timestamptz
@@ -391,13 +392,13 @@ export function canRetryDelivery(status:string,attempts:number,phase:Phase|null,
 export async function retryDelivery(client: PoolClient, id: string, companyId: string) {
   const row=(await client.query(
     `SELECT event_key,status,attempts,managed_phase,payload<>'' AS has_payload,
-       CASE WHEN event_key LIKE 'approval:%' THEN ${currentApprovalNotice} END AS current_approval
+       CASE WHEN ${isApprovalNotice} THEN ${currentApprovalNotice} END AS current_approval
      FROM delivery_jobs WHERE id=$1 AND company_id=$2 FOR UPDATE`,
     [id,companyId],
   )).rows[0];
   if (!row || !canRetryDelivery(row.status,row.attempts,row.managed_phase,row.has_payload)) return 0;
-  if (row.event_key.startsWith('approval:') && (
-    !row.current_approval || (row.status==='failed' && !await hasApprovalNoticeCapacity(client,companyId))
+  if (row.current_approval !== null && (
+    !row.current_approval || (row.status==='failed' && !await remainingApprovalNoticeCapacity(client,companyId))
   )) return 0;
   if (row.status==='failed' && row.event_key.startsWith('invitation:')) await assertInvitationCapacity(client,companyId,0,1);
   if (row.event_key.startsWith('report-comment:') &&
@@ -429,7 +430,7 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
     const stale=await client.query(`
       UPDATE delivery_jobs
       SET status=CASE WHEN NOT comment_notice_receipt_only AND attempts<5 AND (managed_phase IN ('prepared','unknown')
-        OR (event_key LIKE 'approval:%' AND (${unsentApprovalNotice}))
+        OR (${isApprovalNotice} AND (${unsentApprovalNotice}))
         OR (event_key LIKE 'report-comment:%' AND (${unsentCommentNotice}))) THEN 'retry' ELSE 'uncertain' END,
         last_error='Email worker was interrupted before it recorded the outcome'
       WHERE status='processing' AND next_at<now() RETURNING id,status
@@ -500,6 +501,10 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         END,(event_key LIKE 'enrollment:%'),next_at,created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
       )
       UPDATE delivery_jobs j SET status='processing',next_at=now()+interval '10 minutes',
+        approval_receipt_started_at=CASE
+          WHEN ${isApprovalNotice} AND j.managed_phase IN ('unknown','receipted')
+          THEN COALESCE(j.approval_receipt_started_at,clock_timestamp())
+          ELSE j.approval_receipt_started_at END,
         comment_notice_receipt_only=j.comment_notice_receipt_only OR (
           j.event_key LIKE 'report-comment:%' AND j.managed_phase IS NOT DISTINCT FROM 'unknown'
           AND (due.status='uncertain' OR NOT (j.${recentCommentNotice}))
