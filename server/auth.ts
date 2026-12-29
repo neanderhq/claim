@@ -183,7 +183,7 @@ export async function eligibleVersionedAccountLink(client:PoolClient,identifier:
     WHERE identifier=$1 AND value=$2 AND expires_at>clock_timestamp() AND ${resetVersionMatches}`,[identifier,id])).rowCount);
 }
 
-function failedCredentials() {return new HttpError(401,'Sign in with the email and password for your Neander Expense Management account.');}
+function failedCredentials() {return new HttpError(401,'The email or password is wrong. Check both and try again, or reset your password.');}
 function validPassword(value:unknown) {
   if(typeof value!=='string'||value.length<12||value.length>128)throw new HttpError(400,'Enter a password between 12 and 128 characters.');
   return value;

@@ -98,7 +98,7 @@ function UploadForm({busy,upload}:{busy:boolean;upload:(event:FormEvent<HTMLForm
   return <form method="post" onSubmit={upload} className="grid gap-4">
     <TextField ref={picker} label="Choose a receipt" hint="JPEG, PNG or PDF, up to 10 MB." name="file" type="file" accept="image/jpeg,image/png,application/pdf" required/>
     <div className="claim-form"><SelectField name="locale" label="Date format" defaultValue="en-GB" options={[{value:'en-GB',label:'Day / month / year'},{value:'en-US',label:'Month / day / year'},{value:'it-IT',label:'Italian'},{value:'de-DE',label:'German'}]}/>
-      <div className="flex flex-wrap gap-2 self-end"><input ref={camera} type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take a photo" tabIndex={-1} className="sr-only" onChange={take}/>
+      <div className="relative flex flex-wrap gap-2 self-end"><input ref={camera} type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take a photo" tabIndex={-1} className="sr-only" onChange={take}/>
         <Button type="button" variant="outline" className="md:hidden" disabled={busy} onClick={()=>camera.current?.click()}>Take a photo</Button>
         <Button type="submit" variant="outline" disabled={busy}>Upload receipt</Button></div></div>
   </form>;
@@ -133,12 +133,12 @@ export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,uploa
         {receipts.length>0&&<ul className="grid gap-3">{receipts.map(receipt=><ReceiptItem key={receipt.id} receipt={receipt} canEdit={canEdit} busy={busy} open={retry=>receiptAction(receipt,retry)} use={field=>void save({action:'apply_ocr',lineId:line.id,receiptId:receipt.id,fields:[field]})}/>)}</ul>}
         {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={event=>upload(event,line.id)}/>}</Section>}
     </div>
+    {feedback}
     <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">
       {canEdit&&line&&<Confirm trigger={<Button type="button" variant="ghost" className="-ml-3 text-destructive" disabled={busy}>Remove expense</Button>} title="Remove this expense?" description="It leaves the report together with its receipts." action="Remove expense" onConfirm={()=>void save({action:'remove_line',lineId:line.id},close)}/>}
       <span className="flex-1"/>
       <DialogClose asChild><Button type="button" variant="outline" className={canEdit&&line?'max-sm:hidden':undefined}>{canEdit?'Cancel':'Close'}</Button></DialogClose>
       {canEdit&&<Button type="submit" form={formId} disabled={busy}>{line?'Save expense':'Add expense'}</Button>}
     </footer>
-    {feedback}
   </DialogContent></Dialog>;
 }

@@ -32,7 +32,7 @@ export function Notice({message,id,className}:{message:string;id?:string;classNa
 
 /** The result of an action, over the page so nothing moves. Inside a drawer it sits above the drawer's buttons. */
 export function Toast({message,id,good=false,close}:{message:string;id:string;good?:boolean;close:()=>void}) {
-  return <div data-content-enter="" className="fixed right-4 bottom-4 z-40 flex max-w-[min(26rem,calc(100vw-2rem))] items-center gap-2 rounded-xl border bg-popover py-2 pr-2 pl-4 text-sm text-popover-foreground shadow-lg max-sm:top-16 max-sm:bottom-auto in-data-[drawer]:absolute in-data-[drawer]:top-auto in-data-[drawer]:bottom-20">
+  return <div data-content-enter="" className="fixed right-4 bottom-4 z-40 flex max-w-[min(26rem,calc(100vw-2rem))] items-center gap-2 rounded-xl border bg-popover py-2 pr-2 pl-4 text-sm text-popover-foreground shadow-lg max-sm:top-16 max-sm:bottom-auto in-data-[drawer]:static in-data-[drawer]:mx-6 in-data-[drawer]:my-3 in-data-[drawer]:max-w-none in-data-[drawer]:flex-none in-data-[drawer]:shadow-none">
     {good&&<CircleCheck aria-hidden="true" data-widget-icon="complete" className="size-4 shrink-0"/>}
     <p id={id} role="status" aria-live="polite" className="min-w-0 flex-1 [overflow-wrap:anywhere]">{message}</p>
     <Button type="button" variant="ghost" size="icon-sm" aria-label="Dismiss message" onClick={close}><X aria-hidden="true"/></Button>

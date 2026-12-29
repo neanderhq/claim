@@ -4,9 +4,9 @@ import { transaction } from './transaction';
 import { HttpError, type Actor } from './http';
 import { csvCell } from '../lib/csv';
 import { decimalAmount, stableJson } from '../lib/expense-money';
+import { pdfText } from '../lib/pdf-text';
 
 const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
-function safeText(value:unknown){return String(value??'').normalize('NFKD').replace(/[^\x20-\x7E]/g,'?');}
 type JsonRow=Record<string,unknown>;
 type ExportLine={report:JsonRow;revision:JsonRow;line:JsonRow;receipts:JsonRow[];approvals:JsonRow[];owner:JsonRow;previousBatch:JsonRow|null};
 
@@ -16,7 +16,7 @@ async function pdfPacket(items:ExportLine[],currency:string,grand:bigint,batchId
  const write=(value:string,size=9,strong=false)=>{
   const face=strong?bold:font,maxWidth=510,x=42,lineHeight=size+5;
   const draw=(part:string)=>{if(y<48)newPage();page.drawText(part,{x,y,size,font:face,color:rgb(.12,.16,.22)});y-=lineHeight;};
-  const words=safeText(value).split(/\s+/);let line='';
+  const words=pdfText(value).split(/\s+/);let line='';
   for(const word of words){
    let token=word;
    while(token&&face.widthOfTextAtSize(token,size)>maxWidth){

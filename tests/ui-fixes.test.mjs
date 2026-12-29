@@ -58,3 +58,9 @@ test('a new currency clears the exchange rate on a new expense too', () => {
   // The rate of the earlier currency would give a wrong company amount.
   assert.match(drawer, /target\.name==='currency'&&target\.value!==line\?\.original_currency/);
 });
+
+test('the expense drawer keeps its frame and its buttons free', () => {
+  // The hidden camera control belongs to its row, or it stretches the drawer. A message has its own room above the footer.
+  assert.match(drawer, /className="relative [^"]*"><input ref=\{camera\}/);
+  assert.match(drawer, /\{feedback\}\s*<footer/);
+});
