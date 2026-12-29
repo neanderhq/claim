@@ -56,7 +56,7 @@ function Exports({company,memberId}:{company:string;memberId:string}) {
             <td><button type="button" className="cursor-pointer text-left font-medium hover:underline" onClick={()=>open(batch.id)}>Export {batch.version}</button><span className="block text-xs text-muted-foreground">{formatTime(batch.created_at)}</span></td>
             <td className="max-md:hidden">{batch.created_by_name}</td><td className="max-md:hidden">{reportCount(batch.reports?.length??0)}</td>
             <td className="text-right whitespace-nowrap tabular-nums">{total(batch)}</td><td className="max-md:hidden"><span className="flex justify-end gap-2">{files(batch)}</span></td></tr>)}</tbody></table></div>}</div>}
-    <Dialog open={Boolean(chosen)} onOpenChange={next=>{if(!next)window.history.replaceState(null,'','/exports');}}><DialogContent drawer className="w-[min(calc(100vw-24px),520px)]">{shown&&<>
+    <Dialog open={Boolean(chosen)} onOpenChange={next=>{if(!next)window.history.replaceState(null,'','/exports');}}><DialogContent drawer>{shown&&<>
       <header className="flex-none px-6 pt-4 pb-4 pr-14"><DialogTitle>Export {shown.version}</DialogTitle><DialogDescription>{formatTime(shown.created_at)} by {shown.created_by_name}</DialogDescription></header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <p className="flex justify-between gap-4 px-6 pb-3 text-sm font-medium"><span>{reportCount(shown.reports?.length??0)}</span><span className="tabular-nums">{total(shown)}</span></p>

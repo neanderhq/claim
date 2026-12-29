@@ -45,7 +45,7 @@ export function EditTitle({title,name,maxLength,storageKey,busy,save}:{title:str
           onChange={event=>{setText(event.target.value);store(storageKey,event.target.value);}} onKeyDown={event=>{if(event.key==='Escape'){event.preventDefault();close();}}}
           onBlur={event=>{if(!area.current?.contains(event.relatedTarget)&&text.trim()===title)close();}}/>
         <Pair busy={busy} cancel={close}/></form>
-      :<span className="ml-1 inline-block align-[3px]"><PencilButton label={`Edit ${name.toLowerCase()}`} busy={busy} edit={edit}/></span>}
+      :<span className="ml-1 inline-block align-[1px]"><PencilButton label={`Edit ${name.toLowerCase()}`} busy={busy} edit={edit}/></span>}
     {error&&<p id="title-problem" role="alert" className="text-destructive!">{error}</p>}</div>;
 }
 

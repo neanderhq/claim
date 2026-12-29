@@ -92,13 +92,13 @@ export function waitingFor(memberId: string, role: string) {
 }
 
 export type Reviewer = { id: string; name: string; email: string; role: string; rank: number };
-/** The people who can take this step, best first. They are of one kind: the owner is there only when nobody else is. */
+/** The people who can take this step, best first. The owner, and for finance the first approver, are there only when nobody else is. */
 export async function reviewersFor(client: PoolClient, companyId: string, reportId: string, stage: 'manager'|'finance'): Promise<Reviewer[]> {
   const {rows} = await client.query<Reviewer>(`
     SELECT m.id,u.name,u.email,m.role,${rank(stage,'m.id','m.role')} AS rank
     FROM expense_reports r JOIN memberships m ON m.company_id=r.company_id JOIN auth_user u ON u.id=m.user_id
     WHERE r.company_id=$1 AND r.id=$2 AND m.active AND m.role IN ${reviewingRoles}
     ORDER BY rank,m.id`,[companyId,reportId]);
-  const usual = rows.filter(row => row.rank <= (stage==='manager' ? 3 : 2));
-  return usual.length ? usual : rows.filter(row => row.rank===rows[0].rank);
+  const others = rows.filter(row => row.rank<8);
+  return others.length ? others : rows.filter(row => row.rank===rows[0].rank);
 }

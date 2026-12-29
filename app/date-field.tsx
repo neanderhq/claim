@@ -24,7 +24,7 @@ export function DateField({label,hint,name,bare=false,value,defaultValue='',min,
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild><button type="button" data-slot="select-trigger" data-date-field={name??''} aria-labelledby={`${id} ${id}-day`}
         className="flex h-9 w-full min-w-0 cursor-pointer items-center justify-between gap-2 border border-input bg-card px-3 text-left text-sm font-normal transition-[border-color,background-color] duration-150 outline-none max-md:h-11 max-md:text-base">
-        <span id={`${id}-day`} className={day?'truncate':'truncate text-muted-foreground'}>{day?formatDay(day):'Choose a day'}</span><CalendarDays aria-hidden="true" className="size-4 shrink-0 text-muted-foreground"/></button></PopoverTrigger>
+        <span id={`${id}-day`} className={day?'truncate':'truncate text-muted-foreground'}>{day?formatDay(day):'Choose a day'}</span>{!bare&&<CalendarDays aria-hidden="true" className="size-4 shrink-0 text-muted-foreground"/>}</button></PopoverTrigger>
       <PopoverContent align="start" aria-label={label} className="max-h-(--radix-popover-content-available-height) w-auto overflow-auto p-0"
         onOpenAutoFocus={event=>{
           // Start on the chosen day, or on the day the calendar offers.

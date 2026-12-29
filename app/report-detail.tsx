@@ -13,7 +13,6 @@ import type { Comment, Detail, Exception, FinanceExport, Listing, Save } from '.
 import { DateField } from './date-field';
 import { EditTitle, EditValue } from './edit-in-place';
 import { ExportReports } from './export-files';
-import { AppLink } from './link';
 import { Confirm, EmptyState, Field, formatDay, formatTime, roleLabel, SelectField, stateLabel, stateTone, useLast } from './parts';
 import { money } from './report-parts';
 
@@ -142,14 +141,14 @@ function History({detail}:{detail:Detail}) {
 }
 
 function PassOn({detail,open,close,busy,save,feedback}:{detail:Detail;open:boolean;close:()=>void;busy:boolean;save:Save;feedback:string}) {
-  const pending=detail.approvals.find(approval=>approval.decision==='pending'),shown=useLast(open&&pending?{id:pending.id,stage:pending.stage,name:pending.approver_name,active:pending.active,reviewers:detail.reviewers}:null);
+  const shown=useLast(open?detail:null)?.approvals.find(approval=>approval.decision==='pending'),reviewers=useLast(open?detail.reviewers:null);
   return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent><form method="post" className="grid gap-5" onSubmit={event=>{
       event.preventDefault();
       const approverId=new FormData(event.currentTarget).get('approverId');
       if(approverId)void save({action:'reassign',approvalId:shown?.id,approverId}).then(saved=>{if(saved)close();});
     }}>
-      <DialogHeader><DialogTitle>Pass on this review</DialogTitle><DialogDescription>{shown?.active?`The ${shown.stage} review waits for ${shown.name}.`:`${shown?.name} is no longer active.`} The new reviewer gets an email.</DialogDescription></DialogHeader>
-      <SelectField name="approverId" label="New reviewer" required placeholder="Choose a person" options={(shown?.reviewers??[]).map(person=>({value:person.id,label:`${person.name} (${roleLabel(person.role)})`}))}/>
+      <DialogHeader><DialogTitle>Pass on this review</DialogTitle><DialogDescription>{shown?.active?`The ${shown.stage} review waits for ${shown.approver_name}.`:`${shown?.approver_name} is no longer active.`} The new reviewer gets an email.</DialogDescription></DialogHeader>
+      <SelectField name="approverId" label="New reviewer" required placeholder="Choose a person" options={(reviewers??[]).map(person=>({value:person.id,label:`${person.name} (${roleLabel(person.role)})`}))}/>
       {feedback&&feedback!=='Saved.'&&<p role="alert" className="text-sm text-destructive">{feedback}</p>}
       <DialogFooter><DialogClose asChild><Button type="button" variant="outline">Cancel</Button></DialogClose><Button type="submit" disabled={busy}>Pass on</Button></DialogFooter>
     </form></DialogContent></Dialog>;
@@ -203,7 +202,7 @@ export function ReportDetail({detail,listing,company,role,busy,save,rename,scope
             <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-1 pb-5 text-sm">{facts.map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd></div>)}</dl>
           </Card>
           <History detail={detail}/>
-          {exports.length>0&&<Card role="region" aria-label="Exports of this report"><PanelHeading title="Exports"><Button asChild variant="link"><AppLink href="/exports">All exports</AppLink></Button></PanelHeading><ul data-panel-list="">{exports.map(batch=><li key={batch.id} className="flex-wrap"><span className="min-w-0 flex-1 font-medium">Export {batch.version}</span>
+          {exports.length>0&&<Card role="region" aria-label="Exports of this report"><PanelHeading title="Exports"/><ul data-panel-list="">{exports.map(batch=><li key={batch.id} className="flex-wrap"><span className="min-w-0 flex-1 font-medium">Export {batch.version}</span>
             {(['csv','pdf'] as const).map(format=><Button key={format} type="button" size="sm" variant="outline" aria-label={`Download ${format.toUpperCase()} of export ${batch.version}`} onClick={()=>downloadExport(batch,format)}><Download aria-hidden="true"/>{format.toUpperCase()}</Button>)}</li>)}</ul></Card>}
         </div>
       </div>

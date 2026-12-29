@@ -147,7 +147,7 @@ test('an administrator passes a waiting review on by name, and nobody else choos
   await act(team,'employee',id,{action:'submit'});
   const seen=await view(team,'admin',id),pending=seen.approvals[0];
   assert.equal(pending.approver_id,team.people.manager.id);
-  assert.deepEqual(seen.reviewers.map((item:{name:string})=>item.name),['Person admin','Person manager2']);
+  assert.deepEqual(seen.reviewers.map((item:{name:string})=>item.name),['Person admin','Person manager2','Person finance']);
   assert.equal((await view(team,'finance',id)).canReassign,false);
   const pass=(who:string,approverId:string,status=200)=>act(team,who,id,{action:'reassign',approvalId:pending.id,approverId},status);
   await pass('finance',team.people.manager2.id,409);

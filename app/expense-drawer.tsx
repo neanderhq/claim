@@ -114,7 +114,7 @@ function UploadForm({busy,upload}:{busy:boolean;upload:Upload}) {
 }
 
 /** One expense over its report: its fields, what needs a review and its receipts. */
-const roomy='(min-width: 1100px)';
+const roomy='(min-width: 980px)';
 const onRoom=(change:()=>void)=>{const media=matchMedia(roomy);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);};
 
 export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,save,busy,upload,receiptAction,storageKey,feedback}:{
@@ -129,10 +129,10 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
   const wide=useSyncExternalStore(onRoom,()=>matchMedia(roomy).matches,()=>false),[viewed,setViewed]=useState<string|null>(null);
   const beside=wide?receipts.find(item=>item.id===viewed)??receipts[0]:undefined;
   const name=(items:Named[],id?:string|null)=>items.find(item=>item.id===id)?.name??'—';
-  return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer className={beside?'w-[min(calc(100vw-24px),1240px)]':'w-[min(calc(100vw-24px),680px)]'}>
+  return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer >
     <header className="flex-none px-6 pt-4 pb-2 pr-14"><DialogTitle>{title}</DialogTitle>
       <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${decimalAmount(line.company_minor,line.company_currency)} ${line.company_currency}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
-    <div className={beside?'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,600px)] border-t border-(--edge)':'flex min-h-0 flex-1 flex-col'}>
+    <div className={beside?'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,520px)] border-t border-(--edge)':'flex min-h-0 flex-1 flex-col'}>
     {beside&&<ReceiptView key={beside.id} receipt={beside} company={company} className="border-r border-(--edge) p-4"/>}
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
       {canEdit?<div className="px-6 pt-3 pb-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
