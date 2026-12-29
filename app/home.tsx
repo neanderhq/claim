@@ -1,18 +1,17 @@
 'use client';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Building2, CircleCheck, Clock, FilePen, Hourglass, Inbox, Plus, ReceiptText } from 'lucide-react';
+import { Building2, CircleCheck, Clock, FilePen, Hourglass, MessageSquareWarning, Plus, ReceiptText } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { PageHeading, PanelHeading } from '../components/house/app-shell';
-import { Shimmer } from '../components/house/motion';
 import { claimsApi, ClaimApiError } from './claims-api';
 import { leaveForm, openForm } from './form-dialog';
 import { keep, recall } from './kept';
 import { AppLink, useGo } from './link';
 import { keys, readHome, type HomeData } from './preload';
 import { EmptyState, Notice } from './parts';
-import { NewReportForm, ReportTable, type Report } from './report-parts';
+import { NewReportForm, ReportTable } from './report-parts';
 import { useWorkspace } from './workspace';
 
 export function NoCompany() {
@@ -41,13 +40,13 @@ function Dashboard({company,memberId,role,name}:{company:string;memberId:string;
   useEffect(()=>{void Promise.resolve().then(load);},[load]);
   const reviewer=role!=='employee';
   const count=(...states:string[])=>data?.recent.statusTotals.filter(total=>states.includes(total.state)).reduce((sum,total)=>sum+total.count,0)??0;
-  const mine=data?.drafts.reports.filter(report=>report.owner_id===memberId)??[];
+  // A number of zero answers nothing, so it is not shown.
   const metrics=[
-    {label:'Waiting for you',value:data?.recent.waitingForMeCount,href:'/claims?queue=mine',icon:Clock,tone:'attention'},
+    {label:'Changes requested',value:count('changes_requested'),href:'/claims?status=changes_requested',icon:MessageSquareWarning,tone:'attention'},
     {label:'Drafts',value:count('draft'),href:'/claims?status=draft',icon:FilePen,tone:'work'},
     {label:'In review',value:count('submitted','manager_review','finance_review'),href:'/claims?queue=all',icon:Hourglass,tone:'status'},
     {label:'Approved',value:count('approved'),href:'/claims?status=approved',icon:CircleCheck,tone:'complete'},
-  ];
+  ].filter(metric=>metric.value>0);
   return <>
     <PageHeading title={`Hello, ${name}`} description={reviewer?'Reports waiting for your review, and your own expenses.':'Your expense reports and where they are in review.'}>
       <Button type="button" onClick={()=>openForm('report')}><Plus aria-hidden="true"/>New report</Button>
@@ -57,20 +56,15 @@ function Dashboard({company,memberId,role,name}:{company:string;memberId:string;
       catch(problem) {return (problem as Error).message;}
     }}/>
     {error&&<div className="mb-4 flex flex-wrap items-center gap-3"><Notice message={error} className="flex-1"/><Button type="button" variant="outline" onClick={()=>void load()}>Try again</Button></div>}
-    <div className="mb-4 grid grid-cols-2 gap-4 lg:grid-cols-4">{metrics.map(metric=>
-      <AppLink key={metric.label} href={metric.href} className="rounded-[14px]"><Card data-stat="" className="gap-2 p-5 transition-colors duration-150 hover:bg-secondary max-sm:p-4">
-        <span className="flex items-center justify-between gap-2 text-sm text-muted-foreground">{metric.label}<metric.icon size={16} data-widget-icon={metric.tone} aria-hidden="true"/></span>
-        {data?<strong className="text-2xl leading-8 font-semibold tracking-tight tabular-nums">{metric.value}</strong>:<Shimmer className="h-8 w-10 rounded-md"/>}
-      </Card></AppLink>)}</div>
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
-      {(reviewer||Boolean(data?.queue.reports.length))&&<Card>
-        <PanelHeading title={<span className="flex items-center gap-2"><Clock size={16} data-widget-icon="attention" aria-hidden="true"/>Waiting for you</span>}/>
-        <ReportTable label="Waiting for you" reports={data?.queue.reports} empty={<EmptyState compact icon={Inbox} title="Nothing is waiting for you">Reports that need your decision show up here.</EmptyState>}/>
+      {Boolean(data?.queue.reports.length)&&<Card>
+        <PanelHeading title={<span className="flex items-center gap-2"><Clock size={16} data-widget-icon="attention" aria-hidden="true"/>Waiting for you</span>}><Button asChild variant="link"><AppLink href="/claims?queue=mine">Open all {data!.recent.waitingForMeCount}</AppLink></Button></PanelHeading>
+        <ReportTable label="Waiting for you" reports={data?.queue.reports}/>
       </Card>}
-      {mine.length>0&&<Card>
-        <PanelHeading title={<span className="flex items-center gap-2"><FilePen size={16} data-widget-icon="work" aria-hidden="true"/>Your drafts</span>}/>
-        <ReportTable label="Your drafts" reports={mine.slice(0,6) as Report[]}/>
-      </Card>}
+      {metrics.length>0&&<Card className="grid grid-cols-2 gap-1 p-2 sm:flex sm:flex-row">{metrics.map(metric=>
+        <AppLink key={metric.label} href={metric.href} className="min-w-0 flex-1 rounded-lg px-4 py-3 transition-colors duration-150 hover:bg-secondary">
+          <span className="flex items-center gap-2 text-sm text-muted-foreground"><metric.icon size={16} data-widget-icon={metric.tone} aria-hidden="true"/>{metric.label}</span>
+          <strong className="mt-1 block text-2xl leading-8 font-semibold tracking-tight tabular-nums">{metric.value}</strong></AppLink>)}</Card>}
       <Card>
         <PanelHeading title={<span className="flex items-center gap-2"><ReceiptText size={16} data-widget-icon="status" aria-hidden="true"/>Recent reports</span>}><Button asChild variant="link"><AppLink href="/claims?queue=all">Open expense reports</AppLink></Button></PanelHeading>
         <ReportTable label="Recent reports" reports={data?.recent.reports} empty={<EmptyState compact icon={ReceiptText} title="No reports yet">Start with New report, then add your expenses and receipts.</EmptyState>}/>

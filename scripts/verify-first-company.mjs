@@ -168,8 +168,7 @@ async function signup(page,email,name){
  await form.getByLabel('Original amount',{exact:true}).fill('18.40');
  await form.getByRole('button',{name:'Add expense',exact:true}).click();
  await member.getByRole('heading',{name:/Expense 1 · North Star Coffee/}).waitFor();
- await member.getByLabel(/Choose a receipt/).setInputFiles('tests/fixtures/coffee.png');
- await member.getByRole('button',{name:'Upload receipt',exact:true}).click();
+ await member.getByLabel('Add a receipt').setInputFiles('tests/fixtures/coffee.png');
  await member.getByRole('button',{name:'Download original',exact:true}).waitFor();
  assert.equal((await ocrHandler(ocrEvent)).ocr,1);
  await member.reload();await member.getByRole('listitem').filter({hasText:'coffee.png'}).getByText('Text read',{exact:true}).waitFor();

@@ -20,11 +20,11 @@ export function listQuery(filters:Filters,page=0) {
   return query.toString();
 }
 
-export type HomeData={recent:Listing;queue:Listing;drafts:Listing};
+export type HomeData={recent:Listing;queue:Listing};
 export async function readHome(company:string,member:string):Promise<HomeData> {
   const read=(query:string)=>claimsApi(company,member,'?'+query) as Promise<Listing>;
-  const [recent,queue,drafts]=await Promise.all([read('page=0&size=6'),read('page=0&size=6&queue=mine'),read('page=0&size=100&status=draft')]);
-  return {recent,queue,drafts};
+  const [recent,queue]=await Promise.all([read('page=0&size=6'),read('page=0&size=6&queue=mine')]);
+  return {recent,queue};
 }
 export const readReport=(company:string,member:string,id:string):Promise<Detail>=>claimsApi(company,member,'?'+new URLSearchParams({id}));
 export const readList=(company:string,member:string,query:string):Promise<Listing>=>claimsApi(company,member,'?'+query);

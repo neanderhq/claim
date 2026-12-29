@@ -5,7 +5,8 @@ import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { PanelHeading } from '../components/house/app-shell';
 import { PendingLabel } from '../components/house/motion';
-import { Notice, TextField } from './parts';
+import { Notice } from './parts';
+import { FileField } from './file-field';
 import { useWorkspace } from './workspace';
 
 /** The backup part of the settings. */
@@ -41,8 +42,8 @@ export function Recovery({company:selected}:{company:string}) {
       <Card className="claim-card"><PanelHeading title="Company backup" description="Includes company records and original receipt files. Keep it private.">
         <Button type="button" disabled={Boolean(busy)} onClick={()=>void downloadBackup()}><Download aria-hidden="true"/><PendingLabel busy={busy==='backup'} label="Download company backup" pending="Preparing…"/></Button></PanelHeading></Card>
       <Card className="claim-card"><PanelHeading title="Restore a backup" description="Always creates a separate company, so this one stays unchanged."/>
-        <form method="post" className="grid gap-4 border-t border-(--edge) px-6 py-5" onSubmit={restore}>
-          <TextField label="Backup JSON file" name="backup" type="file" accept="application/json,.json" required hint="Stored row counts, exact totals and every receipt SHA256 are checked first. Open invitations are revoked and queued messages are cancelled in the restored copy."/>
+        <form method="post" className="grid gap-4 px-6 pt-1 pb-5" onSubmit={restore}>
+          <FileField label="Backup file" name="backup" accept="application/json,.json" kinds="a backup file" required hint="The JSON file you downloaded. Its records and receipts are checked first. Open invitations and waiting messages are not carried over."/>
           <Button type="submit" variant="outline" className="justify-self-end" disabled={Boolean(busy)}><PendingLabel busy={busy==='restore'} label="Restore into a new company" pending="Restoring…"/></Button>
         </form></Card>
     </div>

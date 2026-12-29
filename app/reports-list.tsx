@@ -11,7 +11,8 @@ import type { Listing } from './claims-api';
 import { DateField } from './date-field';
 import { openForm } from './form-dialog';
 import type { Filters } from './preload';
-import { EmptyState, Field, Notice, reportStates, Segments, stateLabel, TextField } from './parts';
+import { EmptyState, Field, Notice, reportStates, Segments, stateLabel } from './parts';
+import { FileField } from './file-field';
 import { NewReportForm, ReportTable } from './report-parts';
 
 export function ReportsList({company,listing,facts,updating,filters,change,page,setPage,busy,create,onImported}:{
@@ -86,7 +87,8 @@ function ImportDialog({company,open,onOpenChange,blocked,onImported}:{company:st
     <DialogHeader><DialogTitle>CSV import</DialogTitle><DialogDescription>Check the preview for row errors and duplicates, then apply it. Applying the same file twice is safe.</DialogDescription></DialogHeader>
     <div className="grid min-w-0 gap-4">
       <div className="claim-form"><div className="claim-field"><label htmlFor="import-type">Import type</label><Select value={type} onValueChange={value=>{setType(value);reset();}}><SelectTrigger id="import-type"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="expenses">Expenses</SelectItem><SelectItem value="categories">Categories</SelectItem><SelectItem value="employees">Employees</SelectItem></SelectContent></Select></div>
-        <TextField label="CSV file" type="file" accept=".csv,text/csv" onChange={async event=>{const file=event.target.files?.[0];if(file){setCsv(await file.text());reset();}}}/></div>
+        </div>
+      <FileField label="CSV file" accept=".csv,text/csv" kinds="a CSV file" hint="Choose a file, or paste its contents below." disabled={busy} choose={async file=>{setCsv(file?await file.text():'');reset();}}/>
       <Field label="CSV contents"><Textarea value={csv} onChange={event=>{setCsv(event.target.value);reset();}} rows={5} placeholder="Paste CSV contents"/></Field>
       <Notice message={message}/>
       {preview&&<p className="text-sm">{preview.rows?.length??0} rows · {preview.errorCount??0} with errors</p>}

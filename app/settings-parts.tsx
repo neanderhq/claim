@@ -23,7 +23,7 @@ export function SettingsFrame({current,admin,headingRef,children}:{current:strin
       {admin&&<nav ref={sections} aria-label="Settings" className="claim-sections" data-slide-track=""><SlideMark className=""/>
         {settingsSections.map(([id,label])=><AppLink key={id} href={id==='policy'?'/settings':`/settings?section=${id}`} aria-current={current===id?'page':undefined}>{label}</AppLink>)}
       </nav>}
-      <div className="min-w-0 flex-1"><div className="max-w-3xl">{children}</div></div>
+      <div className="min-w-0 flex-1">{children}</div>
     </div>
   </>;
 }

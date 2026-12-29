@@ -23,3 +23,5 @@
 /* Account pages have taller fields. */
 [data-auth-field] [data-slot="select-trigger"] { height: 44px; border-radius: 8px; font-size: 16px; }
 
+/* Between a heading and its own rows there is only space. Lines stay between rows. */
+[data-panel-head] + [data-panel-list] > :first-child { border-top: 0; }

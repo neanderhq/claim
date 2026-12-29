@@ -95,14 +95,11 @@ try {
 
   const receiptDensity = 72 + Math.floor(Math.random() * 9000);
   const receipt = await sharp(await readFile(resolve('tests/fixtures/coffee.png'))).withMetadata({ density: receiptDensity }).png().toBuffer();
-  await page.getByLabel(/Choose a receipt/).setInputFiles({ name: 'walkthrough-receipt.png', mimeType: 'image/png', buffer: receipt });
-  const upload = page.getByRole('button', { name: 'Upload receipt' });
-  const receiptForm = page.locator('form').filter({ has: upload });
-  await choose(page, receiptForm, 'Date format', 'Day / month / year');
-  await upload.click();
-  await page.getByText('Original receipt saved.', { exact: false }).waitFor();
+  await choose(page, page.getByRole('dialog'), 'Date format on receipts', 'Day / month / year');
+  await page.getByLabel('Add a receipt').setInputFiles({ name: 'walkthrough-receipt.png', mimeType: 'image/png', buffer: receipt });
+  await page.getByText('Receipt saved.', { exact: false }).waitFor();
   const submit = page.getByRole('button', { name: 'Submit for approval' });
-  await expect(upload).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Choose a file' })).toBeEnabled();
   await page.keyboard.press('Escape');
   await expect(submit).toBeEnabled();
   await expect(submit).toHaveCSS('background-color', 'rgb(37, 99, 235)');

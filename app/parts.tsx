@@ -53,7 +53,7 @@ export const none='none';
 export const chosen=(value:unknown)=>value===none?'':value;
 export const currencies=Intl.supportedValuesOf('currency').map(value=>({value,label:value}));
 /** One choice from a list. It sends its value with the form under `name`. */
-export function SelectField({label,hint,className,options,placeholder,...props}:{label:string;hint?:string;className?:string;options:Choice[];placeholder?:string;name?:string;defaultValue?:string;required?:boolean}) {
+export function SelectField({label,hint,className,options,placeholder,...props}:{label:string;hint?:string;className?:string;options:Choice[];placeholder?:string;name?:string;defaultValue?:string;value?:string;onValueChange?:(value:string)=>void;required?:boolean}) {
   const id=useId();
   return <div className={cn('grid min-w-0 gap-2',className)}><label htmlFor={id} className="text-sm font-medium">{label}</label>
     <Select {...props}><SelectTrigger id={id}><SelectValue placeholder={placeholder}/></SelectTrigger>

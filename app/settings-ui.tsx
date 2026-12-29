@@ -111,12 +111,12 @@ type Act=(body:Record<string,unknown>)=>Promise<void>;
 function Policy({settings,act,busy}:{settings:Settings;act:Act;busy:boolean}) {
   const {company,role}=settings;
   return <Card className="claim-card"><PanelHeading title="Company policy" description="Currency changes apply to future reports."/>
-    {role==='admin'?<form key={`${company.id}-${company.version}`} method="post" onSubmit={event=>{event.preventDefault();void act({...values(event.currentTarget),action:'policy',version:company.version});}} className="grid gap-4 border-t border-(--edge) px-6 py-5">
+    {role==='admin'?<form key={`${company.id}-${company.version}`} method="post" onSubmit={event=>{event.preventDefault();void act({...values(event.currentTarget),action:'policy',version:company.version});}} className="grid gap-4 px-6 pt-1 pb-5">
       <TextField name="name" label="Company name" required defaultValue={company.name} maxLength={120}/>
       <div className="claim-form"><SelectField name="currency" label="Company currency" defaultValue={company.currency} options={currencies}/>
         <TextField name="receiptThresholdMinor" label="Receipt threshold (minor units)" required inputMode="numeric" defaultValue={company.receipt_threshold_minor} pattern="[0-9]{1,15}" hint="Example: EUR 10.00 = 1000. An expense of this amount or more needs a receipt."/></div>
       <Button type="submit" disabled={busy} className="justify-self-end"><PendingLabel busy={busy} label="Save policy" pending="Saving…"/></Button>
-    </form>:<dl className="grid gap-3 border-t border-(--edge) px-6 py-5 text-sm sm:grid-cols-[12rem_1fr]">{[['Company',company.name],['Currency',company.currency],['Receipt threshold',`${company.receipt_threshold_minor} minor units`],['Your role',roleLabel(role)]].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere] max-sm:-mt-2">{value}</dd></div>)}</dl>}
+    </form>:<dl className="grid gap-3 px-6 pt-1 pb-5 text-sm sm:grid-cols-[12rem_1fr]">{[['Company',company.name],['Currency',company.currency],['Receipt threshold',`${company.receipt_threshold_minor} minor units`],['Your role',roleLabel(role)]].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere] max-sm:-mt-2">{value}</dd></div>)}</dl>}
   </Card>;
 }
 

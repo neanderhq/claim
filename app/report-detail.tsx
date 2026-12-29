@@ -79,8 +79,8 @@ function Comments({detail,save,busy,scope,older,latest,feedback,commentPaged,pag
     {(commentPaged||detail.olderCommentsBefore)&&<div className="flex flex-wrap gap-2 px-6 pb-3">
       {commentPaged&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={latest}>Latest comments</Button>}
       {detail.olderCommentsBefore&&<Button type="button" size="sm" variant="outline" disabled={busy||!pageReady} onClick={older}>Older comments</Button>}</div>}
-    {detail.comments.length>0&&<ul className="divide-y divide-(--edge) border-t">{detail.comments.map(comment=><CommentItem key={comment.id} comment={comment} busy={busy} edit={()=>setEditing(comment)} remove={()=>setRemoving(comment)}/>)}</ul>}
-    <div className="border-t border-(--edge) px-6 py-5"><ReportTextForm key={scope+':comment'} storageKey={scope+':comment'} action="comment" busy={busy} save={save}/></div>
+    {detail.comments.length>0&&<ul className="divide-y divide-(--edge)">{detail.comments.map(comment=><CommentItem key={comment.id} comment={comment} busy={busy} edit={()=>setEditing(comment)} remove={()=>setRemoving(comment)}/>)}</ul>}
+    <div className={detail.comments.length?'border-t border-(--edge) px-6 py-5':'px-6 pt-1 pb-5'}><ReportTextForm key={scope+':comment'} storageKey={scope+':comment'} action="comment" busy={busy} save={save}/></div>
     <Dialog open={editing!==null} onOpenChange={open=>{if(!open)setEditing(null);}}><DialogContent>
       <form key={edited?.id} method="post" className="grid gap-5" onSubmit={event=>{
         event.preventDefault();
@@ -154,7 +154,7 @@ export function ReportDetail({detail,listing,role,busy,save,scope,openExpense,ex
           <Comments detail={detail} save={save} busy={busy} scope={scope} older={comments.older} latest={comments.latest} commentPaged={comments.paged} pageReady={comments.ready} feedback={feedback}/></div>
         <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4">
           <Card className="claim-card"><PanelHeading title="Details"/>
-            <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-3 border-t border-(--edge) px-6 py-4 text-sm">{[['Status',stateLabel(state)],['Currency',report.currency],['Expenses',String(detail.lines.length)],['Review due',formatDay(report.due_date)],['Updated',report.updated_at?formatTime(report.updated_at):'—']].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd>{value}</dd></div>)}</dl>
+            <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-1 pb-4 text-sm">{[['Status',stateLabel(state)],['Currency',report.currency],['Expenses',String(detail.lines.length)],['Review due',formatDay(report.due_date)],['Updated',report.updated_at?formatTime(report.updated_at):'—']].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd>{value}</dd></div>)}</dl>
             {detail.canEdit&&<div className="border-t border-(--edge) px-6 py-4"><ReportTextForm key={scope+':title:'+report.version} storageKey={scope+':title'} action="title" initialValue={report.title} busy={busy} save={save}/></div>}
             {finance&&<form key={report.due_date} method="post" className="grid gap-3 border-t border-(--edge) px-6 py-4" onSubmit={event=>{event.preventDefault();void save({action:'dueDate',dueDate:new FormData(event.currentTarget).get('dueDate')||null});}}>
               <DateField name="dueDate" label="Review due date" defaultValue={report.due_date?.slice(0,10)||''}/><Button type="submit" variant="outline" className="justify-self-end" disabled={busy}>Save due date</Button></form>}

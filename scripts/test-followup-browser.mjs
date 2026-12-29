@@ -52,9 +52,12 @@ try {
   await page.waitForFunction(() => { const form = document.querySelector('#expense-form'); return form?.querySelector('[name="rate"]')?.value === '' && form?.querySelector('[name="rateDate"]')?.value === ''; });
   assert.equal(await lineForm.getByLabel('Exchange rate').inputValue(), '');
   assert.equal(await lineForm.locator('[name="rateDate"]').inputValue(), '');
-  await choose(page, lineForm, 'Original currency', 'USD');
+  await lineForm.getByLabel('Exchange rate').fill('0.9');
+  await choose(page, lineForm, 'Original currency', 'JPY');
   assert.equal(await lineForm.getByLabel('Exchange rate').inputValue(), '');
   assert.equal(await lineForm.locator('[name="rateDate"]').inputValue(), '');
+  await choose(page, lineForm, 'Original currency', 'EUR');
+  assert.equal(await lineForm.getByLabel('Exchange rate').count(), 0, 'the company currency needs no rate');
   await page.goto(`${origin}/claims?id=report-other-company`);
   await page.getByRole('status').getByText('Report not found or you do not have access to it.').waitFor();
 

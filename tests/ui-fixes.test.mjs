@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 const read = path => readFile(new URL('../' + path, import.meta.url), 'utf8');
-const [workspace, auth, home, claims, detail, drawer, styles, layout] = await Promise.all(
-  ['app/workspace.tsx', 'app/auth-screen.tsx', 'app/home.tsx', 'app/claims-ui.tsx', 'app/report-detail.tsx', 'app/expense-drawer.tsx', 'app/claim.css', 'app/layout.tsx'].map(read));
+const [workspace, auth, home, claims, detail, drawer, styles, layout, fileField] = await Promise.all(
+  ['app/workspace.tsx', 'app/auth-screen.tsx', 'app/home.tsx', 'app/claims-ui.tsx', 'app/report-detail.tsx', 'app/expense-drawer.tsx', 'app/claim.css', 'app/layout.tsx', 'app/file-field.tsx'].map(read));
 
 test('the workspace waits for the session before it shows the sign-in form', () => {
   const loading = workspace.indexOf('if(!loaded)return <AppLoader'), signedOut = workspace.indexOf('if(!user)return <AuthScreen mode="sign-in"');
@@ -29,7 +29,7 @@ test('authentication keeps a safe return path through sign-in, sign-up and verif
 
 test('a report has one submit action, and receipts belong to their expense', () => {
   assert.equal((detail.match(/>Submit for approval<\/Button>/g) ?? []).length, 1);
-  assert.equal((drawer.match(/>Upload receipt<\/Button>/g) ?? []).length, 1);
+  assert.match(drawer, /<FileField label="Add a receipt"/);
   assert.doesNotMatch(claims + detail + drawer, /window\.(prompt|confirm)/);
 });
 
@@ -44,6 +44,11 @@ test('forms use the shared list and calendar, never the browser\'s own', () => {
   assert.match(styles, /\.claim-form \{[^}]*min-width: 0/);
 });
 
+test('files use the house field, never the bare browser control', () => {
+  for (const name of readdirSync('app').filter(name => name.endsWith('.tsx') && name !== 'file-field.tsx'))
+    assert.doesNotMatch(readFileSync(`app/${name}`, 'utf8'), /type="file"/);
+});
+
 test('moves inside the app never load a new document', () => {
   for (const source of readdirSync('app').filter(name => name.endsWith('.tsx')).map(name => readFileSync(`app/${name}`, 'utf8')))
     assert.doesNotMatch(source, /location\.(assign|replace|reload)|location\.href\s*=|<a href="\//);
@@ -54,13 +59,12 @@ test('the shared look is the last stylesheet', () => {
   assert.equal(sheets.at(-1), '../components/house/standard.css');
 });
 
-test('a new currency clears the exchange rate on a new expense too', () => {
-  // The rate of the earlier currency would give a wrong company amount.
-  assert.match(drawer, /target\.name==='currency'&&target\.value!==line\?\.original_currency/);
+test('an exchange rate belongs to one foreign currency', () => {
+  assert.match(drawer, /\{foreign&&<div key=\{currency\}/);
 });
 
 test('the expense drawer keeps its frame and its buttons free', () => {
-  // The hidden camera control belongs to its row, or it stretches the drawer. A message has its own room above the footer.
-  assert.match(drawer, /className="relative [^"]*"><input ref=\{camera\}/);
+  // Hidden file controls belong to their field, or they stretch the drawer. A message has its own room above the footer.
+  assert.match(fileField, /data-file-field="" className=\{cn\('relative /);
   assert.match(drawer, /\{feedback\}\s*<footer/);
 });

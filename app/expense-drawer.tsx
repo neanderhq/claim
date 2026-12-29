@@ -1,5 +1,5 @@
 'use client';
-import { useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Download, FileText, RotateCw, TriangleAlert } from 'lucide-react';
 import { Badge, type Tone } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -7,12 +7,14 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { decimalAmount } from '../lib/expense-money';
 import { readLineDraft, saveThenClear, writeLineDraft } from '../lib/line-draft-storage';
 import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
-import { DateField, setField } from './date-field';
+import { DateField } from './date-field';
+import { FileField, fileSize, type Sending } from './file-field';
 import { CheckField, chosen, Confirm, currencies, formatDay, none, SelectField, stateLabel, TextField } from './parts';
 import type { Report } from './report-parts';
 
 const formId='expense-form';
 const named=(items:Named[])=>items.map(item=>({value:item.id,label:item.name}));
+type Upload=(file:File,locale:string,progress:(percent:number)=>void,signal:AbortSignal)=>Promise<string>;
 function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;report:Report;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;storageKey:string}) {
   const savedCurrency=line?.original_currency,savedRate=line?.rate;
   // What was typed before, in this tab, comes back into the form.
@@ -34,15 +36,17 @@ function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;r
     values.billable=(element.elements.namedItem('billable') as HTMLInputElement).checked;
     return values;
   }
+  // Only a foreign currency has a rate. The rate of another currency would give a wrong company amount, so each currency starts with its own.
+  const [currency,setCurrency]=useState(first('currency')),foreign=currency!==report.currency,rateOf=(name:string)=>currency===start.currency?first(name):'';
   function change(event:FormEvent<HTMLFormElement>) {
-    const target=event.target,elements=event.currentTarget.elements,confirmed=elements.namedItem('rateConfirmed') as HTMLInputElement|null;
-    if(target instanceof HTMLSelectElement&&target.name==='currency'&&target.value!==line?.original_currency){
-      const rate=elements.namedItem('rate') as HTMLInputElement|null,rateDate=elements.namedItem('rateDate') as HTMLInputElement|null;
-      if(rate)rate.value='';
-      if(rateDate?.value)setField(rateDate,'');
+    const target=event.target,confirmed=event.currentTarget.elements.namedItem('rateConfirmed') as HTMLInputElement|null,values=read(event.currentTarget);
+    if(target instanceof HTMLSelectElement&&target.name==='currency'){
       if(confirmed)confirmed.value='false';
-    } else if(target instanceof HTMLInputElement&&target.name==='rate'&&confirmed)confirmed.value='true';
-    try{writeLineDraft(sessionStorage,storageKey,read(event.currentTarget));}catch{/* The form remains usable without browser storage. */}
+      const back=target.value===start.currency;
+      Object.assign(values,{rate:back?first('rate'):'',rateDate:back?first('rateDate'):'',rateConfirmed:'false'});
+      setCurrency(target.value);
+    } else if(target instanceof HTMLInputElement&&target.name==='rate'){if(confirmed)confirmed.value='true';values.rateConfirmed='true';}
+    try{writeLineDraft(sessionStorage,storageKey,values);}catch{/* The form remains usable without browser storage. */}
   }
   async function submit(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -55,7 +59,7 @@ function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;r
     <div className="claim-form"><TextField name="merchant" label="Merchant" defaultValue={first('merchant')} maxLength={160}/><DateField name="expenseDate" label="Expense date" defaultValue={first('expenseDate')}/></div>
     <div className="claim-form"><TextField name="amount" label="Original amount" hint="Decimal, no separators: 1250.50" inputMode="decimal" defaultValue={first('amount')} maxLength={40}/>
       <SelectField name="currency" label="Original currency" defaultValue={first('currency')} options={currencies}/></div>
-    <div className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one unit of the original currency, up to 12 decimals.`} inputMode="decimal" defaultValue={first('rate')} maxLength={40}/><DateField name="rateDate" label="Rate date" hint="Required for a foreign currency." defaultValue={first('rateDate')}/></div>
+    {foreign&&<div key={currency} className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one ${currency}, up to 12 decimals.`} inputMode="decimal" defaultValue={rateOf('rate')} maxLength={40}/><DateField name="rateDate" label="Rate date" defaultValue={rateOf('rateDate')}/></div>}
     <TextField name="purpose" label="Business purpose" defaultValue={first('purpose')} maxLength={2000}/>
     <div className="claim-form"><SelectField name="categoryId" label="Category" defaultValue={first('categoryId')||none} options={[{value:none,label:'Choose category'},...named(categories)]}/>
       <SelectField name="costCenterId" label="Cost center" defaultValue={first('costCenterId')||none} options={[{value:none,label:'None'},...named(centers)]}/></div>
@@ -70,7 +74,6 @@ const plainWords=(text:string)=>text.replace(/\b[a-z]+(?:_[a-z]+)+\b/g,name=>nam
 function Section({title,children}:{title:string;children:ReactNode}) { return <section className="grid gap-3 border-t border-(--edge) px-6 py-5"><h3 className="text-sm font-semibold">{title}</h3>{children}</section>; }
 // What happened when the text was read from the file.
 const reading:Record<string,[string,Tone]>={ok:['Text read','success'],uncertain:['Check the values','warning'],failed:['Not readable','critical'],queued:['Waiting','info'],running:['Reading','info']};
-const fileSize=(size:number)=>size<1000?`${size} bytes`:size<1000000?`${Math.round(size/1000)} KB`:`${(size/1000000).toFixed(1)} MB`;
 
 function ReceiptItem({receipt,canEdit,busy,open,use}:{receipt:Receipt;canEdit:boolean;busy:boolean;open:(retry?:boolean)=>void;use:(field:string)=>void}) {
   return <li className="grid gap-3 rounded-lg border p-4 text-sm">
@@ -88,26 +91,27 @@ function ReceiptItem({receipt,canEdit,busy,open,use}:{receipt:Receipt;canEdit:bo
   </li>;
 }
 
-function UploadForm({busy,upload}:{busy:boolean;upload:(event:FormEvent<HTMLFormElement>)=>void}) {
-  const camera=useRef<HTMLInputElement>(null),picker=useRef<HTMLInputElement>(null);
-  // Both ways put the file in the one field the form sends.
-  function take() {
-    const files=camera.current?.files;
-    if(files?.length&&picker.current)picker.current.files=files;
+/** A chosen receipt is saved at once. The way its dates are written helps to read it. */
+function UploadForm({busy,upload}:{busy:boolean;upload:Upload}) {
+  const [sending,setSending]=useState<Sending|null>(null),[locale,setLocale]=useState('en-GB'),stop=useRef<AbortController|null>(null);
+  async function send(file:File) {
+    const own=stop.current=new AbortController();
+    setSending({file,percent:0});
+    const error=await upload(file,locale,percent=>{if(!own.signal.aborted)setSending({file,percent});},own.signal);
+    if(!own.signal.aborted)setSending(error?{file,percent:0,error}:null);
   }
-  return <form method="post" onSubmit={upload} className="grid gap-4">
-    <TextField ref={picker} label="Choose a receipt" hint="JPEG, PNG or PDF, up to 10 MB." name="file" type="file" accept="image/jpeg,image/png,application/pdf" required/>
-    <div className="claim-form"><SelectField name="locale" label="Date format" defaultValue="en-GB" options={[{value:'en-GB',label:'Day / month / year'},{value:'en-US',label:'Month / day / year'},{value:'it-IT',label:'Italian'},{value:'de-DE',label:'German'}]}/>
-      <div className="relative flex flex-wrap gap-2 self-end"><input ref={camera} type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take a photo" tabIndex={-1} className="sr-only" onChange={take}/>
-        <Button type="button" variant="outline" className="md:hidden" disabled={busy} onClick={()=>camera.current?.click()}>Take a photo</Button>
-        <Button type="submit" variant="outline" disabled={busy}>Upload receipt</Button></div></div>
-  </form>;
+  useEffect(()=>()=>stop.current?.abort(),[]);
+  return <div className="grid gap-4">
+    <SelectField className="max-w-xs" label="Date format on receipts" value={locale} onValueChange={setLocale} options={[{value:'en-GB',label:'Day / month / year'},{value:'en-US',label:'Month / day / year'},{value:'it-IT',label:'Italian'},{value:'de-DE',label:'German'}]}/>
+    <FileField label="Add a receipt" hint="JPEG, PNG or PDF, up to 10 MB. It is saved as soon as you choose it." kinds="a JPEG, PNG or PDF" accept="image/jpeg,image/png,application/pdf" maxBytes={10000000} camera anywhere
+      disabled={busy&&!sending} sending={sending} choose={file=>{if(file)void send(file);}} cancel={()=>{stop.current?.abort();setSending(null);}} retry={()=>{if(sending)void send(sending.file);}}/>
+  </div>;
 }
 
 /** One expense over its report: its fields, what needs a review and its receipts. */
 export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,upload,receiptAction,storageKey,feedback}:{
   open:boolean;close:()=>void;expense:string|null;detail:Detail;listing:Listing;save:Save;busy:boolean;
-  upload:(event:FormEvent<HTMLFormElement>,lineId:string)=>void;receiptAction:(receipt:Receipt,retry?:boolean)=>void;storageKey:string;feedback:ReactNode;
+  upload:(file:File,locale:string,lineId:string,progress:(percent:number)=>void,signal:AbortSignal)=>Promise<string>;receiptAction:(receipt:Receipt,retry?:boolean)=>void;storageKey:string;feedback:ReactNode;
 }) {
   const index=detail.lines.findIndex(item=>item.id===expense),line=index<0?undefined:detail.lines[index];
   const {report,canEdit}=detail,adding=expense==='new';
@@ -115,11 +119,11 @@ export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,uploa
   const title=line?`Expense ${index+1} · ${line.merchant||'Incomplete merchant'}`:adding?'Add an expense':'Expense';
   const name=(items:Named[],id?:string|null)=>items.find(item=>item.id===id)?.name??'—';
   return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer className="w-[min(calc(100vw-24px),680px)]">
-    <header className="flex-none border-b border-(--edge) px-6 py-4 pr-14"><DialogTitle>{title}</DialogTitle>
+    <header className="flex-none px-6 pt-4 pb-2 pr-14"><DialogTitle>{title}</DialogTitle>
       <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${decimalAmount(line.company_minor,line.company_currency)} ${line.company_currency}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-      {canEdit?<div className="px-6 py-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
-        :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 py-5 text-sm">{[
+      {canEdit?<div className="px-6 pt-3 pb-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
+        :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-3 pb-5 text-sm">{[
           ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_amount} ${line.original_currency}`:'—'],['Business purpose',line.purpose||'—'],
           ['Category',name(listing.categories,line.category_id)],['Cost center',name(listing.costCenters,line.cost_center_id)],['Billable',line.billable?'Yes':'No'],['Notes',line.notes||'—'],
         ].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd></div>)}</dl>}
@@ -131,7 +135,7 @@ export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,uploa
           :<p className="text-muted-foreground">{item.overridable?'An authorized manager or finance reviewer can record a reason.':'Complete the missing fields.'}</p>}</div>)}</Section>}
       {line&&(canEdit||receipts.length>0)&&<Section title="Receipts">
         {receipts.length>0&&<ul className="grid gap-3">{receipts.map(receipt=><ReceiptItem key={receipt.id} receipt={receipt} canEdit={canEdit} busy={busy} open={retry=>receiptAction(receipt,retry)} use={field=>void save({action:'apply_ocr',lineId:line.id,receiptId:receipt.id,fields:[field]})}/>)}</ul>}
-        {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={event=>upload(event,line.id)}/>}</Section>}
+        {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={(file,locale,progress,signal)=>upload(file,locale,line.id,progress,signal)}/>}</Section>}
     </div>
     {feedback}
     <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">

@@ -40,13 +40,13 @@ export function AccountScreen() {
   if(!user)return null;
   return <><PageHeading title="Account & security" description="Your sign-in details and the devices that use them."><Button asChild variant="outline"><Link href="/setup"><Plus aria-hidden="true"/>Set up a new company</Link></Button></PageHeading>
     <Notice message={notice} className="mb-4"/>
-    <div className="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-4">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <Card className="claim-card"><PanelHeading title={user.name} description={user.email}><Badge tone={user.emailVerified?'success':'warning'}>{user.emailVerified?'Verified':'Not verified'}</Badge></PanelHeading>
         {!user.emailVerified&&<div data-action-row="" className="border-t border-(--edge) px-6 py-4"><p className="flex items-center gap-2 text-sm text-muted-foreground"><MailWarning aria-hidden="true" className="size-4 shrink-0"/>Verify your email to accept invitations.</p>
           <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={()=>run('/api/auth/send-verification-email',{email:user.email,callbackURL:window.location.origin+'/account'},'Verification email queued. Check your inbox.')}>Send verification email</Button></div>}
       </Card>
       <Card className="claim-card"><PanelHeading title="Change password" description="Changing your password revokes every other session."/>
-        <form method="post" className="grid gap-4 border-t border-(--edge) px-6 py-5" onSubmit={changePassword}><div className="claim-form">
+        <form method="post" className="grid gap-4 px-6 pt-1 pb-5" onSubmit={changePassword}><div className="claim-form">
           <div className="claim-field"><label htmlFor="current-password">Current password</label><SecretInput id="current-password" name="currentPassword" what="current password" required autoComplete="current-password"/></div>
           <div className="claim-field"><label htmlFor="new-password">New password (at least 12 characters)</label><SecretInput id="new-password" name="newPassword" what="new password" required minLength={12} maxLength={128} autoComplete="new-password"/></div></div>
           <Button type="submit" className="justify-self-end" disabled={Boolean(busy)}><PendingLabel busy={busy==='/api/auth/change-password'} label="Change password" pending="Changing…"/></Button>

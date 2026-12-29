@@ -11,13 +11,14 @@ import { NoCompany } from './home';
 import { EmptyState, Notice, Toast, useLast } from './parts';
 import { ReportDetail } from './report-detail';
 import { leaveForm } from './form-dialog';
+import { sendFile } from './send-file';
 import { forgetAll, keep, useKept } from './kept';
 import { useGo } from './link';
 import { keys, listQuery, readList, readReport, startFilters, warmPage, type Filters, type HomeData } from './preload';
 import { ReportsList } from './reports-list';
 import { useWorkspace } from './workspace';
 
-const goodNews=(text:string)=>text==='Saved.'||text.startsWith('Original receipt saved.');
+const goodNews=(text:string)=>text==='Saved.'||text.startsWith('Receipt saved.');
 
 export function ClaimsScreen() {
   const {selected}=useWorkspace();
@@ -216,20 +217,20 @@ function Reports(){
   return saved;
  };
 
- async function upload(event:FormEvent<HTMLFormElement>,lineId:string){
-  event.preventDefault();
-  if(!current)return;
-  const form=new FormData(event.currentTarget),file=form.get('file') as File;
-  if(!file?.size){setMessage('Choose a receipt first.');return;}
-  if(file.size>10000000){setMessage('Receipt exceeds 10 MB.');return;}
+ // Returns what went wrong, or nothing when the receipt is there.
+ async function upload(file:File,locale:string,lineId:string,progress:(percent:number)=>void,signal:AbortSignal):Promise<string>{
+  if(!current)return 'The report is not ready. Try again.';
   setBusy(true);
   try{
-   const response=await fetch(`/api/claims/${current.report.id}/receipts?lineId=${lineId}`,{method:'POST',headers:{'x-claim-company':company,'x-claim-version':String(current.report.version),'x-claim-filename':encodeURIComponent(file.name),'x-claim-locale':String(form.get('locale')),'Content-Type':file.type},body:file});
-   const result=await response.json();
-   if(!response.ok)throw new Error(result.error);
-   setMessage('Original receipt saved. Local extraction is queued; you can enter or correct fields now.');
+   await sendFile(`/api/claims/${current.report.id}/receipts?lineId=${lineId}`,file,{'x-claim-company':company,'x-claim-version':String(current.report.version),'x-claim-filename':encodeURIComponent(file.name),'x-claim-locale':locale,'Content-Type':file.type},progress,signal);
+   setMessage('Receipt saved. Its text is being read; you can fill in the fields now.');
    await refresh();
-  }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
+   return '';
+  }catch(e){
+   // It may have arrived before it was stopped.
+   if(signal.aborted){await refresh();return '';}
+   return (e as Error).message;
+  }finally{setBusy(false);}
  }
  function download(blob:Blob,name:string){
   const url=URL.createObjectURL(blob),a=document.createElement('a');
@@ -281,7 +282,7 @@ function Reports(){
     :problem?<Card><EmptyState icon={FileX} title="This report is not available" action={<Button type="button" variant="outline" onClick={()=>go('/claims')}>Back to expense reports</Button>}/></Card>
     :<PageSkeleton label="Loading report…"><Shimmer className="mb-2 h-8 w-64 max-w-full rounded-lg"/><Shimmer className="mb-6 h-5 w-48 rounded"/><div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]"><Shimmer className="h-72 rounded-[14px]"/><Shimmer className="h-72 rounded-[14px]"/></div></PageSkeleton>}
   </PageEnter>
-  {current&&facts&&<ExpenseDrawer open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={facts} save={saveExpense} busy={busy} upload={(event,lineId)=>void upload(event,lineId)} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
+  {current&&facts&&<ExpenseDrawer open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={facts} save={saveExpense} busy={busy} upload={upload} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
    storageKey={`claim-line:${company}:${current.report.id}:`} feedback={toast}/>}
   {selected&&!drawerOpen&&toast}
  </>;
