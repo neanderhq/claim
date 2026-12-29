@@ -6,7 +6,7 @@ import { Eye, EyeOff } from 'lucide-react';
 import { api, ApiError } from './api-client';
 import { BrandMark } from './brand';
 import { safeNextPath } from './next-path';
-import { NativeSelect } from './parts';
+import { currencies, SelectField } from './parts';
 import '../components/house/auth.css';
 
 type Mode='sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup';
@@ -97,7 +97,7 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
       {(mode==='sign-in'||mode==='reset-password'||enrollmentToken)&&<PasswordField label={mode==='reset-password'?'New password':'Password'} minLength={mode==='sign-in'?1:12} maxLength={128} autoComplete={mode==='sign-in'?'current-password':'new-password'}>
         {mode==='sign-in'&&<Link data-auth-link="" href="/forgot-password">Forgot password?</Link>}</PasswordField>}
       {mode==='setup'&&<><AuthField id="name" label="Company name" maxLength={120}/>
-        <div data-auth-field=""><label htmlFor="currency">Company currency</label><NativeSelect id="currency" name="currency" defaultValue="EUR">{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</NativeSelect></div>
+        <div data-auth-field=""><SelectField name="currency" label="Company currency" defaultValue="EUR" options={currencies}/></div>
         <AuthField id="receiptThresholdMinor" label="Receipt threshold in minor units" aria-describedby="receipt-example" defaultValue="0" pattern="[0-9]{1,15}" inputMode="numeric"><p data-auth-hint="" id="receipt-example">Example: EUR 10.00 = 1000</p></AuthField></>}
       {message&&<p ref={messageBox} id="auth-message" tabIndex={-1} data-auth-message={submitFailed?'error':'notice'} role="status" aria-live="polite">{message}</p>}
       {signedOutInvitation?<><Link data-action="primary" href={authHref('/sign-in')}>Sign in</Link><Link data-action="secondary" href={authHref('/sign-up')}>Create account</Link></>

@@ -12,6 +12,7 @@ import { startAwsFixture } from './test-native-aws.mjs';
 import { freePort,waitReady } from './test-server.mjs';
 import { handler } from '../lambda/claim-tick.mjs';
 import { handler as ocrHandler } from '../lambda-ocr/claim-ocr.mjs';
+import { choose, pickDay } from './form-controls.mjs';
 const database = new URL(process.env.DATABASE_URL ?? 'postgresql://invalid.example');
 assert.ok(['127.0.0.1','localhost'].includes(database.hostname) && /^\/claim_test_[a-z0-9_]+$/.test(database.pathname), 'Use a migrated, empty disposable loopback Claim database');
 assert.ok(process.env.CLAIM_CAPTURE_DIRECTORY,'Set CLAIM_CAPTURE_DIRECTORY for the browser evidence');
@@ -161,8 +162,8 @@ async function signup(page,email,name){
  await member.getByRole('button',{name:'Add expense',exact:true}).click();
  const form=member.getByRole('dialog',{name:'Add an expense'});
  await form.getByLabel('Merchant',{exact:true}).fill('North Star Coffee');
- await form.getByLabel('Expense date',{exact:true}).fill('2026-11-24');
- await form.locator('select[name=categoryId]').selectOption({label:'Supplies'});
+ await pickDay(member,form,'expenseDate','2026-11-24');
+ await choose(member,form,'Category','Supplies');
  await form.getByLabel('Business purpose',{exact:true}).fill('Team research workshop');
  await form.getByLabel('Original amount',{exact:true}).fill('18.40');
  await form.getByRole('button',{name:'Add expense',exact:true}).click();

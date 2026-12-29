@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
@@ -37,11 +38,15 @@ test('forms never put their values in the address before the page is ready', () 
     for (const form of source.match(/<form\b[^>]*/g) ?? []) assert.match(form, /method="post"/);
 });
 
-test('iPhone date inputs retain constrained sizing', () => {
-  assert.match(styles, /input\[type="date"\] \{[^}]*-webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%; inline-size: 100%; text-align: left/);
-  assert.match(styles, /input\[type="date"\]::-webkit-date-and-time-value \{ text-align: left; \}/);
-  assert.match(styles, /\.claim-field \{[^}]*min-width: 0/);
+test('forms use the shared list and calendar, never the browser\'s own', () => {
+  for (const source of readdirSync('app').filter(name => name.endsWith('.tsx')).map(name => readFileSync(`app/${name}`, 'utf8')))
+    assert.doesNotMatch(source, /<select\b|type="(date|month|time|datetime-local|week)"/);
   assert.match(styles, /\.claim-form \{[^}]*min-width: 0/);
+});
+
+test('moves inside the app never load a new document', () => {
+  for (const source of readdirSync('app').filter(name => name.endsWith('.tsx')).map(name => readFileSync(`app/${name}`, 'utf8')))
+    assert.doesNotMatch(source, /location\.(assign|replace|reload)|location\.href\s*=|<a href="\//);
 });
 
 test('the shared look is the last stylesheet', () => {

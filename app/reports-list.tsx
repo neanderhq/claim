@@ -8,16 +8,17 @@ import { Popover, PopoverContent, PopoverTrigger } from '../components/ui/popove
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Textarea } from '../components/ui/textarea';
 import type { Listing } from './claims-api';
+import { DateField } from './date-field';
+import { openForm } from './form-drawer';
+import type { Filters } from './preload';
 import { EmptyState, Field, Notice, reportStates, Segments, stateLabel, TextField } from './parts';
-import { NewReportDialog, ReportTable } from './report-parts';
+import { NewReportForm, ReportTable } from './report-parts';
 
-export type Filters={mine:boolean;status:string;category:string;from:string;to:string;q:string};
-
-export function ReportsList({company,listing,updating,filters,change,page,setPage,busy,create,onImported}:{
-  company:string;listing:Listing|null;updating:boolean;filters:Filters;change:(next:Partial<Filters>)=>void;page:number;setPage:(page:number)=>void;
+export function ReportsList({company,listing,facts,updating,filters,change,page,setPage,busy,create,onImported}:{
+  company:string;listing:Listing|null;facts:Listing|null;updating:boolean;filters:Filters;change:(next:Partial<Filters>)=>void;page:number;setPage:(page:number)=>void;
   busy:boolean;create:(title:string)=>Promise<string>;onImported:()=>Promise<void>;
 }) {
-  const [creating,setCreating]=useState(false),[importing,setImporting]=useState(false),[text,setText]=useState(filters.q);
+  const [importing,setImporting]=useState(false),[text,setText]=useState(filters.q);
   const timer=useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(()=>()=>clearTimeout(timer.current),[]);
   function search(value:string,wait=300) {
@@ -27,7 +28,7 @@ export function ReportsList({company,listing,updating,filters,change,page,setPag
   const extra=[filters.category,filters.from,filters.to].filter(Boolean).length;
   const filtered=Boolean(extra||filters.status||filters.q);
   function clear() {clearTimeout(timer.current);setText('');change({q:'',status:'',category:'',from:'',to:''});}
-  const newReport=<Button type="button" onClick={()=>setCreating(true)}><Plus aria-hidden="true"/>New report</Button>;
+  const newReport=<Button type="button" onClick={()=>openForm('report')}><Plus aria-hidden="true"/>New report</Button>;
   let empty:ReactNode;
   if(filtered)empty=<EmptyState icon={SearchX} title="No matching reports" action={<Button type="button" variant="outline" onClick={clear}>Clear filters</Button>}>Try another word or fewer filters.</EmptyState>;
   else if(filters.mine)empty=<EmptyState icon={Inbox} title="Nothing is waiting for you" action={<Button type="button" variant="outline" onClick={()=>change({mine:false})}>Show all reports</Button>}>Reports that need your decision show up here.</EmptyState>;
@@ -36,7 +37,7 @@ export function ReportsList({company,listing,updating,filters,change,page,setPag
     <h1 className="sr-only">Expense reports</h1>
     <div className="mb-4 flex flex-wrap items-center gap-2">
       <Segments label="Reports to show" value={filters.mine?'mine':'all'} onChange={value=>change({mine:value==='mine'})}
-        items={[{value:'mine',label:'Waiting for me',count:listing?.waitingForMeCount??0},{value:'all',label:'All reports'}]}/>
+        items={[{value:'mine',label:'Waiting for me',count:facts?.waitingForMeCount??0},{value:'all',label:'All reports'}]}/>
       <form method="post" role="search" className="relative min-w-0 flex-[1_1_14rem] max-sm:basis-full sm:max-w-xs" onSubmit={event=>{event.preventDefault();search(text,0);}}>
         <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"/>
         <Input type="search" aria-label="Search reports" className="pl-9" value={text} onChange={event=>search(event.target.value)} placeholder="Title, merchant or employee"/>
@@ -46,9 +47,9 @@ export function ReportsList({company,listing,updating,filters,change,page,setPag
       <Popover><PopoverTrigger asChild><Button type="button" variant="outline" className="max-md:h-11"><ListFilter aria-hidden="true"/>Filters{extra>0&&<span data-count-badge="" className="ml-0!">{extra}</span>}</Button></PopoverTrigger>
         <PopoverContent align="end" aria-label="Filters"><div className="grid gap-4">
           <div className="claim-field"><label htmlFor="filter-category">Category</label><Select value={filters.category||'all'} onValueChange={value=>change({category:value==='all'?'':value})}><SelectTrigger id="filter-category"><SelectValue/></SelectTrigger>
-            <SelectContent><SelectItem value="all">All categories</SelectItem>{listing?.categories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></div>
-          <TextField label="From date" type="date" value={filters.from} onChange={event=>change({from:event.target.value})}/>
-          <TextField label="To date" type="date" value={filters.to} onChange={event=>change({to:event.target.value})}/>
+            <SelectContent><SelectItem value="all">All categories</SelectItem>{facts?.categories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></div>
+          <DateField label="From date" value={filters.from} max={filters.to} onChange={from=>change({from})}/>
+          <DateField label="To date" value={filters.to} min={filters.from} onChange={to=>change({to})}/>
           <Button type="button" variant="outline" disabled={!extra} onClick={()=>change({category:'',from:'',to:''})}>Clear filters</Button>
         </div></PopoverContent></Popover>
       <div className="ml-auto flex gap-2 max-sm:w-full max-sm:[&>button]:flex-1"><Button type="button" variant="outline" onClick={()=>setImporting(true)}><Upload aria-hidden="true"/>Import</Button>{newReport}</div>
@@ -58,7 +59,7 @@ export function ReportsList({company,listing,updating,filters,change,page,setPag
       <p role="status">{listing?`${listing.count} matching report${listing.count===1?'':'s'}`:' '}</p>
       {listing&&listing.pages>1&&<div className="flex items-center gap-2"><Button type="button" variant="outline" disabled={page===0} onClick={()=>setPage(page-1)}>Previous</Button><span className="px-1 tabular-nums">Page {page+1} of {listing.pages}</span><Button type="button" variant="outline" disabled={page+1>=listing.pages} onClick={()=>setPage(page+1)}>Next</Button></div>}
     </div>
-    <NewReportDialog open={creating} onOpenChange={setCreating} create={create}/>
+    <NewReportForm create={create}/>
     <ImportDialog company={company} open={importing} onOpenChange={setImporting} blocked={busy} onImported={onImported}/>
   </>;
 }

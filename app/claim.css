@@ -6,13 +6,7 @@
 .claim-field > :is(input, select, textarea) { font-weight: 400; }
 .claim-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); align-items: start; gap: 16px; min-width: 0; }
 
-/* The browser's list and date field look like every other field. */
-.claim-select { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; height: 36px; padding: 0 12px; border: 1px solid var(--input); border-radius: 8px; background-color: var(--card); color: var(--foreground); font: inherit; font-weight: 400; cursor: pointer; }
-.claim-select:disabled { opacity: .5; cursor: not-allowed; }
-input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%; inline-size: 100%; text-align: left; }
-input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 .dark { color-scheme: dark; }
-@media (max-width: 767px) { .claim-select { height: 44px; font-size: 16px; } }
 
 /* A row that opens a record shows where the keyboard is. */
 [data-record-row]:focus-within { background: var(--secondary); }
@@ -27,4 +21,9 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 @media (max-width: 900px) { .claim-sections { margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections a { min-height: 44px; } }
 
 /* Account pages have taller fields. */
-[data-auth-field] .claim-select { height: 44px; }
+[data-auth-field] [data-slot="select-trigger"] { height: 44px; border-radius: 8px; font-size: 16px; }
+
+/* The choice under the keyboard looks like the one under the pointer. */
+@media (forced-colors: none) {
+  :is([role="option"], [role="menuitem"], [role="menuitemradio"], [data-slot="calendar"] button):focus-visible { box-shadow: none !important; background: var(--secondary); }
+}

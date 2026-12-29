@@ -126,7 +126,7 @@ function Sidebar({ rail = false, drawer = false, toggle, close, ...shell }: Shel
   ))
   const toggleLabel = rail ? "Expand sidebar" : "Collapse sidebar"
   const mark = workspace
-    ? <span data-ui="home-mark" data-tile="" aria-hidden="true">{workspace.logo ? <img src={workspace.logo} alt="" /> : (workspace.name.trim()[0] ?? "").toUpperCase()}</span>
+    ? <span data-ui="home-mark" data-tile="" data-letter={workspace.logo ? undefined : (workspace.name.trim()[0] ?? "").toUpperCase()} aria-hidden="true">{workspace.logo && <img src={workspace.logo} alt="" />}</span>
     : <span data-ui="brand-mark" aria-hidden="true">{brand.mark}</span>
   const home = workspace
     ? <>{mark}<span data-ui="home-name" title={workspace.name}>{workspace.name}</span>{workspace.menu && <ChevronsUpDown aria-hidden="true" />}</>

@@ -2,6 +2,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { chromium, expect } from '@playwright/test';
 import sharp from 'sharp';
+import { choose, pickDay } from './form-controls.mjs';
 
 const baseURL = process.env.BASE_URL;
 const password = process.env.WALKTHROUGH_PASSWORD;
@@ -83,8 +84,8 @@ try {
   await page.getByRole('button', { name: 'Add expense', exact: true }).click();
   const drawer = page.getByRole('dialog', { name: 'Add an expense' });
   await page.getByLabel('Merchant').fill(merchant);
-  await page.getByLabel('Expense date').fill('2026-11-20');
-  await page.locator('select[name="categoryId"]').selectOption({ label: 'Synthetic meals' });
+  await pickDay(page, drawer, 'expenseDate', '2026-11-20');
+  await choose(page, drawer, 'Category', 'Synthetic meals');
   await page.getByLabel('Business purpose').fill('Team planning meeting');
   await page.getByLabel('Original amount', { exact: true }).fill('18.40');
   const addExpense = drawer.getByRole('button', { name: 'Add expense' });
@@ -97,8 +98,7 @@ try {
   await page.getByLabel(/Choose a receipt/).setInputFiles({ name: 'walkthrough-receipt.png', mimeType: 'image/png', buffer: receipt });
   const upload = page.getByRole('button', { name: 'Upload receipt' });
   const receiptForm = page.locator('form').filter({ has: upload });
-  const dateFormat = receiptForm.getByLabel('Date format');
-  await dateFormat.selectOption('en-GB');
+  await choose(page, receiptForm, 'Date format', 'Day / month / year');
   await upload.click();
   await page.getByText('Original receipt saved.', { exact: false }).waitFor();
   const submit = page.getByRole('button', { name: 'Submit for approval' });

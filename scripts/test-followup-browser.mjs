@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from '@playwright/test';
+import { choose } from './form-controls.mjs';
 
 const port = 3217;
 const origin = `http://127.0.0.1:${port}`;
@@ -50,10 +51,10 @@ try {
   const lineForm = page.locator('#expense-form');
   await page.waitForFunction(() => { const form = document.querySelector('#expense-form'); return form?.querySelector('[name="rate"]')?.value === '' && form?.querySelector('[name="rateDate"]')?.value === ''; });
   assert.equal(await lineForm.getByLabel('Exchange rate').inputValue(), '');
-  assert.equal(await lineForm.getByLabel('Rate date').inputValue(), '');
-  await lineForm.getByLabel('Original currency').selectOption('USD');
+  assert.equal(await lineForm.locator('[name="rateDate"]').inputValue(), '');
+  await choose(page, lineForm, 'Original currency', 'USD');
   assert.equal(await lineForm.getByLabel('Exchange rate').inputValue(), '');
-  assert.equal(await lineForm.getByLabel('Rate date').inputValue(), '');
+  assert.equal(await lineForm.locator('[name="rateDate"]').inputValue(), '');
   await page.goto(`${origin}/claims?id=report-other-company`);
   await page.getByRole('status').getByText('Report not found or you do not have access to it.').waitFor();
 

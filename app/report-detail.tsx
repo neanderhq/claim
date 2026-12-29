@@ -11,6 +11,7 @@ import { Textarea } from '../components/ui/textarea';
 import { PageHeading, PanelHeading } from '../components/house/app-shell';
 import { avatarInitials, avatarStyle } from '../components/house/initials-avatar';
 import type { Comment, Detail, FinanceExport, Listing, Save } from './claims-api';
+import { DateField } from './date-field';
 import { Confirm, EmptyState, Field, formatDay, formatTime, stateLabel, stateTone, TextField, useLast } from './parts';
 import { money } from './report-parts';
 
@@ -156,7 +157,7 @@ export function ReportDetail({detail,listing,role,busy,save,scope,openExpense,ex
             <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-3 border-t border-(--edge) px-6 py-4 text-sm">{[['Status',stateLabel(state)],['Currency',report.currency],['Expenses',String(detail.lines.length)],['Review due',formatDay(report.due_date)],['Updated',report.updated_at?formatTime(report.updated_at):'—']].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd>{value}</dd></div>)}</dl>
             {detail.canEdit&&<div className="border-t border-(--edge) px-6 py-4"><ReportTextForm key={scope+':title:'+report.version} storageKey={scope+':title'} action="title" initialValue={report.title} busy={busy} save={save}/></div>}
             {finance&&<form key={report.due_date} method="post" className="grid gap-3 border-t border-(--edge) px-6 py-4" onSubmit={event=>{event.preventDefault();void save({action:'dueDate',dueDate:new FormData(event.currentTarget).get('dueDate')||null});}}>
-              <TextField name="dueDate" label="Review due date" type="date" defaultValue={report.due_date?.slice(0,10)||''}/><Button type="submit" variant="outline" className="justify-self-end" disabled={busy}>Save due date</Button></form>}
+              <DateField name="dueDate" label="Review due date" defaultValue={report.due_date?.slice(0,10)||''}/><Button type="submit" variant="outline" className="justify-self-end" disabled={busy}>Save due date</Button></form>}
           </Card>
           {decided.length>0&&<Card><PanelHeading title="Review history"/><ul data-panel-list="">{decided.map(approval=><li key={approval.id} className="flex-wrap"><span className="min-w-0 flex-1">{stateLabel(approval.stage)}</span><Badge tone={stateTone(approval.decision)}>{stateLabel(approval.decision)}</Badge>{approval.reason&&<p className="w-full text-muted-foreground [overflow-wrap:anywhere]">{approval.reason}</p>}</li>)}</ul></Card>}
           {exports.length>0&&<Card role="region" aria-label="Created finance export batches"><PanelHeading title="Finance export batches" description="An export does not mark a report as paid."/><ul data-panel-list="">{exports.map(batch=><li key={batch.id} className="flex-wrap"><span className="min-w-0 flex-1"><span className="block font-medium">Batch {batch.version}</span>{batch.totalMinor&&batch.currency&&<span className="block text-xs text-muted-foreground">{money(batch.totalMinor,batch.currency)}</span>}</span>

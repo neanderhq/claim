@@ -1,6 +1,5 @@
 'use client';
 import { useId, useState, type ComponentProps, type ReactNode } from 'react';
-import { PageSkeleton, Shimmer } from '../components/house/motion';
 import { CircleCheck, Inbox, X, type LucideIcon } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { Button } from '../components/ui/button';
@@ -40,11 +39,6 @@ export function Toast({message,id,good=false,close}:{message:string;id:string;go
   </div>;
 }
 
-/** Shown while a page is on its way, so the frame is never empty. */
-export function PageFallback({label}:{label:string}) {
-  return <PageSkeleton label={label}><Shimmer className="mb-4 h-9 w-72 max-w-full rounded-lg"/><Shimmer className="h-72 rounded-[14px]"/></PageSkeleton>;
-}
-
 /** A label above its control. The label wraps the control, so a press on either reaches it. */
 export function Field({label,hint,className,children}:{label:string;hint?:string;className?:string;children:ReactNode}) {
   return <div className={cn('min-w-0',className)}><label className="claim-field">{label}{children}</label>{hint&&<p className="mt-1.5 text-xs text-muted-foreground">{hint}</p>}</div>;
@@ -52,11 +46,13 @@ export function Field({label,hint,className,children}:{label:string;hint?:string
 export function TextField({label,hint,className,...props}:ComponentProps<typeof Input>&{label:string;hint?:string}) {
   return <Field label={label} hint={hint} className={className}><Input {...props}/></Field>;
 }
-/** The browser's own list, for long lists and for forms that restore a draft. Same look as the other lists. */
-export function NativeSelect(props:ComponentProps<'select'>) { return <select className="claim-select" {...props}/>; }
 
 export type Choice={value:string;label:string};
-/** One choice from a short list. It sends its value with the form under `name`. */
+/** The choice "none" of a list. A list cannot hold an empty value, so read it with `chosen`. */
+export const none='none';
+export const chosen=(value:unknown)=>value===none?'':value;
+export const currencies=Intl.supportedValuesOf('currency').map(value=>({value,label:value}));
+/** One choice from a list. It sends its value with the form under `name`. */
 export function SelectField({label,hint,className,options,placeholder,...props}:{label:string;hint?:string;className?:string;options:Choice[];placeholder?:string;name?:string;defaultValue?:string;required?:boolean}) {
   const id=useId();
   return <div className={cn('grid min-w-0 gap-2',className)}><label htmlFor={id} className="text-sm font-medium">{label}</label>
@@ -87,7 +83,7 @@ export function EmptyState({icon:Icon=Inbox,title,children,action,compact=false}
 }
 
 /** Asks before something that cannot be taken back. Cancel has the focus. */
-export function Confirm({trigger,open,onOpenChange,title,description,action,onConfirm}:{trigger?:ReactNode;open?:boolean;onOpenChange?:(open:boolean)=>void;title:string;description:string;action:string;onConfirm:()=>void}) {
+export function Confirm({trigger,open,onOpenChange,title,description,action,cancel='Cancel',onConfirm}:{trigger?:ReactNode;open?:boolean;onOpenChange?:(open:boolean)=>void;title:string;description:string;action:string;cancel?:string;onConfirm:()=>void}) {
   return <AlertDialog.Root open={open} onOpenChange={onOpenChange}>
     {trigger&&<AlertDialog.Trigger asChild>{trigger}</AlertDialog.Trigger>}
     <AlertDialog.Portal>
@@ -96,7 +92,7 @@ export function Confirm({trigger,open,onOpenChange,title,description,action,onCo
         <div className="grid gap-1.5"><AlertDialog.Title className="text-lg leading-7 font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</AlertDialog.Title>
           <AlertDialog.Description className="text-sm text-muted-foreground">{description}</AlertDialog.Description></div>
         <div className="flex flex-wrap justify-end gap-2">
-          <AlertDialog.Cancel asChild><Button type="button" variant="outline">Cancel</Button></AlertDialog.Cancel>
+          <AlertDialog.Cancel asChild><Button type="button" variant="outline">{cancel}</Button></AlertDialog.Cancel>
           <AlertDialog.Action asChild><Button type="button" variant="destructive" onClick={onConfirm}>{action}</Button></AlertDialog.Action>
         </div>
       </AlertDialog.Content>

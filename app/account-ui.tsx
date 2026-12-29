@@ -10,6 +10,8 @@ import { PendingLabel, Shimmer } from '../components/house/motion';
 import { SecretInput } from '../components/house/secret-input';
 import { api } from './api-client';
 import { Confirm, formatTime, Notice } from './parts';
+import { keep, recall } from './kept';
+import { keys } from './preload';
 import { useWorkspace } from './workspace';
 
 type Session={id:string;token:string;userAgent?:string;createdAt:string;expiresAt:string};
@@ -21,8 +23,8 @@ function device(userAgent?:string) {
 }
 
 export function AccountScreen() {
-  const {user,load}=useWorkspace(),[sessions,setSessions]=useState<Session[]|null>(null),[notice,setNotice]=useState(''),[busy,setBusy]=useState('');
-  const loadSessions=useCallback(async()=>{try{setSessions(await api('/api/auth/list-sessions'));}catch(error){setSessions(list=>list??[]);setNotice((error as Error).message);}},[]);
+  const {user,load}=useWorkspace(),[sessions,setSessions]=useState<Session[]|null>(()=>recall<Session[]>(keys.sessions)??null),[notice,setNotice]=useState(''),[busy,setBusy]=useState('');
+  const loadSessions=useCallback(async()=>{try{const next:Session[]=await api('/api/auth/list-sessions');keep(keys.sessions,next);setSessions(next);}catch(error){setSessions(list=>list??[]);setNotice((error as Error).message);}},[]);
   useEffect(()=>{void Promise.resolve().then(loadSessions);},[loadSessions]);
   async function run(path:string,body:unknown,message:string,form?:HTMLFormElement) {
     setBusy(path);setNotice('');

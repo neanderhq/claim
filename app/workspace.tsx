@@ -1,13 +1,17 @@
 'use client';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, House, Plus, ReceiptText, Settings as SettingsIcon } from 'lucide-react';
 import { AppShell, HeaderSettings } from '../components/house/app-shell';
 import { AppLoader, PageEnter } from '../components/house/motion';
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuItemIndicator, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from '../components/ui/dropdown-menu';
 import { AuthScreen } from './auth-screen';
 import { api, ApiError } from './api-client';
+import { forgetAll } from './kept';
+import { AppLink } from './link';
+import { PageFallback } from './page-fallback';
+import { setPreloadScope } from './preload';
 import { BrandMark } from './brand';
 import { roleLabel } from './parts';
 
@@ -17,18 +21,23 @@ type WorkspaceData = { user:WorkspaceUser; companies:Company[] };
 
 function useWorkspaceState() {
   const [companies,setCompanies]=useState<Company[]>([]),[selected,setSelected]=useState(''),[user,setUser]=useState<WorkspaceUser|null>(null),[message,setMessage]=useState(''),[loaded,setLoaded]=useState(false);
-  const load=useCallback(async(shouldApply?:(workspace?:WorkspaceData)=>boolean)=>{
+  const account=useRef('');
+  /** `quiet` keeps a failed check in the background to itself. */
+  const load=useCallback(async(shouldApply?:(workspace?:WorkspaceData)=>boolean,quiet=false)=>{
     try {
       const result:WorkspaceData=await api('/api/me');
       if(shouldApply && !shouldApply(result))return;
+      if(account.current!==result.user.email)forgetAll();
+      account.current=result.user.email;
       setCompanies(result.companies);setUser(result.user);setMessage('');
       const stored=localStorage.getItem('claim-company');
       setSelected(result.companies.find(c=>c.company_id===stored)?.company_id??result.companies[0]?.company_id??'');
     }catch(error) {
       if(shouldApply && !shouldApply())return;
       if (error instanceof ApiError && error.status===401) {
+        forgetAll();account.current='';
         setUser(null);setCompanies([]);setSelected('');setMessage('');
-      } else setMessage((error as Error).message);
+      } else if(!quiet)setMessage((error as Error).message);
     } finally {setLoaded(true);}
   },[]);
   function choose(value:string) {localStorage.setItem('claim-company',value);setSelected(value);}
@@ -59,9 +68,23 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
   const [pending,setPending]=useState<string|null>(null);
   const [shownPath,setShownPath]=useState(pathname);
   if(shownPath!==pathname){setShownPath(pathname);setPending(null);}
+  // A page that is ready opens at once. A slow one shows its title and shape, together with its place in the menu.
+  const waiting=useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(()=>()=>clearTimeout(waiting.current),[pathname]);
   const [signingOut,setSigningOut]=useState(false),[signOutError,setSignOutError]=useState('');
   const setTrail=useCallback((label:string|null)=>setTrailState(label?{path:pathname,label}:null),[pathname]);
-  useEffect(()=>{ void Promise.resolve().then(()=>load()); },[load,pathname]);
+  // Once for the whole visit, and again when the person comes back to this tab. Every read and change is checked by the server anyway.
+  useEffect(()=>{
+    void Promise.resolve().then(()=>load());
+    const back=()=>{if(document.visibilityState==='visible')void load(undefined,true);};
+    document.addEventListener('visibilitychange',back);window.addEventListener('focus',back);
+    return()=>{document.removeEventListener('visibilitychange',back);window.removeEventListener('focus',back);};
+  },[load]);
+  const memberId=membership?.id,role=membership?.role;
+  useEffect(()=>{
+    setPreloadScope(memberId&&role?{company:selected,member:memberId,role}:null);
+    return()=>setPreloadScope(null);
+  },[selected,memberId,role]);
   // A link to one report keeps its address through sign-in.
   useEffect(()=>{
     const id=pathname==='/claims'?new URLSearchParams(window.location.search).get('id'):null;
@@ -73,7 +96,7 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
 
   async function signOut() {
     setSigningOut(true);setSignOutError('');
-    try {await api('/api/auth/sign-out',{});router.push('/sign-in');}
+    try {await api('/api/auth/sign-out',{});forgetAll();router.push('/sign-in');}
     catch(error) {setSignOutError((error as Error).message);setSigningOut(false);}
   }
   function choose(value:string) {
@@ -82,9 +105,15 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
     // The open report belongs to the other company.
     if(pathname==='/claims'&&window.location.search)router.replace('/claims');
   }
-  const page=pages[pathname]??pages['/'];
-  const steps=trail?.path===pathname?[trail.label]:[];
+  const path=pending??pathname,page=pages[path]??pages['/'];
+  const steps=trail?.path===path?[trail.label]:[];
   const problem=signOutError||state.message;
+  function follow(_:unknown,href:string) {
+    clearTimeout(waiting.current);
+    const to=href.split('?')[0];
+    if(to!==pathname&&pages[to])waiting.current=setTimeout(()=>setPending(to),100);
+    else setPending(null);
+  }
   return <WorkspaceContext.Provider value={{...state,choose,setTrail}}>
     <AppShell
       brand={{name:'Neander Expense Management',href:'/',mark:<BrandMark/>}}
@@ -100,15 +129,15 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
       groups={[{caption:'Workspace',items:[{label:'Home',href:'/',icon:House},{label:'Expense reports',href:'/claims',icon:ReceiptText}]}]}
       manage={[{label:'Settings',href:'/settings',icon:SettingsIcon}]}
       account={{page:{href:'/account',label:'Account & security'},id:user.email,name:user.name,role:membership?roleLabel(membership.role):'Member',email:user.email,signOut:()=>void signOut(),signingOut}}
-      current={pending?pages[pending]?.current??pending:page.current}
-      crumbs={[...(page.parent?[page.parent]:[]),{label:page.label,href:pathname},...steps.map(label=>({label}))]}
-      headerEnd={<HeaderSettings href="/settings" link={Link}/>}
-      link={Link}
-      onNavigate={(_,href)=>{const to=href.split('?')[0];if(to!==pathname)setPending(to);}}
+      current={page.current}
+      crumbs={[...(page.parent?[page.parent]:[]),{label:page.label,href:path},...steps.map(label=>({label}))]}
+      headerEnd={<HeaderSettings href="/settings" link={AppLink} onNavigate={follow}/>}
+      link={AppLink}
+      onNavigate={follow}
     >
       {problem&&<p role="alert" className="mt-0 mb-4 rounded-lg bg-[#fef2f2] px-3 py-2 text-sm text-[#991b1b] dark:bg-[#2a1212] dark:text-[#fecaca]">{problem}</p>}
       {/* The reports page has its own entry, for the list and for each report. */}
-      {pathname==='/claims'?children:<PageEnter page={pathname}>{children}</PageEnter>}
+      {pending?<PageEnter page={pending}><PageFallback path={pending}/></PageEnter>:pathname==='/claims'?children:<PageEnter page={pathname}>{children}</PageEnter>}
     </AppShell>
   </WorkspaceContext.Provider>;
 }

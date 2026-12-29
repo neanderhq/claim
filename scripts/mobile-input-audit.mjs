@@ -72,14 +72,14 @@ export async function auditMobileInputs(page, origin) {
             const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
             return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
           }).map(el => ({ text: el.childNodes[0]?.textContent?.trim() || el.textContent.trim(), fontSize: getComputedStyle(el).fontSize })),
-          dates: [...document.querySelectorAll('input[type="date"]')].filter(el => {
+          dates: [...document.querySelectorAll('[data-date-field]')].filter(el => {
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
           }).map(el => {
             const card = el.closest('.claim-card, [role="dialog"]');
             if (!card) return null;
             const inputRect = el.getBoundingClientRect(), cardRect = card.getBoundingClientRect();
-            return { name: el.getAttribute('name') || '', inputRight: inputRect.right, cardRight: cardRect.right };
+            return { name: el.getAttribute('data-date-field') || '', inputRight: inputRect.right, cardRight: cardRect.right };
           }).filter(Boolean),
         };
       });
@@ -91,7 +91,7 @@ export async function auditMobileInputs(page, origin) {
         if (label.fontSize !== '14px') failures.push(`${width}px ${path}: label ${label.text} computed ${label.fontSize}, expected 14px`);
       }
       for (const date of result.dates) {
-        if (date.inputRight > date.cardRight + 1) failures.push(`${width}px ${path}: date input ${date.name} exceeds its card (${date.inputRight.toFixed(1)} > ${date.cardRight.toFixed(1)})`);
+        if (date.inputRight > date.cardRight + 1) failures.push(`${width}px ${path}: date field ${date.name} exceeds its card (${date.inputRight.toFixed(1)} > ${date.cardRight.toFixed(1)})`);
       }
     }
   }

@@ -10,7 +10,11 @@ import { ExpenseDrawer } from './expense-drawer';
 import { NoCompany } from './home';
 import { EmptyState, Notice, Toast, useLast } from './parts';
 import { ReportDetail } from './report-detail';
-import { ReportsList, type Filters } from './reports-list';
+import { leaveForm } from './form-drawer';
+import { forgetAll, keep, useKept } from './kept';
+import { useGo } from './link';
+import { keys, listQuery, readList, readReport, startFilters, warmPage, type Filters, type HomeData } from './preload';
+import { ReportsList } from './reports-list';
 import { useWorkspace } from './workspace';
 
 const goodNews=(text:string)=>text==='Saved.'||text.startsWith('Original receipt saved.');
@@ -21,35 +25,34 @@ export function ClaimsScreen() {
   return selected?<Reports key={selected}/>:<NoCompany/>;
 }
 
+type Rows={memberId:string;query:string;view:string;data:Listing};
+/** The rows to show for this query. Another tab or status starts with its own rows or a shimmer; typing and paging keep the rows until the next ones arrive. */
+function useRows(result:Rows|null,memberId:string|undefined,role:string|undefined,query:string,view:string) {
+ const first=listQuery(startFilters(new URLSearchParams(),role));
+ const same=useKept<Listing>(memberId?keys.list(memberId,query):null),start=useKept<Listing>(memberId?keys.list(memberId,first):null),home=useKept<HomeData>(memberId?keys.home(memberId):null);
+ const last=result?.memberId===memberId?result:null;
+ const asked=last?.query===query?last.data:same;
+ const listing=asked??(last?.view===view?last.data:null)??null;
+ // Categories and counts are the same for every view.
+ return {last,asked,listing,facts:listing??last?.data??start??home?.recent??null};
+}
+
 function Reports(){
- const state=useWorkspace(),router=useRouter(),searchParams=useSearchParams(),selected=searchParams.get('id')??'',expense=searchParams.get('expense');
+ const state=useWorkspace(),router=useRouter(),go=useGo(),searchParams=useSearchParams(),selected=searchParams.get('id')??'',expense=searchParams.get('expense');
  const { selected:company, companies, load:loadWorkspace, setTrail }=state;
  const workspaceEmail=state.user?.email;
  const membership=companies.find(c=>c.company_id===company);
  const memberId=membership?.id,role=membership?.role;
- const [listResult,setListing]=useState<{memberId:string;query:string;data:Listing}|null>(null),[detail,setDetail]=useState<{context:object;commentsBefore:string|null;data:Detail}|null>(null),[actionFeedback,setActionFeedback]=useState<{key:string;text:string}>(),[busy,setBusy]=useState(false),[page,setPage]=useState(0);
- // The home page links to a part of the list. Reviewers start with what waits for them.
- const [filters,setFilters]=useState<Filters>(()=>{
-  const queue=searchParams.get('queue'),status=searchParams.get('status')??'';
-  return {mine:queue?queue==='mine':!status&&['manager','finance'].includes(String(role)),status,category:'',from:'',to:'',q:''};
- });
+ const [listResult,setListing]=useState<Rows|null>(null),[detail,setDetail]=useState<{context:object;commentsBefore:string|null;data:Detail}|null>(null),[actionFeedback,setActionFeedback]=useState<{key:string;text:string}>(),[busy,setBusy]=useState(false),[page,setPage]=useState(0);
+ const [filters,setFilters]=useState<Filters>(()=>startFilters(new URLSearchParams(searchParams),role));
  const sequence=useRef(0),latestLines=useRef<string[]>([]),lastProblem=useRef(''),[createdExports,setCreatedExports]=useState<{companyId:string;batches:FinanceExport[]}>();
- const listQuery=useMemo(()=>{
-  const query=new URLSearchParams({page:String(page),size:'25'});
-  if(filters.status)query.set('status',filters.status);
-  if(filters.category)query.set('category',filters.category);
-  if(filters.q)query.set('q',filters.q);
-  if(filters.from)query.set('from',filters.from);
-  if(filters.to)query.set('to',filters.to);
-  if(filters.mine)query.set('queue','mine');
-  return query.toString();
- },[page,filters]);
+ const query=useMemo(()=>listQuery(filters,page),[page,filters]),view=[filters.mine,filters.status,filters.category].join();
  const reportKey=`${company}:${memberId??''}:${selected}`;
  const reportContext=useMemo(()=>({key:reportKey}),[reportKey]);
  const [commentPage,setCommentPage]=useState<{context:typeof reportContext;before:string|null}>();
  const commentsBefore=commentPage?.context===reportContext?commentPage.before:null;
  const activeContext=useRef<typeof reportContext|null>(null),saving=useRef(false),reading=useRef(0);
- const listing=listResult?.memberId===memberId?listResult?.data??null:null;
+ const {last,asked,listing,facts}=useRows(listResult,memberId,role,query,view);
  const [readFeedback,setReadFeedback]=useState<{context:typeof reportContext;text:string}>();
  const deniedContext=useRef<typeof reportContext|null>(null);
  const setMessage=(text:string)=>{lastProblem.current=text;setActionFeedback({key:reportContext.key,text});};
@@ -69,6 +72,7 @@ function Reports(){
   if(status!==401 && !(status===403&&(access==='account'||access==='company')) &&
     !(status===404&&access==='report'))return false;
   sequence.current++;
+  forgetAll();
   setDetail(null);
   if(deniedContext.current!==reportContext || status!==404)setListing(null);
   deniedContext.current=reportContext;
@@ -97,12 +101,11 @@ function Reports(){
   try{
    if(selected){
     try {
-     const detailQuery=new URLSearchParams({id:selected});
-     if(commentsBefore!==null)detailQuery.set('commentsBefore',commentsBefore);
-     const view:Detail=await api(company,memberId,'?'+detailQuery);
+     const report:Detail=commentsBefore===null?await readReport(company,memberId,selected):await api(company,memberId,'?'+new URLSearchParams({id:selected,commentsBefore}));
      if(seq!==sequence.current)return;
-     latestLines.current=view.lines.map(line=>line.id);
-     setDetail({context:reportContext,commentsBefore,data:view});
+     latestLines.current=report.lines.map(line=>line.id);
+     if(commentsBefore===null)keep(keys.report(memberId,selected),report);
+     setDetail({context:reportContext,commentsBefore,data:report});
      if(deniedContext.current===reportContext){
       deniedContext.current=null;
       setReadFeedback(undefined);
@@ -123,9 +126,10 @@ function Reports(){
      }
     }
    }
-   const list=await api(company,memberId,`?${listQuery}`);
+   const list=await readList(company,memberId,query);
    if(activeRead!==sequence.current)return;
-   setListing({memberId,query:listQuery,data:list});
+   keep(keys.list(memberId,query),list);
+   setListing({memberId,query,view,data:list});
    if(!detailFailed){
     deniedContext.current=null;
     setReadFeedback(undefined);
@@ -138,14 +142,17 @@ function Reports(){
   }finally{
    if(reading.current===activeRead)reading.current=0;
   }
- },[company,memberId,selected,listQuery,reportContext,denyAccess,commentsBefore]);
+ },[company,memberId,selected,query,view,reportContext,denyAccess,commentsBefore]);
  useEffect(()=>{
   void Promise.resolve().then(refresh);
   const timer=setInterval(()=>{if(!saving.current&&reading.current!==sequence.current)void refresh();},5000);
   return()=>{clearInterval(timer);sequence.current++;};
  },[refresh]);
 
- const current=detail?.context===reportContext && listing ? detail.data : null;
+ const keptReport=useKept<Detail>(memberId&&selected&&commentsBefore===null?keys.report(memberId,selected):null),opened=detail?.context===reportContext?detail.data:keptReport;
+ const current=opened&&facts?opened:null;
+ // The other tab is one click away, so it is loaded ahead.
+ useEffect(()=>{if(!selected&&last)warmPage(filters.mine?'/claims?queue=all':'/claims?queue=mine');},[selected,last,filters.mine]);
  const reportDraftScope=current ? `claim-report-text:${company}:${memberId}:${current.report.id}` : '';
 
  async function save(body:Record<string,unknown>,onSaved?:()=>void):Promise<boolean>{
@@ -160,7 +167,8 @@ function Reports(){
    if(activeContext.current!==reportContext)return true;
    if(body.action==='create'){
     setActionFeedback({key:`${company}:${memberId}:${result.id}`,text:'Saved.'});
-    router.push(`/claims?id=${encodeURIComponent(result.id)}`);
+    leaveForm();
+    go(`/claims?id=${encodeURIComponent(result.id)}`);
    }else{
     setMessage('Saved.');
     if(body.action==='comment'&&commentsBefore!==null)setCommentPage({context:reportContext,before:null});
@@ -198,7 +206,7 @@ function Reports(){
  const drawerOpen=Boolean(current&&expense&&(current.lines.some(line=>line.id===expense)||(expense==='new'&&current.canEdit)));
  const shownExpense=useLast(drawerOpen?expense:null);
  const saveExpense:Save=async(body,onSaved)=>{
-  const adding=body.action==='line'&&!body.lineId,before=latestLines.current;
+  const adding=body.action==='line'&&!body.lineId,before=current?.lines.map(line=>line.id)??[];
   const saved=await save(body,onSaved);
   if(saved&&adding&&activeContext.current===reportContext){
    // The new expense stays open for its receipt.
@@ -264,16 +272,16 @@ function Reports(){
  return <>
   <Notice id="claim-report-read-feedback" message={problem} className="mb-4"/>
   <PageEnter page={selected||'list'}>
-   {!selected?<ReportsList company={company} listing={listing} updating={Boolean(listResult&&listResult.query!==listQuery)} filters={filters} page={page} setPage={setPage} busy={busy}
+   {!selected?<ReportsList company={company} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
      change={next=>{setFilters(value=>({...value,...next}));setPage(0);}}
      create={async name=>await save({action:'create',title:name})?'':lastProblem.current||'Try again.'} onImported={refresh}/>
-    :current&&listing?<ReportDetail detail={current} listing={listing} role={role??''} busy={busy} save={save} scope={reportDraftScope} openExpense={openExpense} feedback={feedback}
+    :current&&facts?<ReportDetail detail={current} listing={facts} role={role??''} busy={busy} save={save} scope={reportDraftScope} openExpense={openExpense} feedback={feedback}
      exports={exportBatches} createExport={()=>void createFinanceBatch()} downloadExport={(batch,format)=>void downloadBatch(batch,format)}
-     comments={{paged:commentsBefore!==null,ready:detail?.commentsBefore===commentsBefore,older:()=>setCommentPage({context:reportContext,before:current.olderCommentsBefore}),latest:()=>setCommentPage({context:reportContext,before:null})}}/>
-    :problem?<Card><EmptyState icon={FileX} title="This report is not available" action={<Button type="button" variant="outline" onClick={()=>router.push('/claims')}>Back to expense reports</Button>}/></Card>
+     comments={{paged:commentsBefore!==null,ready:detail?.context!==reportContext||detail.commentsBefore===commentsBefore,older:()=>setCommentPage({context:reportContext,before:current.olderCommentsBefore}),latest:()=>setCommentPage({context:reportContext,before:null})}}/>
+    :problem?<Card><EmptyState icon={FileX} title="This report is not available" action={<Button type="button" variant="outline" onClick={()=>go('/claims')}>Back to expense reports</Button>}/></Card>
     :<PageSkeleton label="Loading report…"><Shimmer className="mb-2 h-8 w-64 max-w-full rounded-lg"/><Shimmer className="mb-6 h-5 w-48 rounded"/><div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]"><Shimmer className="h-72 rounded-[14px]"/><Shimmer className="h-72 rounded-[14px]"/></div></PageSkeleton>}
   </PageEnter>
-  {current&&listing&&<ExpenseDrawer open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={listing} save={saveExpense} busy={busy} upload={(event,lineId)=>void upload(event,lineId)} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
+  {current&&facts&&<ExpenseDrawer open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={facts} save={saveExpense} busy={busy} upload={(event,lineId)=>void upload(event,lineId)} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
    storageKey={`claim-line:${company}:${current.report.id}:`} feedback={toast}/>}
   {selected&&!drawerOpen&&toast}
  </>;

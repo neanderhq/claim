@@ -1,30 +1,36 @@
 'use client';
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Download, FileText, RotateCw, TriangleAlert } from 'lucide-react';
 import { Badge, type Tone } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
 import { decimalAmount } from '../lib/expense-money';
-import { readLineDraft, restoreDraft, saveThenClear, writeLineDraft, type DraftElements } from '../lib/line-draft-storage';
+import { readLineDraft, saveThenClear, writeLineDraft } from '../lib/line-draft-storage';
 import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
-import { CheckField, Confirm, Field, formatDay, NativeSelect, stateLabel, TextField } from './parts';
+import { DateField, setField } from './date-field';
+import { CheckField, chosen, Confirm, currencies, formatDay, none, SelectField, stateLabel, TextField } from './parts';
 import type { Report } from './report-parts';
 
 const formId='expense-form';
+const named=(items:Named[])=>items.map(item=>({value:item.id,label:item.name}));
 function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;report:Report;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;storageKey:string}) {
-  const form=useRef<HTMLFormElement>(null);
   const savedCurrency=line?.original_currency,savedRate=line?.rate;
-  useEffect(()=>{
+  // What was typed before, in this tab, comes back into the form.
+  const [start]=useState(()=>{
+    const saved:Record<string,unknown>={merchant:line?.merchant,expenseDate:line?.expense_date?.slice(0,10),amount:line?.original_amount??(line?.original_minor?decimalAmount(line.original_minor,line.original_currency):''),currency:line?.original_currency||report.currency,rate:line?.rate,rateDate:line?.rate_date?.slice(0,10),purpose:line?.purpose,categoryId:line?.category_id,costCenterId:line?.cost_center_id,notes:line?.notes,billable:line?.billable,rateConfirmed:'false'};
     try {
       const values=readLineDraft(sessionStorage,storageKey);
-      if(values&&form.current){
+      if(values){
         if(savedCurrency&&values.currency!==savedCurrency&&savedCurrency===report.currency&&savedRate==='1'&&values.rate==='1'){values.rate='';values.rateDate='';values.rateConfirmed='false';}
-        restoreDraft(form.current.elements as unknown as DraftElements,values);
+        Object.assign(saved,values);
       }
     } catch {/* Storage may be unavailable; manual entry remains usable. */}
-  },[storageKey,savedCurrency,savedRate,report.currency]);
+    return saved;
+  });
+  const first=(name:string)=>String(start[name]??'');
   function read(element:HTMLFormElement) {
     const values:Record<string,unknown>={...Object.fromEntries(new FormData(element))};
+    values.categoryId=chosen(values.categoryId);values.costCenterId=chosen(values.costCenterId);
     values.billable=(element.elements.namedItem('billable') as HTMLInputElement).checked;
     return values;
   }
@@ -33,7 +39,7 @@ function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;r
     if(target instanceof HTMLSelectElement&&target.name==='currency'&&line&&target.value!==line.original_currency){
       const rate=elements.namedItem('rate') as HTMLInputElement|null,rateDate=elements.namedItem('rateDate') as HTMLInputElement|null;
       if(rate)rate.value='';
-      if(rateDate)rateDate.value='';
+      if(rateDate?.value)setField(rateDate,'');
       if(confirmed)confirmed.value='false';
     } else if(target instanceof HTMLInputElement&&target.name==='rate'&&confirmed)confirmed.value='true';
     try{writeLineDraft(sessionStorage,storageKey,read(event.currentTarget));}catch{/* The form remains usable without browser storage. */}
@@ -45,16 +51,16 @@ function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;r
     try{writeLineDraft(sessionStorage,storageKey,values);await saveThenClear(saveValues,sessionStorage,storageKey);}
     catch{/* Storage may be unavailable; submit the current form values anyway. */await saveValues(values);}
   }
-  return <form ref={form} id={formId} method="post" onSubmit={submit} onChange={change} className="grid gap-4"><input type="hidden" name="rateConfirmed" defaultValue="false"/>
-    <div className="claim-form"><TextField name="merchant" label="Merchant" defaultValue={line?.merchant} maxLength={160}/><TextField name="expenseDate" label="Expense date" type="date" defaultValue={line?.expense_date?.slice(0,10)}/></div>
-    <div className="claim-form"><TextField name="amount" label="Original amount" hint="Decimal, no separators: 1250.50" inputMode="decimal" defaultValue={line?.original_amount??(line?.original_minor?decimalAmount(line.original_minor,line.original_currency):'')} maxLength={40}/>
-      <Field label="Original currency"><NativeSelect name="currency" defaultValue={line?.original_currency||report.currency}>{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</NativeSelect></Field></div>
-    <div className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one unit of the original currency, up to 12 decimals.`} inputMode="decimal" defaultValue={line?.rate||''} maxLength={40}/><TextField name="rateDate" label="Rate date" hint="Required for a foreign currency." type="date" defaultValue={line?.rate_date?.slice(0,10)}/></div>
-    <TextField name="purpose" label="Business purpose" defaultValue={line?.purpose} maxLength={2000}/>
-    <div className="claim-form"><Field label="Category"><NativeSelect name="categoryId" defaultValue={line?.category_id||''}><option value="">Choose category</option>{categories.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</NativeSelect></Field>
-      <Field label="Cost center"><NativeSelect name="costCenterId" defaultValue={line?.cost_center_id||''}><option value="">None</option>{centers.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</NativeSelect></Field></div>
-    <TextField name="notes" label="Notes" defaultValue={line?.notes} maxLength={4000}/>
-    <CheckField name="billable" label="Billable" defaultChecked={line?.billable}/>
+  return <form id={formId} method="post" onSubmit={submit} onChange={change} className="grid gap-4"><input type="hidden" name="rateConfirmed" defaultValue={first('rateConfirmed')}/>
+    <div className="claim-form"><TextField name="merchant" label="Merchant" defaultValue={first('merchant')} maxLength={160}/><DateField name="expenseDate" label="Expense date" defaultValue={first('expenseDate')}/></div>
+    <div className="claim-form"><TextField name="amount" label="Original amount" hint="Decimal, no separators: 1250.50" inputMode="decimal" defaultValue={first('amount')} maxLength={40}/>
+      <SelectField name="currency" label="Original currency" defaultValue={first('currency')} options={currencies}/></div>
+    <div className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one unit of the original currency, up to 12 decimals.`} inputMode="decimal" defaultValue={first('rate')} maxLength={40}/><DateField name="rateDate" label="Rate date" hint="Required for a foreign currency." defaultValue={first('rateDate')}/></div>
+    <TextField name="purpose" label="Business purpose" defaultValue={first('purpose')} maxLength={2000}/>
+    <div className="claim-form"><SelectField name="categoryId" label="Category" defaultValue={first('categoryId')||none} options={[{value:none,label:'Choose category'},...named(categories)]}/>
+      <SelectField name="costCenterId" label="Cost center" defaultValue={first('costCenterId')||none} options={[{value:none,label:'None'},...named(centers)]}/></div>
+    <TextField name="notes" label="Notes" defaultValue={first('notes')} maxLength={4000}/>
+    <CheckField name="billable" label="Billable" defaultChecked={start.billable===true}/>
   </form>;
 }
 
@@ -84,7 +90,6 @@ function ReceiptItem({receipt,canEdit,busy,open,use}:{receipt:Receipt;canEdit:bo
 
 function UploadForm({busy,upload}:{busy:boolean;upload:(event:FormEvent<HTMLFormElement>)=>void}) {
   const camera=useRef<HTMLInputElement>(null),picker=useRef<HTMLInputElement>(null);
-  const [locale,setLocale]=useState('en-GB');
   // Both ways put the file in the one field the form sends.
   function take() {
     const files=camera.current?.files;
@@ -92,7 +97,7 @@ function UploadForm({busy,upload}:{busy:boolean;upload:(event:FormEvent<HTMLForm
   }
   return <form method="post" onSubmit={upload} className="grid gap-4">
     <TextField ref={picker} label="Choose a receipt" hint="JPEG, PNG or PDF, up to 10 MB." name="file" type="file" accept="image/jpeg,image/png,application/pdf" required/>
-    <div className="claim-form"><Field label="Date format"><NativeSelect name="locale" value={locale} onChange={event=>setLocale(event.target.value)}><option value="en-GB">Day / month / year</option><option value="en-US">Month / day / year</option><option value="it-IT">Italian</option><option value="de-DE">German</option></NativeSelect></Field>
+    <div className="claim-form"><SelectField name="locale" label="Date format" defaultValue="en-GB" options={[{value:'en-GB',label:'Day / month / year'},{value:'en-US',label:'Month / day / year'},{value:'it-IT',label:'Italian'},{value:'de-DE',label:'German'}]}/>
       <div className="flex flex-wrap gap-2 self-end"><input ref={camera} type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take a photo" tabIndex={-1} className="sr-only" onChange={take}/>
         <Button type="button" variant="outline" className="md:hidden" disabled={busy} onClick={()=>camera.current?.click()}>Take a photo</Button>
         <Button type="submit" variant="outline" disabled={busy}>Upload receipt</Button></div></div>

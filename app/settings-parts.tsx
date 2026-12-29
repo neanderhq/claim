@@ -1,11 +1,11 @@
 'use client';
-import Link from 'next/link';
 import { useEffect, useRef, type ReactNode, type Ref } from 'react';
+import { AppLink } from './link';
 import { SlideMark } from '../components/house/motion';
 
 export const settingsSections=[
   ['policy','Company policy'],['categories','Categories'],['cost-centers','Cost centers'],['teams','Teams'],['assignments','Team assignments'],
-  ['people','People & permissions'],['invitations','Invitations'],['email','Email delivery'],['storage','Receipt storage'],
+  ['people','People & permissions'],['invitations','Invitations'],['email','Email delivery'],['storage','Receipt storage'],['recovery','Backup and restore'],
 ] as const;
 export type SettingsSection=typeof settingsSections[number][0];
 
@@ -21,8 +21,7 @@ export function SettingsFrame({current,admin,headingRef,children}:{current:strin
     <div data-page-heading=""><div><h1 ref={headingRef} tabIndex={-1} className="outline-none">Company settings</h1><p>{admin?'Policy, people and lists for this company.':'An administrator manages these settings.'}</p></div></div>
     <div className="flex min-w-0 flex-col gap-6 min-[901px]:flex-row min-[901px]:gap-10">
       {admin&&<nav ref={sections} aria-label="Settings" className="claim-sections" data-slide-track=""><SlideMark className=""/>
-        {settingsSections.map(([id,label])=><Link key={id} href={id==='policy'?'/settings':`/settings?section=${id}`} aria-current={current===id?'page':undefined}>{label}</Link>)}
-        <Link href="/recovery" aria-current={current==='recovery'?'page':undefined}>Backup and restore</Link>
+        {settingsSections.map(([id,label])=><AppLink key={id} href={id==='policy'?'/settings':`/settings?section=${id}`} aria-current={current===id?'page':undefined}>{label}</AppLink>)}
       </nav>}
       <div className="min-w-0 flex-1"><div className="max-w-3xl">{children}</div></div>
     </div>
