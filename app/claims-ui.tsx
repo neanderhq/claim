@@ -13,6 +13,8 @@ import { ReportDetail } from './report-detail';
 import { ReportsList, type Filters } from './reports-list';
 import { useWorkspace } from './workspace';
 
+const goodNews=(text:string)=>text==='Saved.'||text.startsWith('Original receipt saved.');
+
 export function ClaimsScreen() {
   const {selected}=useWorkspace();
   // Another company starts with its own list, filters and page.
@@ -182,8 +184,8 @@ function Reports(){
  // Messages that say all is well leave by themselves.
  const feedback=actionFeedback?.key===reportKey?actionFeedback.text:'';
  useEffect(()=>{
-  if(feedback!=='Saved.')return;
-  const timer=setTimeout(()=>setActionFeedback(undefined),15000);
+  if(!goodNews(feedback))return;
+  const timer=setTimeout(()=>setActionFeedback(undefined),6000);
   return()=>clearTimeout(timer);
  },[feedback,actionFeedback]);
  const title=current?.report.title??null;
@@ -258,7 +260,7 @@ function Reports(){
  for(const batch of recentExports)batchById.set(batch.id,batch);
  const exportBatches=[...batchById.values()].sort((left,right)=>right.version-left.version);
  const problem=readFeedback?.context===reportContext?readFeedback.text:'';
- const toast=feedback&&<Toast id="claim-report-action-feedback" message={feedback} good={feedback==='Saved.'} close={()=>setActionFeedback(undefined)}/>;
+ const toast=feedback&&<Toast id="claim-report-action-feedback" message={feedback} good={goodNews(feedback)} close={()=>setActionFeedback(undefined)}/>;
  return <>
   <Notice id="claim-report-read-feedback" message={problem} className="mb-4"/>
   <PageEnter page={selected||'list'}>

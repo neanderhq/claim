@@ -1,6 +1,6 @@
 /* Shared account-entry layout. Copy unchanged; pages supply content only. */
 [data-auth-page] {
-  --auth-canvas: #f5f5f5; --auth-card: #ffffff; --auth-border: #e5e5e5;
+  --auth-canvas: #f5f5f5; --auth-card: #ffffff; --auth-border: #e5e5e5; --auth-focus: #c4c4c4;
   --auth-text: #171717; --auth-muted: #6b6b6b; --auth-control: #ffffff;
   box-sizing: border-box; min-height: 100svh; margin: 0; padding: 40px 20px;
   display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; overflow-x: clip;
@@ -10,7 +10,7 @@
   -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
 }
 .dark [data-auth-page] {
-  --auth-canvas: #0a0a0a; --auth-card: #171717; --auth-border: #333333;
+  --auth-canvas: #0a0a0a; --auth-card: #171717; --auth-border: #333333; --auth-focus: #575757;
   --auth-text: #fafafa; --auth-muted: #a3a3a3; --auth-control: #0a0a0a;
 }
 [data-auth-page] *, [data-auth-page] *::before { box-sizing: border-box; font-family: inherit; }
@@ -48,7 +48,7 @@
   color: inherit; background: var(--auth-control); border: 1px solid var(--auth-border);
   border-radius: 10px; box-shadow: none; outline: none;
 }
-[data-auth-field] input:not([type="checkbox"], [type="radio"]):focus-visible { border-color: var(--auth-muted); outline: 2px solid transparent; }
+[data-auth-field] input:not([type="checkbox"], [type="radio"]):focus-visible { border-color: var(--auth-focus); outline: 2px solid transparent; }
 [data-auth-page] [data-auth-field] input:not([type="checkbox"], [type="radio"])[aria-invalid="true"] { border-color: #dc2626; }
 
 /* Show or hide a password. Sits inside the field, after the input in the markup. */

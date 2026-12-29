@@ -1,5 +1,6 @@
 'use client';
 import { useId, useState, type ComponentProps, type ReactNode } from 'react';
+import { PageSkeleton, Shimmer } from '../components/house/motion';
 import { CircleCheck, Inbox, X, type LucideIcon } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { Button } from '../components/ui/button';
@@ -37,6 +38,11 @@ export function Toast({message,id,good=false,close}:{message:string;id:string;go
     <p id={id} role="status" aria-live="polite" className="min-w-0 flex-1 [overflow-wrap:anywhere]">{message}</p>
     <Button type="button" variant="ghost" size="icon-sm" aria-label="Dismiss message" onClick={close}><X aria-hidden="true"/></Button>
   </div>;
+}
+
+/** Shown while a page is on its way, so the frame is never empty. */
+export function PageFallback({label}:{label:string}) {
+  return <PageSkeleton label={label}><Shimmer className="mb-4 h-9 w-72 max-w-full rounded-lg"/><Shimmer className="h-72 rounded-[14px]"/></PageSkeleton>;
 }
 
 /** A label above its control. The label wraps the control, so a press on either reaches it. */

@@ -25,3 +25,6 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
 .claim-sections > [data-slide-mark] { border-radius: 8px; background: var(--nav-active); }
 @media (min-width: 901px) { .claim-sections { flex-direction: column; width: 208px; flex: none; } }
 @media (max-width: 900px) { .claim-sections { margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections a { min-height: 44px; } }
+
+/* Account pages have taller fields. */
+[data-auth-field] .claim-select { height: 44px; }
