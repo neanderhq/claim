@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { Badge } from '../components/ui/badge';
 import { Shimmer } from '../components/house/motion';
 import { decimalAmount } from '../lib/expense-money';
-import { FormDrawer } from './form-drawer';
+import { FormDialog } from './form-dialog';
 import { AppLink, useGo } from './link';
 import { formatDay, stateLabel, stateTone, TextField } from './parts';
 import { warmPage } from './preload';
@@ -38,7 +38,7 @@ export function ReportTable({label,reports,empty,updating=false}:{label:string;r
 
 /** Asks for the title only. `create` returns what went wrong, or nothing when the report is there. */
 export function NewReportForm({create}:{create:(title:string)=>Promise<string>}) {
-  return <FormDrawer form="report" title="New report" description="Give the trip or period a name. You add expenses and receipts next." action="Create draft" pending="Creating…" submit={data=>create(String(data.title??''))}>
+  return <FormDialog form="report" title="New report" description="Give the trip or period a name. You add expenses and receipts next." action="Create draft" pending="Creating…" submit={data=>create(String(data.title??''))}>
     <TextField name="title" label="New report title" maxLength={160}/>
-  </FormDrawer>;
+  </FormDialog>;
 }

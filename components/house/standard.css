@@ -132,12 +132,9 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 [data-side-account] { display: grid; grid-template-columns: minmax(0, 1fr) 32px; align-items: center; gap: 5px; padding: 12px 4px 12px 0; }
 [data-side-base] { position: sticky; bottom: 0; z-index: 1; flex: none; margin-top: auto; background: var(--card); }
 [data-side-foot] > nav + [data-side-base] { margin-top: 0; }
-/* The product signs the panel: small, below a line, in line with the icons and names above it. It does not move when the panel closes. */
-[data-side-brand] { display: flex; align-items: center; gap: 8px; margin-inline: -16px; padding: 12px 12px 12px 28px; overflow: hidden; border-top: 1px solid var(--edge); }
-[data-app-sidebar] [data-side-brand] > [data-ui="brand-mark"] { width: 20px; height: 20px; }
-[data-app-sidebar] [data-side-brand] > [data-ui="brand-mark"] > svg { width: 12px; height: 12px; }
-[data-app-sidebar] [data-side-brand] > [data-ui="brand-mark"] > img { width: 20px; height: 20px; }
-[data-app-sidebar] [data-side-brand] > [data-ui="brand-name"] { width: 184px; font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: 0; color: var(--muted-foreground); transition: opacity var(--side-time) var(--side-ease); }
+/* The product signs the panel below a line, as large as a name on top. It stands under the person and does not move when the panel closes. */
+[data-side-brand] { display: flex; align-items: center; gap: 13px; margin-inline: -16px; padding: 12px 12px 12px 24px; overflow: hidden; border-top: 1px solid var(--edge); }
+[data-app-sidebar] [data-side-brand] > [data-ui="brand-name"] { width: 176px; transition: opacity var(--side-time) var(--side-ease); }
 [data-side-person] { display: grid; grid-template-columns: 36px minmax(0, 1fr) 14px; align-items: center; gap: 9px; min-width: 0; margin: 0; padding: 4px; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 [data-side-person]:is(:hover, [data-state="open"]) { background: var(--secondary); }
 [data-side-person] > svg { width: 14px; height: 14px; color: var(--muted-foreground); }
@@ -337,7 +334,7 @@ body [data-slot="select-trigger"]:focus-visible:not([aria-invalid="true"]) { bor
 [data-secret] > input::-ms-reveal { display: none; }
 [data-secret] > button { position: absolute; inset-block: 0; right: 0; display: grid; place-items: center; width: 44px; min-height: 0; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--muted-foreground); cursor: pointer; }
 [data-secret] > button:is(:hover, :focus-visible) { color: var(--foreground); }
-[data-secret] > button:focus-visible { outline: 2px solid transparent; box-shadow: inset 0 -2px currentColor; }
+[data-secret] > button:focus-visible { outline: 2px solid var(--focus-soft, rgb(37 99 235 / 45%)); outline-offset: -4px; box-shadow: none; }
 [data-secret] > button:disabled { opacity: .5; cursor: default; }
 [data-secret] > button > svg { width: 16px; height: 16px; }
 

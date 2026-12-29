@@ -44,6 +44,9 @@ input:is([type="checkbox"], [type="radio"]) { accent-color: #2563eb; }
     background: var(--muted);
   }
 }
+/* Focus looks like hover. */
+[data-action="primary"]:focus-visible:where(:not([aria-disabled="true"], [aria-busy="true"])) { background-color: #1d4ed8; }
+[data-action="secondary"]:focus-visible:where(:not([aria-disabled="true"])) { background: var(--button-hover, var(--muted)); }
 [data-action="primary"]:active:where(:not(:disabled, [aria-disabled="true"], [aria-busy="true"])) {
   background-color: #1e40af;
 }
@@ -86,6 +89,8 @@ input:is([type="checkbox"], [type="radio"]) { accent-color: #2563eb; }
   --series-2: #b29ada;
   --series-3: #df94b6;
 }
+:root { --focus-soft: rgb(37 99 235 / 45%); }
+.dark { --focus-soft: rgb(96 165 250 / 55%); }
 /* Replace the outer halo only where a visible cue takes its place. */
 @media (forced-colors: none) {
   :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]), textarea, select,
@@ -103,7 +108,7 @@ input:is([type="checkbox"], [type="radio"]) { accent-color: #2563eb; }
   }
   :is(input, textarea, select, [data-slot="select-trigger"], [data-focus-field])[aria-invalid="true"]:focus-within {
     border-color: var(--destructive, #b91c1c);
-    box-shadow: inset 0 -2px var(--field-focus, #c4c4c4);
+    box-shadow: none;
   }
   a[href]:not([data-action], [aria-label], [data-slot="sidebar-menu-button"]):focus-visible {
     outline: none;
@@ -111,11 +116,23 @@ input:is([type="checkbox"], [type="radio"]) { accent-color: #2563eb; }
     text-decoration: underline 2px;
     text-underline-offset: 3px;
   }
-  :is(button, a[href][aria-label], [data-slot="sidebar-menu-button"], [data-action], [role="button"], [role="tab"], [role="menuitem"],
-      [role="option"], [role="switch"], [role="checkbox"], [role="radio"],
-      input[type="submit"], input[type="reset"], input[type="button"]):not([data-slot="select-trigger"], [data-focus-field]):focus-visible {
-    outline: none;
-    box-shadow: inset 0 -2px currentColor;
+  /* The keyboard also gets a thin soft ring. It has its color from the start, or it would fade in from the text color. */
+  :is(button, a[href], [data-action], [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"],
+      input:is([type="submit"], [type="reset"], [type="button"])) { outline-color: var(--focus-soft); }
+  :is(button, a[href][aria-label], [data-slot="sidebar-menu-button"], [data-action], [role="button"], [role="tab"],
+      [role="switch"], [role="checkbox"], [role="radio"],
+      input[type="submit"], input[type="reset"], input[type="button"]):not([data-slot="select-trigger"], [data-focus-field], [role="option"], [role^="menuitem"], [data-slot="calendar"] td *, [data-month]):focus-visible {
+    outline: 2px solid var(--focus-soft);
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+  /* A choice in a menu, list or picker has its hover background only. */
+  :is([role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [data-slot="calendar"] td button, [data-month]):is(:focus, :focus-visible) {
+    outline: 2px solid transparent;
+    box-shadow: none;
+  }
+  :is([role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [data-slot="calendar"] td button:not([data-selected-single="true"], [data-range-start="true"], [data-range-end="true"]), [data-month]:not([aria-pressed="true"])):is(:focus, :focus-visible) {
+    background: var(--accent);
   }
 }
 /* Keep the deepest blue stop distinguishable from the unfilled track. */

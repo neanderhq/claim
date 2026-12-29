@@ -7,7 +7,7 @@ import { Card } from '../components/ui/card';
 import { PageHeading, PanelHeading } from '../components/house/app-shell';
 import { Shimmer } from '../components/house/motion';
 import { claimsApi, ClaimApiError } from './claims-api';
-import { leaveForm, openForm } from './form-drawer';
+import { leaveForm, openForm } from './form-dialog';
 import { keep, recall } from './kept';
 import { AppLink, useGo } from './link';
 import { keys, readHome, type HomeData } from './preload';

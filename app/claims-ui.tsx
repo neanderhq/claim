@@ -10,7 +10,7 @@ import { ExpenseDrawer } from './expense-drawer';
 import { NoCompany } from './home';
 import { EmptyState, Notice, Toast, useLast } from './parts';
 import { ReportDetail } from './report-detail';
-import { leaveForm } from './form-drawer';
+import { leaveForm } from './form-dialog';
 import { forgetAll, keep, useKept } from './kept';
 import { useGo } from './link';
 import { keys, listQuery, readList, readReport, startFilters, warmPage, type Filters, type HomeData } from './preload';

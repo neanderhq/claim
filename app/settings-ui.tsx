@@ -10,7 +10,7 @@ import { PanelHeading } from '../components/house/app-shell';
 import { avatarInitials, avatarStyle } from '../components/house/initials-avatar';
 import { PanelEnter, PendingLabel, Shimmer } from '../components/house/motion';
 import { api, ApiError } from './api-client';
-import { FormDrawer, openForm, useOpenForm } from './form-drawer';
+import { FormDialog, openForm, useOpenForm } from './form-dialog';
 import { NoCompany } from './home';
 import { keep, recall } from './kept';
 import { CheckField, chosen, Confirm, currencies, EmptyState, formatDay, none, roleLabel, SelectField, stateLabel, TextField, Toast, useLast } from './parts';
@@ -126,12 +126,12 @@ function Names({action,title,one,description,items,send,act,busy}:{action:string
     {items?.length?<ul data-panel-list="">{items.map(row=><li key={row.id}><span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{row.name}</span>{!row.active&&<Badge>Inactive</Badge>}
       <RowMenu label={`More for ${row.name}`}><DropdownMenuItem onSelect={()=>openForm(`rename-${row.id}`)}>Rename</DropdownMenuItem><DropdownMenuItem disabled={busy} onSelect={()=>void act({action,id:row.id,name:row.name,active:!row.active})}>{row.active?'Deactivate':'Restore'}</DropdownMenuItem></RowMenu></li>)}</ul>
       :<EmptyState compact title={`No ${title.toLowerCase()} yet`}>Add the first {one} to use it on this company’s reports.</EmptyState>}
-    <FormDrawer form="new" title={`New ${one}`} description={description} action="Add" submit={data=>send({...data,action})}>
+    <FormDialog form="new" title={`New ${one}`} description={description} action="Add" submit={data=>send({...data,action})}>
       <TextField name="name" label={`New ${one}`} required maxLength={120}/>
-    </FormDrawer>
-    {item&&<FormDrawer key={item.id} form={`rename-${item.id}`} title={`Rename ${one}`} description="Reports that use it show the new name." action="Rename" submit={data=>send({...data,action,id:item.id,active:item.active})}>
+    </FormDialog>
+    {item&&<FormDialog key={item.id} form={`rename-${item.id}`} title={`Rename ${one}`} description="Reports that use it show the new name." action="Rename" submit={data=>send({...data,action,id:item.id,active:item.active})}>
       <TextField name="name" label="Name" required maxLength={120} defaultValue={item.name}/>
-    </FormDrawer>}
+    </FormDialog>}
   </Card>;
 }
 
@@ -141,9 +141,9 @@ function Thresholds({items,send,currency}:{items?:Named[];send:Send;currency:str
   return <Card><PanelHeading title="Category review thresholds" description="Expenses above the limit need a review reason."/>
     <ul data-panel-list="">{items.map(row=><li key={row.id}><span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{row.name}</span><span className="text-muted-foreground tabular-nums">{row.threshold_minor?`${row.threshold_minor} minor units`:'No limit'}</span>
       <Button type="button" size="sm" variant="outline" aria-label={`Change threshold for ${row.name}`} onClick={()=>openForm(`threshold-${row.id}`)}>Change</Button></li>)}</ul>
-    {item&&<FormDrawer key={item.id} form={`threshold-${item.id}`} title={`${item.name} threshold`} description={`An amount in ${currency} minor units. Leave it blank for no limit.`} action="Save threshold" submit={data=>send({...data,action:'categoryThreshold',id:item.id})}>
+    {item&&<FormDialog key={item.id} form={`threshold-${item.id}`} title={`${item.name} threshold`} description={`An amount in ${currency} minor units. Leave it blank for no limit.`} action="Save threshold" submit={data=>send({...data,action:'categoryThreshold',id:item.id})}>
       <TextField name="thresholdMinor" label={`${item.name} threshold (blank: no limit)`} inputMode="numeric" defaultValue={item.threshold_minor||''} pattern="[0-9]{0,15}"/>
-    </FormDrawer>}
+    </FormDialog>}
   </Card>;
 }
 
@@ -153,11 +153,11 @@ function Assignments({settings,send,act,busy}:{settings:Settings;send:Send;act:A
     {settings.assignments?.length?<ul data-panel-list="">{settings.assignments.map(row=><li key={`${row.team_id}-${row.member_id}`}><span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{person(row.member_id)}</span><span className="block text-xs text-muted-foreground">{team(row.team_id)}</span></span>{row.manager&&<Badge tone="info">Manager</Badge>}
       <Confirm trigger={<Button type="button" size="sm" variant="outline" disabled={busy}>Remove</Button>} title={`Remove ${person(row.member_id)} from ${team(row.team_id)}?`} description="They stay in the company. You can assign them again." action="Remove" onConfirm={()=>void act({action:'assignment',teamId:row.team_id,memberId:row.member_id,manager:false,remove:true})}/></li>)}</ul>
       :<EmptyState compact title="No one is in a team yet">Assign people so their manager reviews their reports.</EmptyState>}
-    <FormDrawer form="assign" title="Assign a person" description="Managing a team needs the manager or admin role." action="Save assignment" submit={data=>send({action:'assignment',...data,manager:data.manager==='on'})}>
+    <FormDialog form="assign" title="Assign a person" description="Managing a team needs the manager or admin role." action="Save assignment" submit={data=>send({action:'assignment',...data,manager:data.manager==='on'})}>
       <SelectField name="teamId" label="Team" required placeholder="Choose a team" options={settings.teams?.filter(t=>t.active).map(t=>({value:t.id,label:t.name}))??[]}/>
       <SelectField name="memberId" label="Person" required placeholder="Choose a person" options={settings.people?.filter(p=>p.active).map(p=>({value:p.id,label:`${p.name} (${roleLabel(p.role)})`}))??[]}/>
       <CheckField name="manager" label="Manages this team"/>
-    </FormDrawer>
+    </FormDialog>
   </Card>;
 }
 
@@ -168,9 +168,9 @@ function People({people,send}:{people?:Person[];send:Send}) {
       <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{row.name}</span><span className="block text-xs text-muted-foreground">{row.email}</span></span>
       {!row.active&&<Badge>Inactive</Badge>}<span className="text-muted-foreground max-sm:hidden">{roleLabel(row.role)}</span>
       <Button type="button" size="sm" variant="outline" aria-label={`Edit ${row.name}`} onClick={()=>openForm(`member-${row.id}`)}>Edit</Button></li>)}</ul>
-    {person&&<FormDrawer key={person.id} form={`member-${person.id}`} title={person.name} description={person.email} action="Update member" submit={data=>send({action:'member',id:person.id,version:person.version,role:data.role,active:data.active==='on'})}>
+    {person&&<FormDialog key={person.id} form={`member-${person.id}`} title={person.name} description={person.email} action="Update member" submit={data=>send({action:'member',id:person.id,version:person.version,role:data.role,active:data.active==='on'})}>
       <SelectField name="role" label="Role" defaultValue={person.role} options={roles}/><CheckField name="active" label="Active" defaultChecked={person.active}/>
-    </FormDrawer>}
+    </FormDialog>}
   </Card>;
 }
 
@@ -182,11 +182,11 @@ function Invitations({settings,send,act,busy}:{settings:Settings;send:Send;act:A
       <Badge tone={row.accepted_at?'success':open?'info':'neutral'}>{row.accepted_at?'Accepted':row.revoked_at?'Revoked':'Open'}</Badge>
       {open&&<Confirm trigger={<Button type="button" size="sm" variant="outline" disabled={busy}>Revoke</Button>} title="Revoke this invitation?" description={`The link sent to ${row.email} stops working.`} action="Revoke invitation" onConfirm={()=>void act({action:'revokeInvitation',id:row.id})}/>}</li>;})}</ul>
       :<EmptyState compact icon={Mail} title="No invitations yet">Invite the people who submit or review expenses.</EmptyState>}
-    <FormDrawer form="invite" title="Invite a colleague" description="A new invitation revokes older open ones for the same address." action="Queue invitation" submit={data=>send({...data,teamId:chosen(data.teamId)??'',action:'invite'})}>
+    <FormDialog form="invite" title="Invite a colleague" description="A new invitation revokes older open ones for the same address." action="Queue invitation" submit={data=>send({...data,teamId:chosen(data.teamId)??'',action:'invite'})}>
       <TextField name="email" label="Email address" type="email" required/>
       <SelectField name="role" label="Role" defaultValue="employee" options={roles}/>
       <SelectField name="teamId" label="Team (optional)" defaultValue={none} options={[{value:none,label:'No team'},...teams.map(t=>({value:t.id,label:t.name}))]}/>
-    </FormDrawer>
+    </FormDialog>
   </Card>;
 }
 

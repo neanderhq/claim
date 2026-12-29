@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Textarea } from '../components/ui/textarea';
 import type { Listing } from './claims-api';
 import { DateField } from './date-field';
-import { openForm } from './form-drawer';
+import { openForm } from './form-dialog';
 import type { Filters } from './preload';
 import { EmptyState, Field, Notice, reportStates, Segments, stateLabel, TextField } from './parts';
 import { NewReportForm, ReportTable } from './report-parts';

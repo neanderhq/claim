@@ -61,7 +61,7 @@
 }
 [data-auth-reveal] > svg { width: 16px; height: 16px; }
 [data-auth-page] [data-auth-card] button[data-auth-reveal]:is(:hover, :focus-visible) { color: var(--auth-text); }
-[data-auth-page] [data-auth-card] button[data-auth-reveal]:focus-visible { outline: 2px solid transparent; box-shadow: inset 0 -2px currentColor; }
+[data-auth-page] [data-auth-card] button[data-auth-reveal]:focus-visible { outline: 2px solid rgb(37 99 235 / 45%); outline-offset: -4px; box-shadow: none; }
 
 /* A field's helper, such as recovery, follows its input in the markup so Tab goes from
    field to field, and shows at the end of the label's line. ::after is the touch area.
@@ -88,7 +88,9 @@
   [data-auth-card] [data-action="primary"]:hover:not(:disabled) { background: #1d4ed8; }
   [data-auth-card] [data-action="secondary"]:hover:not(:disabled) { background: var(--auth-canvas); }
 }
-[data-auth-page] [data-auth-card] [data-action]:focus-visible { outline: 2px solid transparent; outline-offset: -4px; box-shadow: inset 0 -2px currentColor; }
+[data-auth-card] [data-action="primary"]:focus-visible { background: #1d4ed8; }
+[data-auth-card] [data-action="secondary"]:focus-visible { background: var(--auth-canvas); }
+[data-auth-page] [data-auth-card] [data-action]:focus-visible { outline: 2px solid rgb(37 99 235 / 45%); outline-offset: 2px; box-shadow: none; }
 [data-auth-card] [data-action]:disabled { opacity: .6; cursor: default; }
 
 /* One plain sentence above the primary action. A tint and no border. No icon, title or dismiss button. */
