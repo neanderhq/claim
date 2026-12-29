@@ -23,7 +23,11 @@
 /* Account pages have taller fields. */
 [data-auth-field] [data-slot="select-trigger"] { height: 44px; border-radius: 8px; font-size: 16px; }
 
-/* The choice under the keyboard looks like the one under the pointer. */
+/* Keyboard focus looks like hover. A button adds a soft ring; a choice in an open list or calendar needs only its background. */
 @media (forced-colors: none) {
+  :is(button, a[aria-label], [data-action], [role="button"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"]):not([data-slot="select-trigger"]):focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--field-focus) 60%, transparent) !important; }
+  [data-action="primary"]:focus-visible { background: var(--primary-hover); }
+  [data-action="secondary"]:focus-visible { background: var(--button-hover); }
+  :is(button, a[aria-label]):not([data-action], [data-slot], [aria-pressed="true"]):focus-visible { background-color: var(--secondary); }
   :is([role="option"], [role="menuitem"], [role="menuitemradio"], [data-slot="calendar"] button):focus-visible { box-shadow: none !important; background: var(--secondary); }
 }
