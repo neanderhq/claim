@@ -1,10 +1,11 @@
 'use client';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Building2, Clock, Plus, ReceiptText } from 'lucide-react';
+import { Building2, ChevronRight, Clock, Plus, ReceiptText } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { PageHeading, PanelHeading } from '../components/house/app-shell';
+import { SummaryNumbers } from '../components/house/summary-numbers';
 import { claimsApi, ClaimApiError } from './claims-api';
 import { leaveForm, openForm } from './form-dialog';
 import { keep, recall } from './kept';
@@ -61,9 +62,8 @@ function Dashboard({company,memberId,role,name}:{company:string;memberId:string;
         <PanelHeading title={<span className="flex items-center gap-2"><Clock size={16} data-widget-icon="attention" aria-hidden="true"/>Waiting for you</span>}><Button asChild variant="link"><AppLink href="/claims?queue=mine">Open all {data!.recent.waitingForMeCount}</AppLink></Button></PanelHeading>
         <ReportTable label="Waiting for you" reports={data?.queue.reports}/>
       </Card>}
-      {metrics.length>0&&<div data-panel="" data-summary=""><dl aria-label="Reports by status" data-count={metrics.length}>{metrics.map(metric=>
-        <div key={metric.label} className="relative transition-colors duration-150 focus-within:bg-secondary hover:bg-secondary"><dt>{metric.label}</dt>
-          <dd data-tone={metric.act?'warning':undefined}><AppLink href={metric.href} aria-label={`${metric.label}: ${metric.value}`} className="outline-none after:absolute after:inset-0">{metric.value.toLocaleString('en')}</AppLink></dd></div>)}</dl></div>}
+      {metrics.length>0&&<SummaryNumbers label="Reports by status" items={metrics.map(({label,value,href,act})=>({label,value,attention:act?'warning':undefined,
+        open:<button type="button" aria-label={`Open ${label.toLowerCase()}`} onClick={()=>go(href)}><ChevronRight aria-hidden="true"/></button>}))}/>}
       <Card>
         <PanelHeading title={<span className="flex items-center gap-2"><ReceiptText size={16} data-widget-icon="status" aria-hidden="true"/>Recent reports</span>}><Button asChild variant="link"><AppLink href="/claims?queue=all">Open expense reports</AppLink></Button></PanelHeading>
         <ReportTable label="Recent reports" reports={data?.recent.reports} empty={<EmptyState compact icon={ReceiptText} title="No reports yet">Start with New report, then add your expenses and receipts.</EmptyState>}/>

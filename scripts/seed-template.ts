@@ -2,12 +2,14 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { Client } from 'pg';
+import { Client,types } from 'pg';
 import { hashPassword } from 'better-auth/crypto';
 import { stableJson } from '../lib/expense-money';
 import { fixtureId,companyId,people,reports } from './template-fixtures.mjs';
 import sharp from 'sharp';
 import { PDFDocument } from 'pdf-lib';
+// The same as in the app: a DATE is a calendar value, so a saved revision never holds a time.
+types.setTypeParser(1082,value=>value);
 export async function seedTemplate(client:Client,password:string|undefined){
  await client.query("SELECT pg_advisory_xact_lock(hashtext('claim-template-v1'))");
  if((await client.query("SELECT id FROM foundation_audit WHERE company_id=$1 AND action='template.initialized' AND target='claim-template-v1'",[companyId])).rowCount)return 'already_initialized';

@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
-import { Download, Eye, FileText, RotateCw, TriangleAlert } from 'lucide-react';
+import { CircleCheck, Download, Eye, FileText, RotateCw, TriangleAlert } from 'lucide-react';
 import { Badge, type Tone } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
@@ -123,6 +123,12 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
   const index=detail.lines.findIndex(item=>item.id===expense),line=index<0?undefined:detail.lines[index];
   const {report,canEdit}=detail,adding=expense==='new';
   const receipts=detail.receipts.filter(item=>item.line_id===line?.id),exceptions=detail.exceptions.filter(item=>item.lineId===line?.id);
+  // A new expense stays open for its receipt, and says that it was added until its fields are changed.
+  const [before,setBefore]=useState(expense),[added,setAdded]=useState<string|null>(null);
+  if(before!==expense){setBefore(expense);setAdded(before==='new'?expense:null);}
+  const [shown,setShown]=useState(open);
+  if(shown!==open){setShown(open);if(open)setAdded(null);}
+  const fresh=Boolean(canEdit&&line&&added===line.id);
   const title=line?`Expense ${index+1} · ${line.merchant||'Incomplete merchant'}`:adding?'Add an expense':'Expense';
   // With room for it, the receipt is beside the expense. Otherwise it opens in its own place in the list.
   const wide=useSyncExternalStore(onRoom,()=>matchMedia(roomy).matches,()=>false),[viewed,setViewed]=useState<string|null>(null);
@@ -134,7 +140,8 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
     <div className={beside?'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,520px)] border-t border-(--edge)':'flex min-h-0 flex-1 flex-col'}>
     {beside&&<ReceiptView key={beside.id} receipt={beside} company={company} className="border-r border-(--edge) p-4"/>}
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
-      {canEdit?<div className="px-6 pt-3 pb-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
+      {fresh&&<p role="status" data-content-enter="" className="mx-6 mt-3 mb-1 flex items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm"><CircleCheck aria-hidden="true" data-widget-icon="complete" className="size-4 shrink-0"/>{receipts.length?'Expense and receipt added.':'Expense added. Add a receipt or close.'}</p>}
+      {canEdit?<div className="px-6 pt-3 pb-5" onChange={()=>setAdded(null)}><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
         :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-3 pb-5 text-sm">{[
           ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_currency} ${grouped(line.original_amount)}`:'—'],['Business purpose',line.purpose||'—'],
           ['Category',name(listing.categories,line.category_id)],['Cost center',name(listing.costCenters,line.cost_center_id)],['Billable',line.billable?'Yes':'No'],['Notes',line.notes||'—'],
@@ -154,8 +161,8 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
     <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">
       {canEdit&&line&&<Confirm trigger={<Button type="button" variant="ghost" className="-ml-3 text-destructive" disabled={busy}>Remove expense</Button>} title="Remove this expense?" description="It leaves the report together with its receipts." action="Remove expense" onConfirm={()=>void save({action:'remove_line',lineId:line.id},close)}/>}
       <span className="flex-1"/>
-      <DialogClose asChild><Button type="button" variant="outline" className={canEdit&&line?'max-sm:hidden':undefined}>{canEdit?'Cancel':'Close'}</Button></DialogClose>
-      {canEdit&&<Button type="submit" form={formId} disabled={busy}>{line?'Save expense':'Add expense'}</Button>}
+      {fresh?<DialogClose asChild><Button type="button">Done</Button></DialogClose>:<><DialogClose asChild><Button type="button" variant="outline" className={canEdit&&line?'max-sm:hidden':undefined}>{canEdit?'Cancel':'Close'}</Button></DialogClose>
+      {canEdit&&<Button type="submit" form={formId} disabled={busy}>{line?'Save expense':'Add expense'}</Button>}</>}
     </footer>
   </DialogContent></Dialog>;
 }

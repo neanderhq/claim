@@ -133,9 +133,9 @@ function Expenses({detail,listing,open}:{detail:Detail;listing:Listing;open:(id:
 function History({detail}:{detail:Detail}) {
   const decided=detail.approvals.filter(approval=>approval.decision!=='pending');
   if(!decided.length)return null;
-  return <Card><PanelHeading title="Review history"/><ul data-panel-list="">{decided.map(approval=>{const own=approval.approver_id===detail.report.owner_id;return <li key={approval.id} className="flex-wrap">
+  return <Card><PanelHeading title="Review history"/><ul data-panel-list="">{decided.map(approval=>{const own=approval.decision==='approved'&&approval.approver_id===detail.report.owner_id,told=/^Approved by the owner/.test(approval.reason??'');return <li key={approval.id} className="flex-wrap">
     <span className="min-w-0 flex-1"><Person id={approval.approver_id} name={approval.approver_name} note={<>{stateLabel(approval.stage)}{approval.decided_at&&<> · <When at={approval.decided_at}/></>}</>}/></span>
-    <Badge tone={own&&approval.decision==='approved'?'warning':stateTone(approval.decision)}>{own&&approval.decision==='approved'?'Approved by the owner':stateLabel(approval.decision)}</Badge>
+    <Badge tone={own?'warning':stateTone(approval.decision)}>{own&&!told?'Approved by the owner':stateLabel(approval.decision)}</Badge>
     {approval.reason&&<p className="w-full text-muted-foreground [overflow-wrap:anywhere]">{approval.reason}</p>}</li>;})}</ul></Card>;
 }
 

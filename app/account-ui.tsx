@@ -72,11 +72,10 @@ function Password() {
     catch(error){const text=(error as Error).message;setMessage(/^The email or password is wrong/.test(text)?'The current password is wrong. Check it and try again.':text);}finally{setBusy(false);}
   }
   return <SettingsPart title="Password" description="A new password signs out your other devices."><Notice message={message} className="mb-4"/>
-    <form method="post" onSubmit={event=>void change(event)}><SettingRows>
-      <SettingRow id="current-password-row" label="Current password"><SecretInput id="current-password" name="currentPassword" what="current password" aria-labelledby="current-password-row-label" className="md:w-72" required autoComplete="current-password"/></SettingRow>
-      <SettingRow id="new-password-row" label="New password" help="At least 12 characters."><SecretInput id="new-password" name="newPassword" what="new password" aria-labelledby="new-password-row-label" aria-describedby="new-password-row-help" className="md:w-72" required minLength={12} maxLength={128} autoComplete="new-password"/></SettingRow>
-      <div className="flex justify-end border-t border-(--edge) px-6 py-4 max-md:px-4"><Button type="submit" disabled={busy} aria-busy={busy}><PendingLabel busy={busy} label="Change password" pending="Changing…"/></Button></div>
-    </SettingRows></form></SettingsPart>;
+    <SettingRows onSubmit={event=>void change(event)} foot={<Button type="submit" disabled={busy} aria-busy={busy}><PendingLabel busy={busy} label="Change password" pending="Changing…"/></Button>}>
+      <SettingRow id="current-password" control="field" label="Current password"><SecretInput id="current-password" name="currentPassword" what="current password" required autoComplete="current-password"/></SettingRow>
+      <SettingRow id="new-password" control="field" label="New password" help="At least 12 characters."><SecretInput id="new-password" name="newPassword" what="new password" aria-describedby="new-password-help" required minLength={12} maxLength={128} autoComplete="new-password"/></SettingRow>
+    </SettingRows></SettingsPart>;
 }
 
 function Devices() {

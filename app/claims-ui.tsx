@@ -176,7 +176,8 @@ function Reports(){
     leaveForm();
     go(`/claims?id=${encodeURIComponent(result.id)}`);
    }else{
-    setMessage('Saved.');
+    // The window of a new expense says so itself, and stays open for its receipt.
+    if(body.action!=='line'||body.lineId)setMessage('Saved.');
     if(body.action==='comment'&&commentsBefore!==null)setCommentPage({context:reportContext,before:null});
     else await refresh();
    }

@@ -14,7 +14,7 @@
   --destructive: #dc2626; --destructive-foreground: #ffffff;
   --border: #e5e5e5; --input: #ebebeb; --field-focus: #c4c4c4; --ring: #a3a3a3;
   --sidebar: #fafafa; --sidebar-foreground: #171717; --sidebar-border: #e5e5e5; --sidebar-ring: #a3a3a3;
-  --nav-active: #eff6ff;
+  --nav-active: #eff6ff; --segment-active: #ffffff;
   /* Shell and card edges are lighter than field edges. */
   --edge: color-mix(in srgb, var(--border) 55%, var(--card));
   --font-body: "Inter", ui-sans-serif, system-ui, sans-serif;
@@ -32,7 +32,7 @@
   --destructive: #f87171; --destructive-foreground: #171717;
   --border: #303030; --input: #333333; --field-focus: #575757; --ring: #737373;
   --sidebar: #171717; --sidebar-foreground: #fafafa; --sidebar-border: #303030; --sidebar-ring: #737373;
-  --nav-active: #172554;
+  --nav-active: #172554; --segment-active: #4a4a4a;
 }
 html { color-scheme: light; }
 html.dark { color-scheme: dark; }
@@ -290,11 +290,21 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 [data-action="primary"]:active:where(:not(:disabled, [aria-disabled="true"], [aria-busy="true"])) { background: var(--primary-active); }
 [data-action="secondary"]:active:where(:not(:disabled, [aria-disabled="true"])) { background: var(--button-active); }
 
+/* The selected tab is the lightest thing in its track. In dark a shadow shows nothing and the page background is darker
+   than the track, so it has a color of its own. The highlight that slides between the tabs has the same one.
+   The other labels are a little darker than muted text, because they stand on the track and not on the page. */
+[data-slot="tabs-list"]:not([data-variant="line"]) > [data-slot="tabs-trigger"]:not([data-state="active"], :hover) { color: color-mix(in srgb, var(--muted-foreground) 88%, var(--foreground)); }
+[data-slot="tabs-list"]:not([data-variant="line"]) > :is([data-slot="tabs-trigger"][data-state="active"], [data-slide-mark]) { border-color: transparent; background: var(--segment-active); color: var(--foreground); }
+
 /* Checked controls and filled progress share the button's flat blue. */
 :is([data-slot="checkbox"], [data-slot="radio-group-item"], [data-slot="switch"])[data-state="checked"],
 [data-slot="checkbox"][data-state="indeterminate"], [data-slot="toggle"][data-state="on"], [data-progress-fill="neutral"] {
   background-color: var(--primary); background-image: none; border-color: var(--primary);
 }
+/* Round at both ends, and still round at one percent. */
+[data-progress-track] { overflow: hidden; border-radius: 999px; }
+[data-progress-track] > [data-progress-fill] { min-width: 8px; border-radius: 999px; }
+[data-progress-track] > [data-progress-fill]:is([style*="width: 0%"], [style*="width:0%"]) { min-width: 0; }
 [data-slot="radio-group-indicator"] svg { fill: var(--primary-foreground); color: var(--primary-foreground); }
 input:is([type="checkbox"], [type="radio"]) { accent-color: var(--primary); }
 
@@ -330,6 +340,10 @@ body [data-slot="select-trigger"]:focus-visible:not([aria-invalid="true"]) { bor
 [data-panel-value] > strong { display: block; font-size: 24px; line-height: 28px; font-weight: 600; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
 [data-panel-value] > span { display: block; font-size: 12px; line-height: 16px; color: var(--muted-foreground); }
 /* A few records in a card: one box with a line between rows, never a box for each. */
+/* Panels side by side: one height. [data-panel-rows] in the shorter one spreads its rows over it. */
+[data-panels] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 24px; }
+[data-panels] > [data-panel] { display: flex; flex-direction: column; min-width: 0; }
+[data-panels] > [data-panel] > [data-panel-rows] { display: flex; flex: 1; flex-direction: column; justify-content: space-between; padding-bottom: 12px; }
 [data-panel-list] { margin: 0; padding: 0; list-style: none; }
 [data-panel-list] > * { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 10px 24px; border-top: 1px solid var(--edge); font-size: 14px; line-height: 20px; }
 /* One label with its control and button, on one line. */
@@ -391,9 +405,40 @@ body [data-inline-field] > textarea, body [data-inline-field] > textarea:focus {
   [data-setting-row] { padding: 16px; }
   [data-setting-row=""] { grid-template: auto / minmax(0, 1fr); row-gap: 8px; }
   [data-setting-row=""] > [data-setting-value] { font-size: 16px; line-height: 24px; text-align: start; }
+  [data-setting-row=""] > [data-setting-value] > button { font-size: 14px; }
   [data-inline-text] { --buttons: 92px; gap: 0; justify-content: flex-start; }
   [data-inline-text] > button { width: 44px; height: 44px; margin-block: -10px; }
   [data-inline-text] > button + button { margin-inline: 0; }
+}
+
+/* Fields and the button of a panel that is saved together. */
+[data-setting-value] > :is([data-slot="input"], [data-slot="select-trigger"], [data-secret]) { width: 360px; max-width: 100%; }
+[data-setting-value] > [data-slot="input"][type="number"] { width: 120px; }
+[data-setting-row="wide"] > [data-setting-value] > :is([data-slot="input"], [data-slot="textarea"]) { width: 100%; }
+[data-setting-foot] { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px 8px; padding: 16px 24px; border-top: 1px solid var(--edge); font-size: 14px; line-height: 20px; }
+/* What was saved or went wrong, or a consent, stands at the left of the button. */
+[data-setting-foot] > :is(p, label) { flex: 1 1 320px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+[data-setting-rows] + [data-setting-rows]:not([data-panel]) { border-top: 1px solid var(--edge); }
+@media (max-width: 767px) {
+  [data-setting-value] > :is([data-slot="input"]:not([type="number"]), [data-slot="select-trigger"], [data-secret]) { width: 100%; }
+  [data-setting-foot] { padding: 16px; }
+  [data-setting-foot] > :is(p, label) { flex-basis: 100%; }
+  [data-setting-foot] > button { flex: 1; }
+}
+
+/* A form with its preview: [data-with-preview] > form + [data-preview]. The tint separates the two, so no line. Give the pair the height
+   between header and footer, in a flex column with flex: 1. Each side scrolls on its own. A [data-hint] stands in the middle while it is empty. */
+[data-with-preview] { display: grid; flex: 1; grid-template: minmax(0, 1fr) / repeat(2, minmax(0, 1fr)); gap: 24px; min-height: 0; }
+[data-with-preview] > * { min-width: 0; min-height: 0; overflow: auto; }
+/* Room for the focus ring of a field, which scrolling would cut off. */
+[data-with-preview] > :first-child { margin: -4px; padding: 4px; }
+[data-preview] { padding: 24px; border-radius: 12px; background: var(--muted); overflow-wrap: anywhere; }
+[data-preview]:has(> [data-hint]) { display: grid; place-items: center; }
+[data-preview] > [data-hint] { max-width: 40ch; margin: 0; color: var(--muted-foreground); font-size: 14px; line-height: 20px; text-align: center; text-wrap: balance; }
+@media (max-width: 767px) {
+  [data-with-preview] { flex: none; grid-template: auto / minmax(0, 1fr); gap: 16px; }
+  [data-with-preview] > * { overflow: visible; }
+  [data-preview] { padding: 16px; }
 }
 
 /* Numbers in equal columns. Each cell draws its upper and left line, and the outer ones fall outside the panel. summary-numbers.tsx */
@@ -418,6 +463,14 @@ body [data-inline-field] > textarea, body [data-inline-field] > textarea:focus {
   [data-summary] > dl[data-count="5"] > :last-child { grid-column: auto; }
 }
 @container (min-width: 832px) { [data-summary] > dl[data-count="6"] { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+/* The whole column opens what is behind its number. */
+[data-summary] dl > div:has(dd > button) { position: relative; transition: background-color 200ms; }
+[data-summary] dl > div:has(dd > button:hover) { background: color-mix(in srgb, var(--muted) 50%, var(--card)); }
+[data-summary] dd > button { float: right; display: grid; place-items: center; width: 28px; height: 28px; margin-inline-end: -8px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--muted-foreground); cursor: pointer; }
+[data-summary] dd > button::after { content: ""; position: absolute; inset: 0; }
+[data-summary] dd > button:focus-visible { outline: 0; }
+[data-summary] dd > button:focus-visible::after { outline: 2px solid var(--focus-soft, rgb(37 99 235 / 45%)); outline-offset: -3px; }
+[data-summary] dd > button > svg { width: 16px; height: 16px; }
 
 /* A dropdown that takes several values. multi-select.tsx */
 [data-multi-select] { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--input); background: var(--card); color: var(--foreground); font-size: 14px; line-height: 20px; white-space: nowrap; cursor: pointer; }

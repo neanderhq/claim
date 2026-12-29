@@ -1,9 +1,10 @@
 "use client"
 
+import type { ReactNode } from "react"
 import { Check, ChevronDown } from "lucide-react"
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../ui/dropdown-menu"
 
-type Option = { value: string; label: string }
+type Option = { value: string; label: string; /** How it looks: a badge, a person, a colored label. */ show?: ReactNode }
 
 // A short list to tick several of, for filters. It stays open while people tick. Nothing chosen means all.
 export function MultiSelect({ name, label, all, many, options, value, onChange, className = "" }: {
@@ -28,7 +29,7 @@ export function MultiSelect({ name, label, all, many, options, value, onChange, 
       <DropdownMenu modal={false}>
         <DropdownMenuTrigger asChild>
           <button type="button" data-slot="select-trigger" data-multi-select="" aria-label={`${label}: ${shown}`} className={className}>
-            <span>{shown}</span><ChevronDown aria-hidden="true" />
+            <span>{chosen.length === 1 ? chosen[0].show ?? shown : shown}</span><ChevronDown aria-hidden="true" />
           </button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" aria-label={label} data-multi-list="">
@@ -36,7 +37,7 @@ export function MultiSelect({ name, label, all, many, options, value, onChange, 
             const on = value.includes(option.value)
             return (
               <DropdownMenuCheckboxItem key={option.value} checked={on} onSelect={event => event.preventDefault()} onCheckedChange={next => change(option.value, next)}>
-                <span data-multi-box="" aria-hidden="true">{on && <Check />}</span>{option.label}
+                <span data-multi-box="" aria-hidden="true">{on && <Check />}</span>{option.show ?? option.label}
               </DropdownMenuCheckboxItem>
             )
           })}
