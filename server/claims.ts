@@ -179,7 +179,7 @@ async function commentPage(c:PoolClient,a:Actor,report:Row,before:string|null){
 }
 async function details(c:PoolClient,a:Actor,report:Row,before:string|null){
   const {lines,receipts,...review}=await reportReview(c,a,report,true);
-  const approvals=(await c.query('SELECT ap.*,m.user_id,m.active,u.name AS approver_name FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id JOIN auth_user u ON u.id=m.user_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage',[a.company_id,report.id,report.revision])).rows;
+  const approvals=(await c.query('SELECT ap.*,m.user_id,m.active,u.name AS approver_name FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id JOIN auth_user u ON u.id=m.user_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage DESC',[a.company_id,report.id,report.revision])).rows;
   const thread=await commentPage(c,a,report,before);
   const can=await reviewRights(c,a,report),reviewing=['admin','manager','finance'].includes(a.role),isOwner=report.owner_id===a.id;
   const pending=approvals.find(x=>x.decision==='pending'),waiting=['submitted','manager_review','finance_review'].includes(String(report.state))&&Boolean(pending);

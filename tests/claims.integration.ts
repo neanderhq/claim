@@ -1548,6 +1548,7 @@ test('comment notices coalesce, expire and stay within each company budget', asy
    FROM comments RETURNING id
  `,[tenant,people.noticeOwner.id,people.noticeAdmin.id,to,seal({to,subject,text}),managedRequest])).rows;
  const otherLegacy=await create('foreign');
+ await ask(otherLegacy);
  await comment(otherLegacy,'Other company notice during the upgrade','foreignAdmin');
  const {rows:[otherLegacyNotice]}=await notices(second,otherLegacy);
  assert.ok(otherLegacyNotice);
