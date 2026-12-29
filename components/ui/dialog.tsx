@@ -9,14 +9,32 @@ const Dialog = DialogPrimitive.Root
 const DialogTrigger = DialogPrimitive.Trigger
 const DialogClose = DialogPrimitive.Close
 
+/** A closed window gives the keyboard back to what opened it. After a menu that is the button of the menu, because the chosen entry is gone. */
+function useOpenerFocus() {
+  const opener = React.useRef<HTMLElement | null>(null)
+  return {
+    onOpenAutoFocus() {
+      const from = document.activeElement
+      const name = from?.closest('[role="menu"]')?.getAttribute("aria-labelledby")
+      opener.current = name ? document.getElementById(name) : from instanceof HTMLElement && from !== document.body ? from : null
+    },
+    onCloseAutoFocus(event: Event) {
+      if (!opener.current?.isConnected) return
+      event.preventDefault()
+      opener.current.focus()
+    },
+  }
+}
+
 /** A window in the middle, or with `drawer` the shared panel at the right. motion.css moves both. */
 function DialogContent({ className, children, drawer = false, ...props }: React.ComponentProps<typeof DialogPrimitive.Content> & { drawer?: boolean }) {
+  const focus = useOpenerFocus()
   return (
     <DialogPrimitive.Portal>
       <DialogPrimitive.Overlay data-slot="dialog-overlay" data-motion="overlay" className="fixed inset-0 z-50 bg-black/50" />
       <DialogPrimitive.Content data-slot="dialog-content" data-drawer={drawer ? "" : undefined} data-motion={drawer ? "drawer" : "dialog"}
         className={cn("fixed z-50 border bg-card text-card-foreground shadow-lg outline-none",
-          !drawer && "inset-0 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-full max-w-[min(32rem,calc(100%-2rem))] gap-5 overflow-y-auto p-6", className)} {...props}>
+          !drawer && "inset-0 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-full max-w-[min(32rem,calc(100%-2rem))] gap-5 overflow-y-auto p-6", className)} {...focus} {...props}>
         {children}
         <DialogPrimitive.Close data-slot="dialog-close" aria-label="Close"
           className="absolute top-4 right-4 grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors before:absolute before:-inset-1.5 hover:bg-secondary hover:text-foreground">
@@ -43,4 +61,4 @@ function DialogDescription({ className, ...props }: React.ComponentProps<typeof 
   return <DialogPrimitive.Description data-slot="dialog-description" className={cn("text-sm text-muted-foreground", className)} {...props} />
 }
 
-export { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger }
+export { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, useOpenerFocus }

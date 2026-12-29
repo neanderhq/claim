@@ -79,9 +79,10 @@ export function SettingsScreen() {
     try {
       const result=await api('/api/settings',body,selected);
       const reclaimed=result.reclaimed as {receipts:number}|undefined;
-      setNotice(reclaimed?(reclaimed.receipts===1?'Removed one unused receipt.':`Removed ${reclaimed.receipts} unused receipts.`):'Saved.');
+      // First the new record, so that a next change starts from it.
       await refresh();
       if(body.action==='policy')await loadWorkspace();
+      setNotice(reclaimed?(reclaimed.receipts===1?'Removed one unused receipt.':`Removed ${reclaimed.receipts} unused receipts.`):'Saved.');
       return '';
     } catch(error) {return (error as Error).message;}
     finally{setBusy(false);}

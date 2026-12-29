@@ -4,6 +4,7 @@ import { CircleCheck, Inbox, MoreHorizontal, X, type LucideIcon } from 'lucide-r
 import { AlertDialog } from 'radix-ui';
 import { Button } from '../components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
+import { useOpenerFocus } from '../components/ui/dialog';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import type { Tone } from '../components/ui/badge';
@@ -109,11 +110,12 @@ export function EmptyState({icon:Icon=Inbox,title,children,action,compact=false}
 
 /** Asks before something that cannot be taken back. Cancel has the focus. */
 export function Confirm({trigger,open,onOpenChange,title,description,action,cancel='Cancel',onConfirm}:{trigger?:ReactNode;open?:boolean;onOpenChange?:(open:boolean)=>void;title:string;description:string;action:string;cancel?:string;onConfirm:()=>void}) {
+  const focus=useOpenerFocus();
   return <AlertDialog.Root open={open} onOpenChange={onOpenChange}>
     {trigger&&<AlertDialog.Trigger asChild>{trigger}</AlertDialog.Trigger>}
     <AlertDialog.Portal>
       <AlertDialog.Overlay data-motion="overlay" className="fixed inset-0 z-50 bg-black/50"/>
-      <AlertDialog.Content data-slot="alert-dialog-content" data-motion="dialog" className="fixed inset-0 z-50 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-full max-w-[min(28rem,calc(100%-2rem))] gap-5 overflow-y-auto border bg-card p-6 text-card-foreground shadow-lg outline-none">
+      <AlertDialog.Content {...focus} data-slot="alert-dialog-content" data-motion="dialog" className="fixed inset-0 z-50 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-full max-w-[min(28rem,calc(100%-2rem))] gap-5 overflow-y-auto border bg-card p-6 text-card-foreground shadow-lg outline-none">
         <div className="grid gap-1.5"><AlertDialog.Title className="text-lg leading-7 font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</AlertDialog.Title>
           <AlertDialog.Description className="text-sm text-muted-foreground">{description}</AlertDialog.Description></div>
         <div className="flex flex-wrap justify-end gap-2">
