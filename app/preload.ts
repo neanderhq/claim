@@ -30,7 +30,7 @@ export const readReport=(company:string,member:string,id:string):Promise<Detail>
 export const readList=(company:string,member:string,query:string):Promise<Listing>=>claimsApi(company,member,'?'+query);
 export const keys={
   home:(member:string)=>`${member}:home`,list:(member:string,query:string)=>`${member}:list:${query}`,
-  report:(member:string,id:string)=>`${member}:report:${id}`,settings:(member:string)=>`${member}:settings`,sessions:'sessions',
+  report:(member:string,id:string)=>`${member}:report:${id}`,settings:(member:string)=>`${member}:settings`,exports:(member:string)=>`${member}:exports`,sessions:'sessions',
 };
 
 let scope:{company:string;member:string;role:string}|null=null;
@@ -45,5 +45,6 @@ export function warmPage(href:string) {
     const query=listQuery(startFilters(url.searchParams,role));
     void warm(keys.list(member,query),()=>readList(company,member,query));
   } else if(url.pathname==='/settings')void warm(keys.settings(member),()=>api('/api/settings',undefined,company));
+  else if(url.pathname==='/exports')void warm(keys.exports(member),()=>api('/api/export',undefined,company));
   else if(url.pathname==='/account')void warm(keys.sessions,()=>api('/api/auth/list-sessions'));
 }

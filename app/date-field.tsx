@@ -13,13 +13,13 @@ export function setField(input:HTMLInputElement,value:string) {
 }
 function today() {const now=new Date();return new Date(Date.UTC(now.getFullYear(),now.getMonth(),now.getDate()));}
 
-/** An optional calendar day, as YYYY-MM-DD. With `name` it is sent with its form. */
-export function DateField({label,hint,name,value,defaultValue='',min,max,onChange}:{label:string;hint?:string;name?:string;value?:string;defaultValue?:string;min?:string;max?:string;onChange?:(day:string)=>void}) {
+/** An optional calendar day, as YYYY-MM-DD. With `name` it is sent with its form. `bare` keeps its label for screen readers. */
+export function DateField({label,hint,name,bare=false,value,defaultValue='',min,max,onChange}:{label:string;hint?:string;name?:string;bare?:boolean;value?:string;defaultValue?:string;min?:string;max?:string;onChange?:(day:string)=>void}) {
   const id=useId(),input=useRef<HTMLInputElement>(null);
   const [own,setOwn]=useState(defaultValue),[open,setOpen]=useState(false);
   const day=value??own,selected=day?new Date(day+'T00:00:00Z'):undefined;
   function pick(next:string) {if(input.current)setField(input.current,next);setOpen(false);}
-  return <div className="grid min-w-0 gap-2"><span id={id} className="text-sm font-medium">{label}</span>
+  return <div className={bare?'min-w-0':'grid min-w-0 gap-2'}><span id={id} className={bare?'sr-only':'text-sm font-medium'}>{label}</span>
     <input ref={input} type="text" name={name} value={day} onChange={event=>{setOwn(event.target.value);onChange?.(event.target.value);}} tabIndex={-1} aria-hidden="true" data-date-value="" className="hidden"/>
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild><button type="button" data-slot="select-trigger" data-date-field={name??''} aria-labelledby={`${id} ${id}-day`}

@@ -7,6 +7,7 @@ import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import type { Tone } from '../components/ui/badge';
 import { SlideMark } from '../components/house/motion';
+import { amountMinor, decimalAmount, exponent } from '../lib/expense-money';
 import { cn } from '../lib/utils';
 
 const day=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
@@ -45,6 +46,12 @@ export function Field({label,hint,className,children}:{label:string;hint?:string
 }
 export function TextField({label,hint,className,...props}:ComponentProps<typeof Input>&{label:string;hint?:string}) {
   return <Field label={label} hint={hint} className={className}><Input {...props}/></Field>;
+}
+
+/** What a person types as money, such as 25.00 or 25,00, in the smallest unit of its currency. It throws what is wrong. */
+export const typedMinor=(value:unknown,currency:string)=>amountMinor(String(value).trim().replace(',','.'),currency).toString();
+export function MoneyField({minor,currency,label,...props}:Omit<ComponentProps<typeof TextField>,'defaultValue'>&{minor:string|null;currency:string}) {
+  return <TextField label={`${label} (${currency})`} inputMode="decimal" maxLength={20} placeholder={decimalAmount(10n**BigInt(exponent(currency))*25n,currency)} defaultValue={minor===null?'':decimalAmount(minor,currency)} {...props}/>;
 }
 
 export type Choice={value:string;label:string};

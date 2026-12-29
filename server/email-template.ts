@@ -12,6 +12,8 @@ const copy: Record<string, { heading: string; action: string }> = {
   finance_review: { heading: 'A Neander Expense Management report is ready for finance review', action: 'Open report' },
   changes_requested: { heading: 'Changes were requested on your Neander Expense Management report', action: 'Open report' },
   approved: { heading: 'Your Neander Expense Management report was approved', action: 'Open report' },
+  reason_needed: { heading: 'A Neander Expense Management report needs your reason', action: 'Open report' },
+  reason_given: { heading: 'Your Neander Expense Management report can be sent', action: 'Open report' },
   comment: { heading: 'There is a new comment on a Neander Expense Management report', action: 'Open report' },
   reminder: { heading: 'A Neander Expense Management report has a due date', action: 'Open report' },
   report_update: { heading: 'There is an update to a Neander Expense Management report', action: 'Open report' }

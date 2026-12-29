@@ -3,11 +3,12 @@ export type Named={id:string;name:string};
 export type Line={id:string;merchant:string;expense_date:string|null;category_id:string|null;purpose:string;billable:boolean;cost_center_id:string|null;notes:string;original_amount:string|null;original_minor:string|null;original_currency:string;company_minor:string|null;company_currency:string;rate:string|null;rate_date:string|null;rounding:string;entered_by:string};
 export type Candidate={value:string|null;confidence:number;state:string;source:string};
 export type Receipt={id:string;line_id:string;filename:string;mime:string;sha256:string;size:number;status:string;attempts:number;last_error:string|null;result:Record<string,Candidate>|null};
-export type Exception={lineId:string;type:string;severity:string;message:string;evidence:string;overridable:boolean;decision?:{reason:string}};
+export type Exception={lineId:string;type:string;severity:string;message:string;evidence:string;overridable:boolean;decision?:{reason:string;actor_name?:string|null}};
 export type Comment={id:string;author:string;author_id:string;body:string|null;removed_at:string|null;created_at:string;canManage:boolean;edited:boolean};
-export type Approval={id:string;approver_id:string;stage:string;decision:string;active:boolean;reason?:string|null};
-export type FinanceExport={id:string;version:number;totalMinor?:string;currency?:string};
-export type Detail={financeExports?:FinanceExport[];report:Report;lines:Line[];receipts:Receipt[];comments:Comment[];olderCommentsBefore:string|null;approvals:Approval[];exceptions:Exception[];totalMinor:string;totalIncomplete:boolean;isOwner:boolean;canEdit:boolean;canOverride:boolean;canDecide:boolean;canStartReview:boolean;canExport:boolean;canCorrect:boolean;canArchive:boolean;canRestore:boolean};
+export type Approval={id:string;approver_id:string;stage:string;decision:string;active:boolean;reason?:string|null;approver_name:string;decided_at?:string|null};
+export type Reviewer={id:string;name:string;role:string};
+export type FinanceExport={id:string;version:number};
+export type Detail={financeExports?:FinanceExport[];report:Report;lines:Line[];receipts:Receipt[];comments:Comment[];olderCommentsBefore:string|null;approvals:Approval[];exceptions:Exception[];totalMinor:string;totalIncomplete:boolean;isOwner:boolean;canEdit:boolean;canDelete:boolean;canOverride:boolean;reasonAsked:boolean;canAskReason:boolean;canReassign:boolean;reviewers:Reviewer[];canDecide:boolean;canStartReview:boolean;canExport:boolean;canCorrect:boolean;canArchive:boolean;canRestore:boolean};
 export type Listing={reports:Report[];categories:Named[];costCenters:Named[];company:{currency:string;name:string};count:number;pages:number;waitingForMeCount:number;statusTotals:{state:string;currency:string;count:number;total_minor:string;incomplete:boolean}[]};
 export type Save=(body:Record<string,unknown>,onSaved?:()=>void)=>Promise<boolean>;
 

@@ -15,8 +15,8 @@ import { EmptyState, Field, Notice, reportStates, Segments, stateLabel } from '.
 import { FileField } from './file-field';
 import { NewReportForm, ReportTable } from './report-parts';
 
-export function ReportsList({company,listing,facts,updating,filters,change,page,setPage,busy,create,onImported}:{
-  company:string;listing:Listing|null;facts:Listing|null;updating:boolean;filters:Filters;change:(next:Partial<Filters>)=>void;page:number;setPage:(page:number)=>void;
+export function ReportsList({company,people,listing,facts,updating,filters,change,page,setPage,busy,create,onImported}:{
+  company:string;people:boolean;listing:Listing|null;facts:Listing|null;updating:boolean;filters:Filters;change:(next:Partial<Filters>)=>void;page:number;setPage:(page:number)=>void;
   busy:boolean;create:(title:string)=>Promise<string>;onImported:()=>Promise<void>;
 }) {
   const [importing,setImporting]=useState(false),[text,setText]=useState(filters.q);
@@ -32,7 +32,7 @@ export function ReportsList({company,listing,facts,updating,filters,change,page,
   const newReport=<Button type="button" onClick={()=>openForm('report')}><Plus aria-hidden="true"/>New report</Button>;
   let empty:ReactNode;
   if(filtered)empty=<EmptyState icon={SearchX} title="No matching reports" action={<Button type="button" variant="outline" onClick={clear}>Clear filters</Button>}>Try another word or fewer filters.</EmptyState>;
-  else if(filters.mine)empty=<EmptyState icon={Inbox} title="Nothing is waiting for you" action={<Button type="button" variant="outline" onClick={()=>change({mine:false})}>Show all reports</Button>}>Reports that need your decision show up here.</EmptyState>;
+  else if(filters.mine)empty=<EmptyState icon={Inbox} title="Nothing is waiting for you" action={<Button type="button" variant="outline" onClick={()=>change({mine:false})}>Show all reports</Button>}>Reports that need your decision or your reason show up here.</EmptyState>;
   else empty=<EmptyState icon={ReceiptText} title="No reports yet" action={newReport}>Create a report, then add your expenses and receipts.</EmptyState>;
   return <>
     <h1 className="sr-only">Expense reports</h1>
@@ -55,7 +55,7 @@ export function ReportsList({company,listing,facts,updating,filters,change,page,
         </div></PopoverContent></Popover>
       <div className="ml-auto flex gap-2 max-sm:w-full max-sm:[&>button]:flex-1"><Button type="button" variant="outline" onClick={()=>setImporting(true)}><Upload aria-hidden="true"/>Import</Button>{newReport}</div>
     </div>
-    <div data-table-frame="" className="overflow-clip"><ReportTable label="Expense reports" reports={listing?.reports} updating={updating} empty={empty}/></div>
+    <div data-table-frame="" className="overflow-clip"><ReportTable label="Expense reports" people={people} reports={listing?.reports} updating={updating} empty={empty}/></div>
     <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
       <p role="status">{listing?`${listing.count} matching report${listing.count===1?'':'s'}`:' '}</p>
       {listing&&listing.pages>1&&<div className="flex items-center gap-2"><Button type="button" variant="outline" disabled={page===0} onClick={()=>setPage(page-1)}>Previous</Button><span className="px-1 tabular-nums">Page {page+1} of {listing.pages}</span><Button type="button" variant="outline" disabled={page+1>=listing.pages} onClick={()=>setPage(page+1)}>Next</Button></div>}

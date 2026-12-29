@@ -1,12 +1,13 @@
 'use client';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FileX } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { PageEnter, PageSkeleton, Shimmer } from '../components/house/motion';
-import { claimsApi as api, ClaimApiError, isConnectionError, requestFeedback, type Detail, type FinanceExport, type Listing, type Receipt, type Save } from './claims-api';
+import { claimsApi as api, ClaimApiError, isConnectionError, requestFeedback, type Detail, type Listing, type Receipt, type Save } from './claims-api';
 import { ExpenseDrawer } from './expense-drawer';
+import { downloadExport, saveFile } from './export-files';
 import { NoCompany } from './home';
 import { EmptyState, Notice, Toast, useLast } from './parts';
 import { ReportDetail } from './report-detail';
@@ -18,7 +19,7 @@ import { keys, listQuery, readList, readReport, startFilters, warmPage, type Fil
 import { ReportsList } from './reports-list';
 import { useWorkspace } from './workspace';
 
-const goodNews=(text:string)=>text==='Saved.'||text.startsWith('Receipt saved.');
+const goodNews=(text:string)=>text==='Saved.'||/^(Receipt saved|Draft deleted|Your reason is saved)\./.test(text)||/exports? created\.$/i.test(text);
 
 export function ClaimsScreen() {
   const {selected}=useWorkspace();
@@ -46,7 +47,7 @@ function Reports(){
  const memberId=membership?.id,role=membership?.role;
  const [listResult,setListing]=useState<Rows|null>(null),[detail,setDetail]=useState<{context:object;commentsBefore:string|null;data:Detail}|null>(null),[actionFeedback,setActionFeedback]=useState<{key:string;text:string}>(),[busy,setBusy]=useState(false),[page,setPage]=useState(0);
  const [filters,setFilters]=useState<Filters>(()=>startFilters(new URLSearchParams(searchParams),role));
- const sequence=useRef(0),latestLines=useRef<string[]>([]),lastProblem=useRef(''),[createdExports,setCreatedExports]=useState<{companyId:string;batches:FinanceExport[]}>();
+ const sequence=useRef(0),latestLines=useRef<string[]>([]),lastProblem=useRef('');
  const query=useMemo(()=>listQuery(filters,page),[page,filters]),view=[filters.mine,filters.status,filters.category].join();
  const reportKey=`${company}:${memberId??''}:${selected}`;
  const reportContext=useMemo(()=>({key:reportKey}),[reportKey]);
@@ -81,7 +82,6 @@ function Reports(){
   setReadFeedback({context:reportContext,text:status===404
    ? 'Report not found or you do not have access to it.'
    : error.message});
-  if(status===401||status===403)setCreatedExports(undefined);
   if(status===401 && selected)signIn(selected);
   else if(status===401||status===403){
    void loadWorkspace(workspace=>{
@@ -166,7 +166,12 @@ function Reports(){
    const result=await api(company,memberId,'',{reportId:current?.report.id,version:current?.report.version,...body});
    onSaved?.();
    if(activeContext.current!==reportContext)return true;
-   if(body.action==='create'){
+   if(body.action==='delete'||result.returned){
+    // This report is no longer theirs to see, so they go back to the list.
+    setActionFeedback({key:`${company}:${memberId}:`,text:result.returned?`Your reason is saved. ${current?.report.owner_name} can now send the report.`:'Draft deleted.'});
+    forgetAll();setListing(null);
+    go('/claims');
+   }else if(body.action==='create'){
     setActionFeedback({key:`${company}:${memberId}:${result.id}`,text:'Saved.'});
     leaveForm();
     go(`/claims?id=${encodeURIComponent(result.id)}`);
@@ -232,58 +237,31 @@ function Reports(){
    return (e as Error).message;
   }finally{setBusy(false);}
  }
- function download(blob:Blob,name:string){
-  const url=URL.createObjectURL(blob),a=document.createElement('a');
-  a.href=url;a.download=name;a.click();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
- }
- async function downloadBatch(batch:FinanceExport,format:'csv'|'pdf'){
-  const file=await fetch(`/api/export?id=${batch.id}&format=${format}`,{headers:{'x-claim-company':company}});
-  if(!file.ok){setMessage('Finance batch saved, but a download failed.');return;}
-  download(await file.blob(),`claim-batch-${batch.version}.${format}`);
- }
- async function createFinanceBatch(){
-  setBusy(true);
-  try{
-   const batches:FinanceExport[]=[];
-   while(true){
-    const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','x-claim-company':company},body:'{}'}),result=await response.json();
-    if(!response.ok){if(batches.length&&response.status===409)break;throw new Error(result.error);}
-    batches.push(result);
-   }
-   setCreatedExports({companyId:company,batches});
-   setMessage(`${batches.length} finance batch${batches.length===1?'':'es'} saved; export does not mean paid.`);
-  }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
- }
  async function receiptAction(receipt:Receipt,retry=false){
   setBusy(true);
   try{
    const response=await fetch(`/api/receipts/${receipt.id}${retry?'/ocr?run=now':''}`,{method:retry?'POST':'GET',headers:{'x-claim-company':company,...(retry?{'Content-Type':'application/json'}:{})},...(retry?{body:'{}'}:{})});
    if(!response.ok)throw new Error((await response.json()).error);
    if(retry){setMessage('Extraction status updated.');await refresh();}
-   else download(await response.blob(),receipt.filename);
+   else saveFile(await response.blob(),receipt.filename);
   }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
  }
- const recentExports=current?.canExport&&createdExports?.companyId===company?createdExports?.batches??[]:[];
- const batchById=new Map((current?.financeExports??[]).map(batch=>[batch.id,batch]));
- for(const batch of recentExports)batchById.set(batch.id,batch);
- const exportBatches=[...batchById.values()].sort((left,right)=>right.version-left.version);
  const problem=readFeedback?.context===reportContext?readFeedback.text:'';
  const toast=feedback&&<Toast id="claim-report-action-feedback" message={feedback} good={goodNews(feedback)} close={()=>setActionFeedback(undefined)}/>;
  return <>
   <Notice id="claim-report-read-feedback" message={problem} className="mb-4"/>
   <PageEnter page={selected||'list'}>
-   {!selected?<ReportsList company={company} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
+   {!selected?<ReportsList company={company} people={role!=='employee'} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
      change={next=>{setFilters(value=>({...value,...next}));setPage(0);}}
      create={async name=>await save({action:'create',title:name})?'':lastProblem.current||'Try again.'} onImported={refresh}/>
-    :current&&facts?<ReportDetail detail={current} listing={facts} role={role??''} busy={busy} save={save} scope={reportDraftScope} openExpense={openExpense} feedback={feedback}
-     exports={exportBatches} createExport={()=>void createFinanceBatch()} downloadExport={(batch,format)=>void downloadBatch(batch,format)}
+    :current&&facts?<ReportDetail detail={current} listing={facts} company={company} role={role??''} busy={busy} save={save} rename={async name=>await save({action:'title',title:name})?'':lastProblem.current||'Try again.'} scope={reportDraftScope} openExpense={openExpense} feedback={feedback}
+     exported={text=>{setMessage(text);void refresh();}} downloadExport={(batch,format)=>void downloadExport(company,batch,format).then(setMessage)}
      comments={{paged:commentsBefore!==null,ready:detail?.context!==reportContext||detail.commentsBefore===commentsBefore,older:()=>setCommentPage({context:reportContext,before:current.olderCommentsBefore}),latest:()=>setCommentPage({context:reportContext,before:null})}}/>
     :problem?<Card><EmptyState icon={FileX} title="This report is not available" action={<Button type="button" variant="outline" onClick={()=>go('/claims')}>Back to expense reports</Button>}/></Card>
     :<PageSkeleton label="Loading report…"><Shimmer className="mb-2 h-8 w-64 max-w-full rounded-lg"/><Shimmer className="mb-6 h-5 w-48 rounded"/><div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]"><Shimmer className="h-72 rounded-[14px]"/><Shimmer className="h-72 rounded-[14px]"/></div></PageSkeleton>}
   </PageEnter>
-  {current&&facts&&<ExpenseDrawer open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={facts} save={saveExpense} busy={busy} upload={upload} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
+  {current&&facts&&<ExpenseDrawer company={company} admin={role==='admin'} open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={facts} save={saveExpense} busy={busy} upload={upload} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
    storageKey={`claim-line:${company}:${current.report.id}:`} feedback={toast}/>}
-  {selected&&!drawerOpen&&toast}
+  {!drawerOpen&&toast}
  </>;
 }

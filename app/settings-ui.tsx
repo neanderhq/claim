@@ -13,10 +13,11 @@ import { api, ApiError } from './api-client';
 import { FormDialog, openForm, useOpenForm } from './form-dialog';
 import { NoCompany } from './home';
 import { keep, recall } from './kept';
-import { CheckField, chosen, Confirm, currencies, EmptyState, formatDay, none, roleLabel, SelectField, stateLabel, TextField, Toast, useLast } from './parts';
+import { CheckField, chosen, Confirm, currencies, EmptyState, formatDay, MoneyField, none, Notice, roleLabel, SelectField, stateLabel, TextField, Toast, typedMinor, useLast } from './parts';
 import { keys } from './preload';
 import { Recovery } from './recovery-ui';
 import { SettingsFrame, settingsSections, type SettingsSection } from './settings-parts';
+import { money } from './report-parts';
 import { useWorkspace } from './workspace';
 
 type Person = { id:string; name:string; email:string; role:string; active:boolean; version:number };
@@ -94,7 +95,7 @@ export function SettingsScreen({start='policy'}:{start?:SettingsSection}) {
     {notice&&<Toast id="settings-notice" message={notice} good={good} close={()=>setNotice('')}/>}
     <PanelEnter order={settingsSections.findIndex(([id])=>id===current)}>
       {current==='recovery'?<Recovery company={selected}/>:!ready?(notice&&!busy?<Button type="button" variant="outline" onClick={()=>{setNotice('');void refresh();}}>Try again</Button>:<Loading/>)
-        :current==='policy'?<Policy settings={ready} act={act} busy={busy}/>
+        :current==='policy'?<Policy key={`${ready.company.id}-${ready.company.version}`} settings={ready} send={send} busy={busy}/>
         :current==='categories'?<div className="grid grid-cols-[minmax(0,1fr)] gap-4"><Names action="category" title="Categories" one="category" description="Employees choose one for each expense." items={ready.categories} send={send} act={act} busy={busy}/><Thresholds items={ready.categories?.filter(item=>item.active)} send={send} currency={ready.company.currency}/></div>
         :current==='cost-centers'?<Names action="costCenter" title="Cost centers" one="cost center" description="Optional on each expense, for your accounts." items={ready.costCenters} send={send} act={act} busy={busy}/>
         :current==='teams'?<Names action="team" title="Teams" one="team" description="A team’s manager reviews its reports first." items={ready.teams} send={send} act={act} busy={busy}/>
@@ -108,15 +109,22 @@ export function SettingsScreen({start='policy'}:{start?:SettingsSection}) {
 }
 
 type Act=(body:Record<string,unknown>)=>Promise<void>;
-function Policy({settings,act,busy}:{settings:Settings;act:Act;busy:boolean}) {
-  const {company,role}=settings;
+function Policy({settings,send,busy}:{settings:Settings;send:Send;busy:boolean}) {
+  const {company,role}=settings,[currency,setCurrency]=useState(company.currency),[problem,setProblem]=useState('');
+  async function save(form:HTMLFormElement) {
+    const {receiptThreshold,...rest}=values(form);
+    let receiptThresholdMinor:string;
+    try {receiptThresholdMinor=typedMinor(receiptThreshold,currency);}catch(error){setProblem((error as Error).message);return;}
+    setProblem(await send({...rest,receiptThresholdMinor,action:'policy',version:company.version}));
+  }
   return <Card className="claim-card"><PanelHeading title="Company policy" description="Currency changes apply to future reports."/>
-    {role==='admin'?<form key={`${company.id}-${company.version}`} method="post" onSubmit={event=>{event.preventDefault();void act({...values(event.currentTarget),action:'policy',version:company.version});}} className="grid gap-4 px-6 pt-1 pb-5">
+    {role==='admin'?<form method="post" onSubmit={event=>{event.preventDefault();void save(event.currentTarget);}} className="grid gap-4 px-6 pt-1 pb-5">
       <TextField name="name" label="Company name" required defaultValue={company.name} maxLength={120}/>
-      <div className="claim-form"><SelectField name="currency" label="Company currency" defaultValue={company.currency} options={currencies}/>
-        <TextField name="receiptThresholdMinor" label="Receipt threshold (minor units)" required inputMode="numeric" defaultValue={company.receipt_threshold_minor} pattern="[0-9]{1,15}" hint="Example: EUR 10.00 = 1000. An expense of this amount or more needs a receipt."/></div>
+      <div className="claim-form"><SelectField name="currency" label="Company currency" value={currency} onValueChange={setCurrency} options={currencies}/>
+        <MoneyField name="receiptThreshold" label="Receipt threshold" required minor={company.receipt_threshold_minor} currency={currency} hint="An expense of this amount or more needs a receipt. With 0, every expense needs one."/></div>
+      <Notice message={problem}/>
       <Button type="submit" disabled={busy} className="justify-self-end"><PendingLabel busy={busy} label="Save policy" pending="Saving…"/></Button>
-    </form>:<dl className="grid gap-3 px-6 pt-1 pb-5 text-sm sm:grid-cols-[12rem_1fr]">{[['Company',company.name],['Currency',company.currency],['Receipt threshold',`${company.receipt_threshold_minor} minor units`],['Your role',roleLabel(role)]].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere] max-sm:-mt-2">{value}</dd></div>)}</dl>}
+    </form>:<dl className="grid gap-3 px-6 pt-1 pb-5 text-sm sm:grid-cols-[12rem_1fr]">{[['Company',company.name],['Currency',company.currency],['Receipt threshold',money(company.receipt_threshold_minor,company.currency)],['Your role',roleLabel(role)]].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere] max-sm:-mt-2">{value}</dd></div>)}</dl>}
   </Card>;
 }
 
@@ -139,10 +147,14 @@ function Thresholds({items,send,currency}:{items?:Named[];send:Send;currency:str
   const form=useOpenForm(),item=useLast(items?.find(row=>row.id===subject(form,'threshold'))??null);
   if(!items?.length)return null;
   return <Card><PanelHeading title="Category review thresholds" description="Expenses above the limit need a review reason."/>
-    <ul data-panel-list="">{items.map(row=><li key={row.id}><span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{row.name}</span><span className="text-muted-foreground tabular-nums">{row.threshold_minor?`${row.threshold_minor} minor units`:'No limit'}</span>
+    <ul data-panel-list="">{items.map(row=><li key={row.id}><span className="min-w-0 flex-1 font-medium [overflow-wrap:anywhere]">{row.name}</span><span className="text-muted-foreground tabular-nums">{row.threshold_minor?money(row.threshold_minor,currency):'No limit'}</span>
       <Button type="button" size="sm" variant="outline" aria-label={`Change threshold for ${row.name}`} onClick={()=>openForm(`threshold-${row.id}`)}>Change</Button></li>)}</ul>
-    {item&&<FormDialog key={item.id} form={`threshold-${item.id}`} title={`${item.name} threshold`} description={`An amount in ${currency} minor units. Leave it blank for no limit.`} action="Save threshold" submit={data=>send({...data,action:'categoryThreshold',id:item.id})}>
-      <TextField name="thresholdMinor" label={`${item.name} threshold (blank: no limit)`} inputMode="numeric" defaultValue={item.threshold_minor||''} pattern="[0-9]{0,15}"/>
+    {item&&<FormDialog key={item.id} form={`threshold-${item.id}`} title={`${item.name} threshold`} description="An expense above this amount needs a reason from a reviewer. Leave it blank for no limit." action="Save threshold" submit={async data=>{
+      let thresholdMinor='';
+      try {if(String(data.threshold).trim())thresholdMinor=typedMinor(data.threshold,currency);}catch(error){return (error as Error).message;}
+      return send({thresholdMinor,action:'categoryThreshold',id:item.id});
+    }}>
+      <MoneyField name="threshold" label="Limit" minor={item.threshold_minor??null} currency={currency}/>
     </FormDialog>}
   </Card>;
 }
@@ -169,7 +181,7 @@ function People({people,send}:{people?:Person[];send:Send}) {
       {!row.active&&<Badge>Inactive</Badge>}<span className="text-muted-foreground max-sm:hidden">{roleLabel(row.role)}</span>
       <Button type="button" size="sm" variant="outline" aria-label={`Edit ${row.name}`} onClick={()=>openForm(`member-${row.id}`)}>Edit</Button></li>)}</ul>
     {person&&<FormDialog key={person.id} form={`member-${person.id}`} title={person.name} description={person.email} action="Update member" submit={data=>send({action:'member',id:person.id,version:person.version,role:data.role,active:data.active==='on'})}>
-      <SelectField name="role" label="Role" defaultValue={person.role} options={roles}/><CheckField name="active" label="Active" defaultChecked={person.active}/>
+      <SelectField name="role" label="Role" defaultValue={person.role} options={roles}/><div><CheckField name="active" label="Active" defaultChecked={person.active}/><p className="mt-1 text-xs text-muted-foreground">Without this they cannot sign in here. Reviews that wait for them go to an administrator, and they keep their teams.</p></div>
     </FormDialog>}
   </Card>;
 }

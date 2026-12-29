@@ -20,7 +20,7 @@ export function SettingsFrame({current,admin,headingRef,children}:{current:strin
   return <>
     <div data-page-heading=""><div><h1 ref={headingRef} tabIndex={-1} className="outline-none">Company settings</h1><p>{admin?'Policy, people and lists for this company.':'An administrator manages these settings.'}</p></div></div>
     <div className="flex min-w-0 flex-col gap-6 min-[901px]:flex-row min-[901px]:gap-10">
-      {admin&&<nav ref={sections} aria-label="Settings" className="claim-sections" data-slide-track=""><SlideMark className=""/>
+      {admin&&<nav ref={sections} aria-label="Settings" className="claim-sections" data-stick="" data-slide-track=""><SlideMark className=""/>
         {settingsSections.map(([id,label])=><AppLink key={id} href={id==='policy'?'/settings':`/settings?section=${id}`} aria-current={current===id?'page':undefined}>{label}</AppLink>)}
       </nav>}
       <div className="min-w-0 flex-1">{children}</div>

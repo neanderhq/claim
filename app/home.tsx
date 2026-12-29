@@ -59,7 +59,7 @@ function Dashboard({company,memberId,role,name}:{company:string;memberId:string;
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       {Boolean(data?.queue.reports.length)&&<Card>
         <PanelHeading title={<span className="flex items-center gap-2"><Clock size={16} data-widget-icon="attention" aria-hidden="true"/>Waiting for you</span>}><Button asChild variant="link"><AppLink href="/claims?queue=mine">Open all {data!.recent.waitingForMeCount}</AppLink></Button></PanelHeading>
-        <ReportTable label="Waiting for you" reports={data?.queue.reports}/>
+        <ReportTable label="Waiting for you" people={reviewer} reports={data?.queue.reports}/>
       </Card>}
       {metrics.length>0&&<Card className="grid grid-cols-2 gap-1 p-2 sm:flex sm:flex-row">{metrics.map(metric=>
         <AppLink key={metric.label} href={metric.href} className="min-w-0 flex-1 rounded-lg px-4 py-3 transition-colors duration-150 hover:bg-secondary">
@@ -67,7 +67,7 @@ function Dashboard({company,memberId,role,name}:{company:string;memberId:string;
           <strong className="mt-1 block text-2xl leading-8 font-semibold tracking-tight tabular-nums">{metric.value}</strong></AppLink>)}</Card>}
       <Card>
         <PanelHeading title={<span className="flex items-center gap-2"><ReceiptText size={16} data-widget-icon="status" aria-hidden="true"/>Recent reports</span>}><Button asChild variant="link"><AppLink href="/claims?queue=all">Open expense reports</AppLink></Button></PanelHeading>
-        <ReportTable label="Recent reports" reports={data?.recent.reports} empty={<EmptyState compact icon={ReceiptText} title="No reports yet">Start with New report, then add your expenses and receipts.</EmptyState>}/>
+        <ReportTable label="Recent reports" people={reviewer} reports={data?.recent.reports} empty={<EmptyState compact icon={ReceiptText} title="No reports yet">Start with New report, then add your expenses and receipts.</EmptyState>}/>
       </Card>
     </div>
   </>;

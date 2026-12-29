@@ -1,12 +1,13 @@
 'use client';
-import Link from 'next/link';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { MailWarning, Plus } from 'lucide-react';
+import { useCallback, useEffect, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { MailWarning, Monitor, Moon, Sun } from 'lucide-react';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { PageHeading, PanelHeading } from '../components/house/app-shell';
 import { PendingLabel, Shimmer } from '../components/house/motion';
+import { ChoiceCards } from '../components/house/choice-cards';
+import { themeKey } from '../components/house/theme';
 import { SecretInput } from '../components/house/secret-input';
 import { api } from './api-client';
 import { Confirm, formatTime, Notice } from './parts';
@@ -20,6 +21,25 @@ function device(userAgent?:string) {
   const browser=/Edg\//.test(userAgent)?'Edge':/Firefox\//.test(userAgent)?'Firefox':/Chrome\//.test(userAgent)?'Chrome':/Safari\//.test(userAgent)?'Safari':'';
   const system=/iPhone|iPad/.test(userAgent)?'iOS':/Android/.test(userAgent)?'Android':/Mac OS X/.test(userAgent)?'macOS':/Windows/.test(userAgent)?'Windows':/Linux/.test(userAgent)?'Linux':'';
   return browser&&system?`${browser} on ${system}`:browser||system||userAgent;
+}
+
+const themes=[{value:'system',label:'System',note:'Follows your device',icon:Monitor},{value:'light',label:'Light',icon:Sun},{value:'dark',label:'Dark',icon:Moon}];
+function onTheme(change:()=>void) {
+  // The menu can change the theme too, and so can another tab.
+  const watch=new MutationObserver(change);
+  watch.observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+  window.addEventListener('storage',change);
+  return()=>{watch.disconnect();window.removeEventListener('storage',change);};
+}
+function savedTheme() {try{return localStorage.getItem(themeKey)??'system';}catch{return 'system';}}
+function Appearance() {
+  const theme=useSyncExternalStore(onTheme,savedTheme,()=>'system'),[,redraw]=useState(0);
+  function choose(value:string) {
+    try{if(value==='system')localStorage.removeItem(themeKey);else localStorage.setItem(themeKey,value);}catch{/* Keep it for this visit. */}
+    document.documentElement.classList.toggle('dark',value==='system'?matchMedia('(prefers-color-scheme: dark)').matches:value==='dark');
+    redraw(count=>count+1);
+  }
+  return <Card className="claim-card"><PanelHeading title="Appearance"/><div className="px-6 pt-1 pb-5"><ChoiceCards legend="Theme" options={themes} value={theme} onChange={choose}/></div></Card>;
 }
 
 export function AccountScreen() {
@@ -38,13 +58,14 @@ export function AccountScreen() {
     void run('/api/auth/change-password',Object.fromEntries(new FormData(form)),'Password changed. Other sessions have been revoked.',form);
   }
   if(!user)return null;
-  return <><PageHeading title="Account & security" description="Your sign-in details and the devices that use them."><Button asChild variant="outline"><Link href="/setup"><Plus aria-hidden="true"/>Set up a new company</Link></Button></PageHeading>
+  return <><PageHeading title="Account & security" description="Your sign-in details and the devices that use them."/>
     <Notice message={notice} className="mb-4"/>
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <Card className="claim-card"><PanelHeading title={user.name} description={user.email}><Badge tone={user.emailVerified?'success':'warning'}>{user.emailVerified?'Verified':'Not verified'}</Badge></PanelHeading>
         {!user.emailVerified&&<div data-action-row="" className="border-t border-(--edge) px-6 py-4"><p className="flex items-center gap-2 text-sm text-muted-foreground"><MailWarning aria-hidden="true" className="size-4 shrink-0"/>Verify your email to accept invitations.</p>
           <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={()=>run('/api/auth/send-verification-email',{email:user.email,callbackURL:window.location.origin+'/account'},'Verification email queued. Check your inbox.')}>Send verification email</Button></div>}
       </Card>
+      <Appearance/>
       <Card className="claim-card"><PanelHeading title="Change password" description="Changing your password revokes every other session."/>
         <form method="post" className="grid gap-4 px-6 pt-1 pb-5" onSubmit={changePassword}><div className="claim-form">
           <div className="claim-field"><label htmlFor="current-password">Current password</label><SecretInput id="current-password" name="currentPassword" what="current password" required autoComplete="current-password"/></div>

@@ -16,7 +16,7 @@ try {
 } finally {await admin.end();}
 await migrate(raw);
 await migrate(raw); // Replay must be a no-op with the same migration checksums.
-const suites = process.argv.includes('--claims-only') ? ['tests/claims.integration.ts'] : ['tests/foundation.integration.ts','tests/claims.integration.ts'];
+const suites = process.argv.includes('--claims-only') ? ['tests/claims.integration.ts'] : process.argv.includes('--small-only') ? ['tests/small-company.integration.ts'] : ['tests/foundation.integration.ts','tests/claims.integration.ts','tests/small-company.integration.ts'];
 const fixture = await startAuthEmulator();
 try {
   const env:NodeJS.ProcessEnv = {...process.env,...fixture.environment,NODE_ENV:'test',DATABASE_URL:raw,BETTER_AUTH_URL:'http://127.0.0.1:3000',BETTER_AUTH_SECRET:'isolated-test-secret-with-at-least-32-characters',EMAIL_OUTBOX_KEY:'1'.repeat(64),NEANDER_EMAIL_API_URL:''};

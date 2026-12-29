@@ -182,7 +182,7 @@ test('empty-install migrations, real authentication, company administration and 
   await mutate(adminCookie,companyA,{action:'member',id:a.people[0].id,role:'employee',active:true,version:1},409);
   await mutate(adminCookie,companyA,{action:'member',id:a.people[0].id,role:'admin',active:false,version:1},409);
   await mutate(adminCookie,companyA,{action:'member',id:b.people[0].id,role:'employee',active:true,version:1},404);
-  await mutate(adminCookie,companyA,{action:'category',name:'Travel'});
+  await mutate(adminCookie,companyA,{action:'category',name:'Trade fairs'});
   await mutate(adminCookie,companyA,{action:'costCenter',name:'Operations'});
   await mutate(adminCookie,companyA,{action:'team',name:'Field'});
   await mutate(otherCookie,companyB,{action:'team',name:'Private team'});

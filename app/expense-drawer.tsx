@@ -1,6 +1,6 @@
 'use client';
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Download, FileText, RotateCw, TriangleAlert } from 'lucide-react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { Download, Eye, FileText, RotateCw, TriangleAlert } from 'lucide-react';
 import { Badge, type Tone } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
@@ -10,12 +10,14 @@ import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
 import { DateField } from './date-field';
 import { FileField, fileSize, type Sending } from './file-field';
 import { CheckField, chosen, Confirm, currencies, formatDay, none, SelectField, stateLabel, TextField } from './parts';
+import { AppLink } from './link';
+import { ReceiptView } from './receipt-view';
 import type { Report } from './report-parts';
 
 const formId='expense-form';
 const named=(items:Named[])=>items.map(item=>({value:item.id,label:item.name}));
 type Upload=(file:File,locale:string,progress:(percent:number)=>void,signal:AbortSignal)=>Promise<string>;
-function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;report:Report;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;storageKey:string}) {
+function LineForm({line,report,admin,categories,centers,save,storageKey}:{line?:Line;report:Report;admin:boolean;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;storageKey:string}) {
   const savedCurrency=line?.original_currency,savedRate=line?.rate;
   // What was typed before, in this tab, comes back into the form.
   const [start]=useState(()=>{
@@ -61,7 +63,8 @@ function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;r
       <SelectField name="currency" label="Original currency" defaultValue={first('currency')} options={currencies}/></div>
     {foreign&&<div key={currency} className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one ${currency}, up to 12 decimals.`} inputMode="decimal" defaultValue={rateOf('rate')} maxLength={40}/><DateField name="rateDate" label="Rate date" defaultValue={rateOf('rateDate')}/></div>}
     <TextField name="purpose" label="Business purpose" defaultValue={first('purpose')} maxLength={2000}/>
-    <div className="claim-form"><SelectField name="categoryId" label="Category" defaultValue={first('categoryId')||none} options={[{value:none,label:'Choose category'},...named(categories)]}/>
+    <div className="claim-form"><div className="grid gap-1.5"><SelectField name="categoryId" label="Category" defaultValue={first('categoryId')||none} options={[{value:none,label:'Choose category'},...named(categories)]}/>
+        {!categories.length&&<p className="text-xs text-muted-foreground">{admin?<>Your company has no categories yet. <AppLink href="/settings?section=categories" className="underline">Add the first one</AppLink>.</>:'Your company has no categories yet. An administrator can add them. You can save this expense now and choose one later.'}</p>}</div>
       <SelectField name="costCenterId" label="Cost center" defaultValue={first('costCenterId')||none} options={[{value:none,label:'None'},...named(centers)]}/></div>
     <TextField name="notes" label="Notes" defaultValue={first('notes')} maxLength={4000}/>
     <CheckField name="billable" label="Billable" defaultChecked={start.billable===true}/>
@@ -75,7 +78,7 @@ function Section({title,children}:{title:string;children:ReactNode}) { return <s
 // What happened when the text was read from the file.
 const reading:Record<string,[string,Tone]>={ok:['Text read','success'],uncertain:['Check the values','warning'],failed:['Not readable','critical'],queued:['Waiting','info'],running:['Reading','info']};
 
-function ReceiptItem({receipt,canEdit,busy,open,use}:{receipt:Receipt;canEdit:boolean;busy:boolean;open:(retry?:boolean)=>void;use:(field:string)=>void}) {
+function ReceiptItem({receipt,company,wide,shown,view,canEdit,busy,open,use}:{receipt:Receipt;company:string;wide:boolean;shown:boolean;view:()=>void;canEdit:boolean;busy:boolean;open:(retry?:boolean)=>void;use:(field:string)=>void}) {
   return <li className="grid gap-3 rounded-lg border p-4 text-sm">
     <div className="flex flex-wrap items-center gap-3"><span data-row-icon=""><FileText aria-hidden="true"/></span>
       <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{receipt.filename}</span><span className="block text-xs text-muted-foreground">{fileSize(receipt.size)} · attempt {receipt.attempts}/3</span></span>
@@ -85,8 +88,10 @@ function ReceiptItem({receipt,canEdit,busy,open,use}:{receipt:Receipt;canEdit:bo
       <dd className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={candidate?.source||undefined}>{candidate?.value||'Not recognized'}<span className="block text-xs text-muted-foreground">{candidate?.confidence||0}% · {candidate?.state||'failed'}</span></dd>
       {canEdit&&candidate?.value&&candidate.state!=='failed'&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>use(field)}>Use {field}</Button>}</div>;})}</dl>
       {canEdit&&<p className="text-xs text-muted-foreground">A suggestion fills an empty field. Your existing entries stay unchanged.</p>}</>}
-    <div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open()}><Download aria-hidden="true"/>Download original</Button>
+    <div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" aria-pressed={shown} disabled={wide&&shown} onClick={view}><Eye aria-hidden="true"/>{!shown?'View receipt':wide?'Shown at the left':'Hide receipt'}</Button>
+      <Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open()}><Download aria-hidden="true"/>Download original</Button>
       {canEdit&&['failed','uncertain'].includes(receipt.status)&&receipt.attempts<3&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open(true)}><RotateCw aria-hidden="true"/>Retry local extraction</Button>}</div>
+    {shown&&!wide&&<ReceiptView receipt={receipt} company={company}/>}
     <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">SHA256 {receipt.sha256}</p>
   </li>;
 }
@@ -109,20 +114,28 @@ function UploadForm({busy,upload}:{busy:boolean;upload:Upload}) {
 }
 
 /** One expense over its report: its fields, what needs a review and its receipts. */
-export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,upload,receiptAction,storageKey,feedback}:{
-  open:boolean;close:()=>void;expense:string|null;detail:Detail;listing:Listing;save:Save;busy:boolean;
+const roomy='(min-width: 1100px)';
+const onRoom=(change:()=>void)=>{const media=matchMedia(roomy);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);};
+
+export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,save,busy,upload,receiptAction,storageKey,feedback}:{
+  company:string;admin:boolean;open:boolean;close:()=>void;expense:string|null;detail:Detail;listing:Listing;save:Save;busy:boolean;
   upload:(file:File,locale:string,lineId:string,progress:(percent:number)=>void,signal:AbortSignal)=>Promise<string>;receiptAction:(receipt:Receipt,retry?:boolean)=>void;storageKey:string;feedback:ReactNode;
 }) {
   const index=detail.lines.findIndex(item=>item.id===expense),line=index<0?undefined:detail.lines[index];
   const {report,canEdit}=detail,adding=expense==='new';
   const receipts=detail.receipts.filter(item=>item.line_id===line?.id),exceptions=detail.exceptions.filter(item=>item.lineId===line?.id);
   const title=line?`Expense ${index+1} · ${line.merchant||'Incomplete merchant'}`:adding?'Add an expense':'Expense';
+  // With room for it, the receipt is beside the expense. Otherwise it opens in its own place in the list.
+  const wide=useSyncExternalStore(onRoom,()=>matchMedia(roomy).matches,()=>false),[viewed,setViewed]=useState<string|null>(null);
+  const beside=wide?receipts.find(item=>item.id===viewed)??receipts[0]:undefined;
   const name=(items:Named[],id?:string|null)=>items.find(item=>item.id===id)?.name??'—';
-  return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer className="w-[min(calc(100vw-24px),680px)]">
+  return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer className={beside?'w-[min(calc(100vw-24px),1240px)]':'w-[min(calc(100vw-24px),680px)]'}>
     <header className="flex-none px-6 pt-4 pb-2 pr-14"><DialogTitle>{title}</DialogTitle>
       <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${decimalAmount(line.company_minor,line.company_currency)} ${line.company_currency}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
-    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-      {canEdit?<div className="px-6 pt-3 pb-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
+    <div className={beside?'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,600px)] border-t border-(--edge)':'flex min-h-0 flex-1 flex-col'}>
+    {beside&&<ReceiptView key={beside.id} receipt={beside} company={company} className="border-r border-(--edge) p-4"/>}
+    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+      {canEdit?<div className="px-6 pt-3 pb-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
         :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-3 pb-5 text-sm">{[
           ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_amount} ${line.original_currency}`:'—'],['Business purpose',line.purpose||'—'],
           ['Category',name(listing.categories,line.category_id)],['Cost center',name(listing.costCenters,line.cost_center_id)],['Billable',line.billable?'Yes':'No'],['Notes',line.notes||'—'],
@@ -130,12 +143,13 @@ export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,uploa
       {exceptions.length>0&&<Section title="Review needed">{exceptions.map(item=><div key={item.type} className="grid gap-3 rounded-lg border p-4 text-sm">
         <p className="flex items-center gap-2 font-medium"><TriangleAlert aria-hidden="true" data-widget-icon="attention" className="size-4 shrink-0"/>{item.severity==='block'?'Needs review':'Possible duplicate'}</p>
         <p className="text-muted-foreground">{plainWords(item.message)}</p>
-        {item.decision?<p>Reviewed with reason: {item.decision.reason}</p>:detail.canOverride&&item.overridable?<form method="post" className="flex flex-wrap items-end gap-3" onSubmit={event=>{event.preventDefault();void save({action:'override',lineId:item.lineId,type:item.type,evidence:item.evidence,reason:new FormData(event.currentTarget).get('reason')});}}>
+        {item.decision?<p>{item.decision.actor_name??'A reviewer'} gave this reason: {item.decision.reason}</p>:detail.canOverride&&item.overridable?<form method="post" className="flex flex-wrap items-end gap-3" onSubmit={event=>{event.preventDefault();void save({action:'override',lineId:item.lineId,type:item.type,evidence:item.evidence,reason:new FormData(event.currentTarget).get('reason')});}}>
           <TextField name="reason" label="Review reason" maxLength={2000} className="flex-[1_1_14rem]"/><Button type="submit" variant="outline" disabled={busy}>Record review reason</Button></form>
-          :<p className="text-muted-foreground">{item.overridable?'An authorized manager or finance reviewer can record a reason.':'Complete the missing fields.'}</p>}</div>)}</Section>}
+          :<p className="text-muted-foreground">{!item.overridable?'Fill in the missing fields and save.':!detail.isOwner?'A manager, finance or an administrator can record a reason.':`${item.type==='missing_receipt'?'Add the receipt below. If you have none, a':'A'} reviewer can give a reason${detail.reasonAsked?', and has been asked for it.':': use “Ask for a reason” on the report.'}`}</p>}</div>)}</Section>}
       {line&&(canEdit||receipts.length>0)&&<Section title="Receipts">
-        {receipts.length>0&&<ul className="grid gap-3">{receipts.map(receipt=><ReceiptItem key={receipt.id} receipt={receipt} canEdit={canEdit} busy={busy} open={retry=>receiptAction(receipt,retry)} use={field=>void save({action:'apply_ocr',lineId:line.id,receiptId:receipt.id,fields:[field]})}/>)}</ul>}
+        {receipts.length>0&&<ul className="grid gap-3">{receipts.map(receipt=><ReceiptItem key={receipt.id} receipt={receipt} company={company} wide={wide} shown={wide?beside?.id===receipt.id:viewed===receipt.id} view={()=>setViewed(viewed===receipt.id&&!wide?null:receipt.id)} canEdit={canEdit} busy={busy} open={retry=>receiptAction(receipt,retry)} use={field=>void save({action:'apply_ocr',lineId:line.id,receiptId:receipt.id,fields:[field]})}/>)}</ul>}
         {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={(file,locale,progress,signal)=>upload(file,locale,line.id,progress,signal)}/>}</Section>}
+    </div>
     </div>
     {feedback}
     <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">

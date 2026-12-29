@@ -1,11 +1,10 @@
 'use client';
-import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, House, Plus, ReceiptText, Settings as SettingsIcon } from 'lucide-react';
+import { Check, FileDown, House, ReceiptText, Settings as SettingsIcon } from 'lucide-react';
 import { AppShell, HeaderSettings } from '../components/house/app-shell';
 import { AppLoader, PageEnter } from '../components/house/motion';
-import { DropdownMenuContent, DropdownMenuItem, DropdownMenuItemIndicator, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator } from '../components/ui/dropdown-menu';
+import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuRadioGroup, DropdownMenuRadioItem } from '../components/ui/dropdown-menu';
 import { AuthScreen } from './auth-screen';
 import { api, ApiError } from './api-client';
 import { forgetAll } from './kept';
@@ -55,6 +54,7 @@ export function useWorkspace() {
 const pages:Record<string,{label:string;current:string;parent?:{label:string;href:string}}>={
   '/':{label:'Home',current:'/'},
   '/claims':{label:'Expense reports',current:'/claims'},
+  '/exports':{label:'Exports',current:'/exports'},
   '/settings':{label:'Company settings',current:'/settings'},
   '/recovery':{label:'Backup and restore',current:'/settings',parent:{label:'Company settings',href:'/settings'}},
   '/account':{label:'Account & security',current:'/account'},
@@ -117,16 +117,14 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
   return <WorkspaceContext.Provider value={{...state,choose,setTrail}}>
     <AppShell
       brand={{name:'Neander Expense Management',href:'/',mark:<BrandMark/>}}
-      workspace={membership?{name:membership.name,menu:<DropdownMenuContent align="start" className="w-64">
+      workspace={membership?{name:membership.name,menu:companies.length>1?<DropdownMenuContent align="start" className="w-64">
         <DropdownMenuRadioGroup value={selected} onValueChange={choose}>{companies.map(company=>
           <DropdownMenuRadioItem key={company.company_id} value={company.company_id} textValue={company.name}>
             <span className="min-w-0 flex-1"><span className="block truncate font-medium">{company.name}</span><span className="block text-xs text-muted-foreground">{roleLabel(company.role)}</span></span>
             <DropdownMenuItemIndicator><Check aria-hidden="true"/></DropdownMenuItemIndicator>
           </DropdownMenuRadioItem>)}</DropdownMenuRadioGroup>
-        <DropdownMenuSeparator/>
-        <DropdownMenuItem asChild><Link href="/setup"><Plus aria-hidden="true"/>Set up a new company</Link></DropdownMenuItem>
-      </DropdownMenuContent>}:undefined}
-      groups={[{caption:'Workspace',items:[{label:'Home',href:'/',icon:House},{label:'Expense reports',href:'/claims',icon:ReceiptText}]}]}
+      </DropdownMenuContent>:undefined}:undefined}
+      groups={[{caption:'Workspace',items:[{label:'Home',href:'/',icon:House},{label:'Expense reports',href:'/claims',icon:ReceiptText},...(role&&['admin','finance'].includes(role)?[{label:'Exports',href:'/exports',icon:FileDown}]:[])]}]}
       manage={[{label:'Settings',href:'/settings',icon:SettingsIcon}]}
       account={{page:{href:'/account',label:'Account & security'},id:user.email,name:user.name,role:membership?roleLabel(membership.role):'Member',email:user.email,signOut:()=>void signOut(),signingOut}}
       current={page.current}

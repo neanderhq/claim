@@ -125,17 +125,18 @@ try {
   await assertTabReaches(financeApprove);
   await financeApprove.click();
   await expect(page.locator('[data-page-heading]').getByText('Approved', { exact: true })).toBeVisible({ timeout: 20_000 });
-  const exportButton = page.getByRole('button', { name: 'Create finance export batch' });
+  const exportButton = page.getByRole('button', { name: 'Export approved reports' });
   await assertTabReaches(exportButton);
   await exportButton.click();
-  await expect(page.getByRole('heading', { name: 'Finance export batches' })).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: 'Export', exact: true }).click();
+  const exported = page.getByRole('region', { name: 'Exports of this report' });
+  await expect(exported).toBeVisible();
   const csvDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.csv') });
-  await page.getByRole('button', { name: 'Download CSV' }).click();
+  await exported.getByRole('button', { name: /^Download CSV/ }).click();
   await csvDownload;
   const pdfDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.pdf') });
-  await page.getByRole('button', { name: 'Download PDF' }).click();
+  await exported.getByRole('button', { name: /^Download PDF/ }).click();
   await pdfDownload;
-  await expect(page.getByRole('region', { name: 'Created finance export batches' })).toContainText('EUR');
   await capture('05', '06', 'finance-export');
 
   await signIn('admin');

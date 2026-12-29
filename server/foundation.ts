@@ -4,6 +4,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
 import { appOrigin } from './config';
+import { settleReasonRequests } from './claims';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
 import { publisherEmail } from './publisher';
@@ -61,6 +62,8 @@ async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId:
   return { receipts:rows.length, bytes:rows.reduce((total,receipt)=>total+receipt.size,0) };
 }
 
+// Enough to add a first expense. The administrator can rename or remove them.
+const startingCategories = ['Travel','Accommodation','Meals','Office supplies','Software','Other'];
 export async function bootstrap(request: Request) {
   sameOrigin(request);
   // Global durable limit does not trust spoofable proxy/IP headers.
@@ -79,6 +82,7 @@ export async function bootstrap(request: Request) {
     await requireVerifiedSession(client,session);
     await client.query('INSERT INTO companies (id,name,currency) VALUES ($1,$2,$3)',[companyId,name,code]);
     await client.query('INSERT INTO company_policy (company_id,receipt_threshold_minor) VALUES ($1,$2)',[companyId,receipt]);
+    for (const category of startingCategories) await client.query('INSERT INTO categories (id,company_id,name) VALUES ($1,$2,$3)',[randomUUID(),companyId,category]);
     await client.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'admin')",[randomUUID(),companyId,session.user.id]);
     await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)',[randomUUID(),companyId,session.user.id,'company.created',companyId]);
   });
@@ -130,6 +134,7 @@ export async function updateSettings(request: Request) {
       const result = await client.query('UPDATE company_policy SET receipt_threshold_minor=$1,version=version+1 WHERE company_id=$2 AND version=$3 RETURNING company_id',[threshold(body.receiptThresholdMinor),member.company_id,version]);
       if (!result.rowCount) throw new HttpError(409,'Settings changed. Reload and try again.');
       await client.query('UPDATE companies SET name=$1,currency=$2 WHERE id=$3',[text(body.name,'Company name'),currency(body.currency),member.company_id]);
+      await settleReasonRequests(client,member);
     } else if (action === 'member') {
       target = uuid(body.id);
       const nextRole = role(body.role);
@@ -143,7 +148,8 @@ export async function updateSettings(request: Request) {
         if (admins.rowCount === 1) throw new HttpError(409,'The company must keep at least one active administrator.');
       }
       await client.query('UPDATE memberships SET role=$1,active=$2,version=version+1 WHERE id=$3',[nextRole,body.active,target]);
-      if (!body.active || !['admin','manager'].includes(nextRole)) await client.query('UPDATE team_members SET manager=false WHERE company_id=$1 AND member_id=$2',[member.company_id,target]);
+      // A person who comes back leads the same teams. Only another role ends that.
+      if (!['admin','manager'].includes(nextRole)) await client.query('UPDATE team_members SET manager=false WHERE company_id=$1 AND member_id=$2',[member.company_id,target]);
     } else if (['category','costCenter','team'].includes(action)) {
       const table = { category:'categories', costCenter:'cost_centers', team:'teams' }[action]!;
       if (body.id) {
@@ -157,6 +163,7 @@ export async function updateSettings(request: Request) {
       const value=body.thresholdMinor===''?null:threshold(body.thresholdMinor);
       const result=await client.query('UPDATE categories SET threshold_minor=$1 WHERE company_id=$2 AND id=$3 RETURNING id',[value,member.company_id,target]);
       if(!result.rowCount)throw new HttpError(404,'Category not found.');
+      await settleReasonRequests(client,member);
     } else if (action === 'assignment') {
       const teamId = uuid(body.teamId), memberId = uuid(body.memberId);
       target = teamId;

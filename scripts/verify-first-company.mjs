@@ -116,7 +116,7 @@ async function signup(page,email,name){
  await admin.getByRole('link',{name:'Set up a company',exact:true}).click();
  await signup(admin,publisherEmail,'Lena Sol');
  await admin.getByLabel('Company name').fill(company);
- await admin.getByLabel(/Receipt threshold/).fill('1000');
+ await admin.getByLabel('Receipt threshold').fill('10.00');
  currentPublisher='different@cedar.example.invalid';
  await admin.getByRole('button',{name:'Create company',exact:true}).focus();
  await admin.keyboard.press('Enter');
@@ -210,7 +210,7 @@ async function signup(page,email,name){
  assert.equal((await fetch(path)).status,401);
  await member.reload();
  await member.getByText('Please confirm the project allocation.',{exact:true}).waitFor();
- await member.getByText(/Version .*18.40 EUR/).waitFor();
+ await member.getByText(/Total 18\.40 EUR/).waitFor();
  await member.locator('[data-page-heading]').getByText('Changes requested',{exact:true}).waitFor();
  await capture(member,'candidate-reopened-phone');
  const detail=await getPool().query('SELECT state,revision FROM expense_reports WHERE id=$1',[new URL(reportURL).searchParams.get('id')]);

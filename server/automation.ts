@@ -63,6 +63,8 @@ export function emailKindForEvent(message: Message, eventKey: string) {
   if (message.verification) return 'verification';
   if (message.resetIdentifier || eventKey.startsWith('reset:') || message.subject.startsWith('Reset')) return 'reset';
   if (eventKey.startsWith('invitation:')) return 'invitation';
+  if (eventKey.startsWith('report-reason:')) return 'reason_needed';
+  if (eventKey.startsWith('report-reason-given:')) return 'reason_given';
   if (eventKey.startsWith('report-due:')) return 'reminder';
   if (eventKey.startsWith('report-comment:')) return 'comment';
   if (eventKey.startsWith('approval:')) return message.text.includes('finance review') ? 'finance_review' : 'manager_review';
@@ -135,7 +137,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
   const reminder = job.event_key.startsWith('report-due:');
   const reportReminder = job.event_key.match(/^report-due:([0-9a-f-]{36}):(\d{4}-\d{2}-\d{2}):(-?\d+):(?:r([1-9]\d{0,8}):)?(.+)$/i);
   const reportComment = job.event_key.match(/^report-comment:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):(.+)$/i);
-  const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin',ap.stage)";
+  const pendingApproval = "ap.revision=r.revision AND ap.decision='pending' AND m.role IN ('admin','manager','finance')";
   const financeDecision = job.event_key.match(financeNoticeKey);
   if (financeDecision) {
     const [,reportId,revision,recipientId]=financeDecision;
@@ -232,7 +234,7 @@ async function eligibleEmail(c: PoolClient, job: Job, message: Message): Promise
   }
   if (!job.event_key.startsWith('invitation:')) {
     // Old report jobs lack a trustworthy recipient binding.
-    return !/^(report-due|report-comment|approval|decision):/.test(job.event_key) && !message.text.includes('/claims?id=');
+    return !/^(report-due|report-comment|report-reason|report-reason-given|approval|decision):/.test(job.event_key) && !message.text.includes('/claims?id=');
   }
   return Boolean((await c.query(
     "SELECT i.id FROM invitations i JOIN memberships m ON m.company_id=i.company_id AND m.id=i.invited_by WHERE i.id=$1 AND i.company_id=$2 AND i.email=$3 AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>now() AND m.active AND m.role='admin'",

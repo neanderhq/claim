@@ -62,13 +62,17 @@ Admin membership updates, removal, deactivation and role changes lock/check comp
 | Role | Company-scoped authority |
 | --- | --- |
 | Employee | Create/edit own drafts, upload/read own receipts, submit/resubmit own reports, view own history and comments. No access to peers, company configuration or exports. |
-| Manager | Employee capabilities for own reports; view and review reports assigned through their managed teams. No unrelated team/company access; no self-approval. |
-| Finance | View all reports/receipts within the active company, review finance queue and approved revisions, reasoned policy/duplicate overrides and exports. No cross-company access or self-approval. |
-| Admin | Manage company settings, memberships, teams/policies and invitations; company-wide oversight and finance export capability. Administration never bypasses the no-self-approval or immutable-revision rules. Approval action must have an explicitly permitted reviewer assignment. |
+| Manager | Employee capabilities for own reports; view and review reports assigned through their managed teams. No unrelated team/company access. |
+| Finance | View all reports/receipts within the active company, review finance queue and approved revisions, reasoned policy/duplicate overrides and exports. No cross-company access. |
+| Admin | Manage company settings, memberships, teams/policies and invitations; company-wide oversight and finance export capability. Can pass a waiting review on to another eligible person. Administration never bypasses the immutable-revision rules. |
 
 Derive identity, active company membership, role and assignments from the validated session and server records. Never trust `x-claim-role`, client company IDs, owner IDs, UI switches or caller-supplied export rows as authority. Resolve each requested object within the authorized company and actor scope before reading or writing; return consistent not-found/forbidden responses without leaking existence. Apply this to pages, route handlers, server actions, downloads, OCR status, export status and worker payload resolution. Only health and the deliberately public auth/setup entry points are unauthenticated, with their own input/rate protections.
 
-A person belonging to two companies must explicitly select an authorized active company; selection cannot cross-link data. Managers are scoped to assigned team reports, employees to their own, finance/admin to their company. Recheck assignment and membership at mutation time. No self-approval for any role; missing/unavailable reviewer is a visible assignment exception, never automatic approval.
+A person belonging to two companies must explicitly select an authorized active company; selection cannot cross-link data. Managers are scoped to assigned team reports, employees to their own, finance/admin to their company. Recheck assignment and membership at mutation time.
+
+Reviewers follow one order, so every waiting report has somebody who can act on it. The manager step goes to the owner's team manager, then an administrator, then another manager, then finance. The finance step goes to finance, then an administrator, then a manager; the first approver decides it only when nobody else can. An owner decides on their own report only while they are the company's one active reviewer. That decision is marked "approved by the owner" in the history, the CSV and the PDF. Nothing is approved automatically.
+
+A draft that was never sent, or was withdrawn, is private to its owner, including direct links and receipts. When a draft needs a review reason, its owner asks for it: one reviewer gets an email and the draft joins the reviewers' waiting list until no reason is needed. A draft that was never sent can be deleted with everything in it.
 
 ## Reports, revisions and state machine
 

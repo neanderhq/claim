@@ -6,7 +6,7 @@ import { Eye, EyeOff } from 'lucide-react';
 import { api, ApiError } from './api-client';
 import { BrandMark } from './brand';
 import { safeNextPath } from './next-path';
-import { currencies, SelectField } from './parts';
+import { currencies, SelectField, typedMinor } from './parts';
 import '../components/house/auth.css';
 
 type Mode='sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup';
@@ -76,7 +76,8 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
       if (mode==='invitation') { const result=await api('/api/invitations/accept',{token:new URLSearchParams(window.location.search).get('token')}); localStorage.setItem('claim-company',result.companyId); router.push('/'); }
       if (mode==='setup') {
         try {
-          const result=await api('/api/setup',body);
+          const {receiptThreshold,...rest}=body;
+          const result=await api('/api/setup',{...rest,receiptThresholdMinor:typedMinor(receiptThreshold,String(body.currency))});
           localStorage.setItem('claim-company',result.companyId);
           sessionStorage.setItem('claim-focus-company-settings',result.companyId);
           router.push('/settings');
@@ -98,7 +99,7 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
         {mode==='sign-in'&&<Link data-auth-link="" href="/forgot-password">Forgot password?</Link>}</PasswordField>}
       {mode==='setup'&&<><AuthField id="name" label="Company name" maxLength={120}/>
         <div data-auth-field=""><SelectField name="currency" label="Company currency" defaultValue="EUR" options={currencies}/></div>
-        <AuthField id="receiptThresholdMinor" label="Receipt threshold in minor units" aria-describedby="receipt-example" defaultValue="0" pattern="[0-9]{1,15}" inputMode="numeric"><p data-auth-hint="" id="receipt-example">Example: EUR 10.00 = 1000</p></AuthField></>}
+        <AuthField id="receiptThreshold" label="Receipt threshold" aria-describedby="receipt-example" defaultValue="0" inputMode="decimal" maxLength={20}><p data-auth-hint="" id="receipt-example">Expenses of this amount or more need a receipt, for example 25.00. With 0, every expense needs one.</p></AuthField></>}
       {message&&<p ref={messageBox} id="auth-message" tabIndex={-1} data-auth-message={submitFailed?'error':'notice'} role="status" aria-live="polite">{message}</p>}
       {signedOutInvitation?<><Link data-action="primary" href={authHref('/sign-in')}>Sign in</Link><Link data-action="secondary" href={authHref('/sign-up')}>Create account</Link></>
         :<button type="submit" data-action="primary" disabled={busy||(mode==='invitation'&&invitationSession!==true)} aria-busy={busy}>{actions[mode][busy?1:0]}</button>}
