@@ -36,7 +36,7 @@ function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;r
   }
   function change(event:FormEvent<HTMLFormElement>) {
     const target=event.target,elements=event.currentTarget.elements,confirmed=elements.namedItem('rateConfirmed') as HTMLInputElement|null;
-    if(target instanceof HTMLSelectElement&&target.name==='currency'&&line&&target.value!==line.original_currency){
+    if(target instanceof HTMLSelectElement&&target.name==='currency'&&target.value!==line?.original_currency){
       const rate=elements.namedItem('rate') as HTMLInputElement|null,rateDate=elements.namedItem('rateDate') as HTMLInputElement|null;
       if(rate)rate.value='';
       if(rateDate?.value)setField(rateDate,'');

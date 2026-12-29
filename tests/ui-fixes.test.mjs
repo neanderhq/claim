@@ -53,3 +53,8 @@ test('the shared look is the last stylesheet', () => {
   const sheets = [...layout.matchAll(/import "([^"]+\.css)"/g)].map(match => match[1]);
   assert.equal(sheets.at(-1), '../components/house/standard.css');
 });
+
+test('a new currency clears the exchange rate on a new expense too', () => {
+  // The rate of the earlier currency would give a wrong company amount.
+  assert.match(drawer, /target\.name==='currency'&&target\.value!==line\?\.original_currency/);
+});
