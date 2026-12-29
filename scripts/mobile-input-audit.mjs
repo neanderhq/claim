@@ -38,7 +38,10 @@ const pages = [
   ['/forgot-password', 'Reset your password'],
   ['/reset-password?token=browser-test', 'Choose a new password'],
   ['/invitation?token=browser-test', 'Join your company'],
-  [`/claims?id=${reportId}`, 'Your expenses, with the evidence'],
+  ['/', 'Hello, Browser Tester'],
+  ['/claims', 'Expense reports'],
+  [`/claims?id=${reportId}`, 'Travel draft'],
+  [`/claims?id=${reportId}&expense=line-1`, 'Expense 1 · Train'],
   ['/settings', 'Company settings'],
   ['/account', 'Account & security'],
 ];
@@ -51,7 +54,7 @@ export async function auditMobileInputs(page, origin) {
     await page.setViewportSize({ width, height: 844 });
     for (const [path, heading] of pages) {
       await page.goto(new URL(path, origin).href, { waitUntil: 'networkidle' });
-      await page.getByRole('heading', { name: heading }).waitFor();
+      await page.getByRole('heading', { name: heading, exact: true }).waitFor();
       await page.waitForTimeout(50);
       const result = await page.evaluate(() => {
         const controls = [...document.querySelectorAll('input,select,textarea')].filter(el => {
@@ -73,7 +76,7 @@ export async function auditMobileInputs(page, origin) {
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
           }).map(el => {
-            const card = el.closest('.claim-card');
+            const card = el.closest('.claim-card, [role="dialog"]');
             if (!card) return null;
             const inputRect = el.getBoundingClientRect(), cardRect = card.getBoundingClientRect();
             return { name: el.getAttribute('name') || '', inputRight: inputRect.right, cardRight: cardRect.right };

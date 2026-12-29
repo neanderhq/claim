@@ -1,6 +1,13 @@
+import "@fontsource/inter/400.css";
+import "@fontsource/inter/500.css";
+import "@fontsource/inter/600.css";
 import "./globals.css";
-import "./style.css";
+import "./claim.css";
+import "../components/house/motion.css";
+import "../components/house/actions-and-data.css";
+import "../components/house/standard.css";
 import type { ReactNode } from "react";
+import { themeScript } from "../components/house/theme";
 export const metadata = {
   icons: {
     icon: [
@@ -11,5 +18,5 @@ export const metadata = {
   },
  title: { default: 'Workspace · Neander Expense Management', template: '%s · Neander Expense Management' } };
 export default function Layout({ children }: { children: ReactNode }) {
-  return <html lang="en"><body>{children}</body></html>;
+  return <html lang="en" suppressHydrationWarning><head><script dangerouslySetInnerHTML={{__html:themeScript}}/></head><body>{children}</body></html>;
 }

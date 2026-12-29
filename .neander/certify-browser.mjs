@@ -6,7 +6,20 @@ export async function verifyReportDraftRecovery(page, {
 }) {
   const title = page.getByLabel('Report title', { exact: true });
   const comment = page.getByLabel('Add a comment', { exact: true });
-  const company = page.getByLabel('Active company');
+  const company = page.getByRole('button', { name: /^Switch workspace, now / });
+  const companyNames = new Map();
+  const expectCompany = async (id, options) => {
+    await expect(company).toHaveAccessibleName(`Switch workspace, now ${companyNames.get(id)}`, options);
+  };
+  const chooseCompany = async id => {
+    await company.click();
+    await page.getByRole('menuitemradio', { name: companyNames.get(id) }).click();
+  };
+  const readCompanies = async () => {
+    const workspace = await (await page.request.get(origin + '/api/me')).json();
+    for (const membership of workspace.companies) companyNames.set(membership.company_id, membership.name);
+    return workspace.companies;
+  };
   const draftTitle = ' Draft title for the fictional workshop ';
   const draftComment = 'Draft comment for the fictional workshop';
   const reportPath = id => '/claims?' + new URLSearchParams({ id });
@@ -66,7 +79,7 @@ export async function verifyReportDraftRecovery(page, {
         (async () => {
           try {
             await Promise.all([page.waitForRequest(matches), resume()]);
-            await expect(company).toHaveValue(companyId);
+            await expectCompany(companyId);
             await expectEditorsClosed();
           } finally {
             release();
@@ -81,8 +94,9 @@ export async function verifyReportDraftRecovery(page, {
   }
 
   await expect(await signIn()).toBeOK();
+  await readCompanies();
   await page.goto(origin + '/claims');
-  await company.selectOption(companyId);
+  await chooseCompany(companyId);
   await page.goto(origin + targetPath);
   await title.fill(draftTitle);
   await comment.fill(draftComment);
@@ -155,7 +169,7 @@ export async function verifyReportDraftRecovery(page, {
   } finally {
     await page.unroute(workspacePath, workspaceWithoutCompany);
   }
-  await expect(company).toHaveValue(companyId);
+  await expectCompany(companyId);
   console.info('PASS: the same account recovers the open report after a company denial. GET /api/claims 403');
 
   const [expired] = await Promise.all([
@@ -193,8 +207,10 @@ export async function verifyReportDraftRecovery(page, {
   const companyDenial = page.waitForResponse(response => ownerDetail(response.request()) && response.status() === 403);
   await page.context().addCookies(outsiderCookies);
   expect((await (await companyDenial).json()).access).toBe('company');
-  await expectPoll(company).toHaveValue(otherCompanyId);
-  await expect(company.locator('option')).toHaveCount(1);
+  await expectCompany(otherCompanyId, { timeout: 12000 });
+  await company.click();
+  await expect(page.getByRole('menuitemradio')).toHaveCount(1);
+  await page.keyboard.press('Escape');
   await expectPoll(readNotice).toHaveText(missingReport);
   await expectEditorsClosed();
   await expect(page).toHaveURL(origin + targetPath);
@@ -205,7 +221,7 @@ export async function verifyReportDraftRecovery(page, {
   await expect(title).toHaveValue(otherTitle);
   await expect(comment).toHaveValue('');
 
-  await company.selectOption(otherCompanyId);
+  await chooseCompany(otherCompanyId);
   await page.waitForURL(origin + '/claims');
   const [denied] = await Promise.all([
     page.waitForResponse(response => endpoint(new URL(response.url())) &&
@@ -216,7 +232,7 @@ export async function verifyReportDraftRecovery(page, {
   console.info('GET /api/claims 404');
   await expect(readNotice).toHaveText(missingReport);
   await expectEditorsClosed();
-  await company.selectOption(companyId);
+  await chooseCompany(companyId);
   await page.waitForURL(origin + '/claims');
   await page.goto(origin + targetPath);
   await expectDraftsRestored();
@@ -251,6 +267,7 @@ export async function verifyReportDraftRecovery(page, {
   await page.goto(origin + '/claims');
   const newTitle = 'Fictional trip for save feedback';
   const attemptedTitle = 'Fictional trip with revised title';
+  await page.getByRole('button', { name: 'New report', exact: true }).first().click();
   await page.getByLabel('New report title', { exact: true }).fill(newTitle);
   await page.getByRole('button', { name: 'Create draft', exact: true }).click();
   await page.waitForURL(url => url.pathname === '/claims' && url.searchParams.has('id'));

@@ -1,0 +1,446 @@
+/* Import once after the app theme. Keep focus, disabled and sizing behavior
+   on the underlying Button. Apply data-progress-fill to the indicator only. */
+/* Use the same flat blue without giving selection controls the action role. */
+[data-action="primary"], [data-progress-fill="neutral"],
+:is([data-slot="checkbox"], [data-slot="radio-group-item"], [data-slot="switch"])[data-state="checked"],
+[data-slot="checkbox"][data-state="indeterminate"],
+[data-slot="toggle"][data-state="on"] {
+  background-color: #2563eb;
+  background-image: none;
+}
+input:is([type="checkbox"], [type="radio"]) { accent-color: #2563eb; }
+:is([data-slot="checkbox"], [data-slot="radio-group-item"], [data-slot="switch"])[data-state="checked"],
+[data-slot="checkbox"][data-state="indeterminate"],
+[data-slot="toggle"][data-state="on"] {
+  color: white;
+  border-color: #2563eb;
+  &[aria-invalid="true"] { border-color: var(--destructive, #b91c1c); }
+}
+[data-slot="radio-group-item"][data-state="checked"] [data-slot="radio-group-indicator"] svg {
+  fill: currentColor;
+}
+[data-slot="switch"][data-state="checked"] [data-slot="switch-thumb"] {
+  background-color: white;
+}
+[data-action="primary"], [data-action="secondary"] {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-weight: 500;
+  box-shadow: none;
+}
+[data-action="primary"] {
+  border: 0;
+  color: white;
+}
+[data-action="secondary"] {
+  background: var(--background);
+  color: var(--foreground);
+}
+@media (hover: hover) {
+  [data-action="primary"]:hover:where(:not(:disabled, [aria-disabled="true"], [aria-busy="true"])) {
+    background-color: #1d4ed8;
+  }
+  [data-action="secondary"]:hover:where(:not(:disabled, [aria-disabled="true"])) {
+    background: var(--muted);
+  }
+}
+[data-action="primary"]:active:where(:not(:disabled, [aria-disabled="true"], [aria-busy="true"])) {
+  background-color: #1e40af;
+}
+[data-action="secondary"]:active:where(:not(:disabled, [aria-disabled="true"])) {
+  background: var(--accent);
+}
+
+/* Scoped to the chart container or progress indicator. */
+[data-chart-palette], [data-progress-fill] {
+  --healthy: #237657;
+  --warning: #996106;
+  --critical: #b34048;
+}
+[data-progress-fill="healthy"] { background: var(--healthy); }
+[data-progress-fill="warning"] { background: var(--warning); }
+[data-progress-fill="critical"] { background: var(--critical); }
+
+[data-chart-palette="green"] {
+  --series-1: #58947e;
+  --series-2: #31745e;
+  --series-3: #164f42;
+}
+[data-chart-palette="cool"] {
+  --series-1: #456fa5;
+  --series-2: #7963a3;
+  --series-3: #ad587f;
+}
+.dark :is([data-chart-palette], [data-progress-fill]) {
+  --healthy: #66ba94;
+  --warning: #e2ad60;
+  --critical: #f18a92;
+}
+.dark [data-chart-palette="green"] {
+  --series-1: #639e87;
+  --series-2: #87c3aa;
+  --series-3: #b1dfc8;
+}
+.dark [data-chart-palette="cool"] {
+  --series-1: #86b2df;
+  --series-2: #b29ada;
+  --series-3: #df94b6;
+}
+/* Replace the outer halo only where a visible cue takes its place. */
+@media (forced-colors: none) {
+  :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]), textarea, select,
+      [data-slot="select-trigger"], [data-focus-field]):focus,
+  [data-focus-field]:focus-within {
+    outline: none;
+    box-shadow: none;
+    border-color: var(--field-focus, #c4c4c4);
+  }
+  .dark { --field-focus: #575757; }
+  [data-focus-field] :is(input, textarea):focus {
+    border-color: transparent;
+    outline: none;
+    box-shadow: none;
+  }
+  :is(input, textarea, select, [data-slot="select-trigger"], [data-focus-field])[aria-invalid="true"]:focus-within {
+    border-color: var(--destructive, #b91c1c);
+    box-shadow: inset 0 -2px var(--field-focus, #c4c4c4);
+  }
+  a[href]:not([data-action], [aria-label], [data-slot="sidebar-menu-button"]):focus-visible {
+    outline: none;
+    box-shadow: none;
+    text-decoration: underline 2px;
+    text-underline-offset: 3px;
+  }
+  :is(button, a[href][aria-label], [data-slot="sidebar-menu-button"], [data-action], [role="button"], [role="tab"], [role="menuitem"],
+      [role="option"], [role="switch"], [role="checkbox"], [role="radio"],
+      input[type="submit"], input[type="reset"], input[type="button"]):not([data-slot="select-trigger"], [data-focus-field]):focus-visible {
+    outline: none;
+    box-shadow: inset 0 -2px currentColor;
+  }
+}
+/* Keep the deepest blue stop distinguishable from the unfilled track. */
+.dark [data-progress-track] { background: #171717; }
+
+/* Status labels only. Unknown states inherit the neutral pair. */
+[data-status-badge] {
+  background: #f1f3f5;
+  color: #39434f;
+  border-color: transparent;
+  box-shadow: none;
+}
+[data-status-badge="info"]     { background: #e5effb; color: #204e83; }
+[data-status-badge="success"]  { background: #e1f3e9; color: #185c40; }
+[data-status-badge="warning"]  { background: #fff1d5; color: #794705; }
+[data-status-badge="critical"] { background: #fce7e7; color: #982c34; }
+.dark [data-status-badge] { background: #2b2e33; color: #cbd2da; }
+.dark [data-status-badge="info"]     { background: #172a45; color: #a5cbf7; }
+.dark [data-status-badge="success"]  { background: #12301f; color: #94dab4; }
+.dark [data-status-badge="warning"]  { background: #38290c; color: #f4cb82; }
+.dark [data-status-badge="critical"] { background: #411c20; color: #f5b0b5; }
+[data-status-badge] svg { color: inherit; }
+
+/* A count beside a tab, filter or section label. One digit is a circle; more digits widen it. */
+[data-count-badge] {
+  display: inline-grid; place-items: center; flex: none; box-sizing: border-box;
+  min-width: 20px; height: 20px; margin-inline-start: 6px; padding-inline: 6px;
+  border-radius: 999px; vertical-align: middle;
+  background: color-mix(in srgb, var(--foreground) 9%, transparent);
+  color: color-mix(in srgb, var(--foreground) 78%, transparent);
+  font-size: 12px; font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums;
+}
+/* Centers the digits themselves, not the empty space a font keeps under them. */
+@supports (text-box: trim-both cap alphabetic) { [data-count-badge] { text-box: trim-both cap alphabetic; } }
+
+/* Disclosures stay mounted while closing. Keep motion local to the moving part. */
+[data-disclosure] { display: grid; grid-template-rows: 0fr; }
+[data-disclosure="open"] { grid-template-rows: 1fr; }
+[aria-expanded="true"] > [data-disclosure-icon] { transform: rotate(180deg); }
+[data-loader="shimmer"] {
+  animation: none;
+  background-color: var(--muted);
+}
+@keyframes ui-loader-spin { to { transform: rotate(1turn); } }
+@keyframes ui-loader-shimmer { from { background-position: 150% 0; } to { background-position: -50% 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  [data-disclosure] { transition: grid-template-rows 200ms ease-in-out; }
+  [data-disclosure-icon] { transition: transform 200ms ease-in-out; }
+  [data-loader="spin"] { animation: ui-loader-spin 1.2s linear infinite; }
+  [data-loader="shimmer"] {
+    background-image: linear-gradient(100deg, transparent 35%, color-mix(in srgb, var(--foreground) 6%, transparent) 50%, transparent 65%);
+    background-size: 200% 100%;
+    animation: ui-loader-shimmer 1.6s ease-in-out infinite;
+  }
+}
+
+/* Local role colors. Keep the shell theme and segmented controls unchanged. */
+:where([data-ui="destination"], [data-slide-mark], [data-widget-icon], [data-notice], [data-date-caption]) {
+  --ui-blue: #1d4ed8;
+  --ui-blue-soft: #eff6ff;
+  --ui-red: #991b1b;
+  --ui-red-soft: #fee2e2;
+  --ui-teal: #0f766e;
+  --ui-amber: #92400e;
+}
+.dark :where([data-ui="destination"], [data-slide-mark], [data-widget-icon], [data-notice], [data-date-caption]) {
+  --ui-blue: #93c5fd;
+  --ui-blue-soft: #172554;
+  --ui-red: #fecaca;
+  --ui-red-soft: #501b22;
+  --ui-teal: #5eead4;
+  --ui-amber: #fcd34d;
+}
+[data-ui="destination"]:is([aria-current="page"], [data-active="true"]) {
+  background-color: var(--ui-blue-soft);
+}
+[data-widget-icon="work"] { color: var(--ui-blue); }
+[data-widget-icon="attention"] { color: var(--ui-amber); }
+[data-widget-icon="complete"] { color: var(--ui-teal); }
+[data-widget-icon][data-tile] {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  padding: 6px;
+  border-radius: 8px;
+}
+[data-date-caption], [data-notice] { color: var(--ui-red); }
+[data-notice] {
+  margin-inline-start: auto;
+  background-color: var(--ui-red-soft);
+  border-radius: 999px;
+  min-width: 18px;
+  padding-inline: 5px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+[data-inset-card] { --card-inset: 1.5rem; }
+[data-inset-card] > [data-inset-row] { padding-inline: var(--card-inset); }
+@media (max-width: 639px) {
+  [data-inset-card] { --card-inset: 1rem; }
+}
+
+[data-report-toolbar], [data-report-fields], [data-report-actions] {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+[data-report-fields] > div { display: grid; gap: 6px; }
+[data-report-fields] > div > button { font-weight: 400; box-shadow: none; }
+[data-report-actions] { margin-inline-start: auto; }
+@media (max-width: 639px) {
+  [data-report-fields], [data-report-actions] { width: 100%; }
+  [data-report-fields] > div, [data-report-actions] > button { flex: 1 1 9rem; }
+}
+
+/* Map these hooks in the app shell, including Attio workspace switchers. */
+[data-nav-brand] {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-inline: 16px;
+  gap: 8px;
+}
+[data-nav-brand] [data-workspace-trigger] {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  align-items: center;
+  padding-inline: 0;
+  gap: 8px;
+}
+[data-nav-brand] [data-ui="rail-toggle"] { margin-inline-start: auto; }
+[data-nav-group] { display: flex; flex-direction: column; gap: 4px; }
+[data-nav-group] [data-ui="destination"] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding-inline: 12px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+[data-nav-group] [data-ui="destination"] > svg:first-of-type {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  stroke-width: 1.65;
+}
+
+[data-selection-line] { display: flex; align-items: center; margin-block-end: 12px; }
+[data-record-check] { width: 16px; height: 16px; flex: none; }
+[data-record-field] { height: 32px; padding-inline: 10px; gap: 6px; }
+@media (hover: hover) and (pointer: fine) {
+  :is([data-record-row], [data-board-card]):not(:hover,:focus-within) [data-row-more]:not([data-state="open"]) {
+    opacity: 0;
+  }
+}
+@media (any-pointer: coarse) {
+  [data-record-field] { min-height: 44px; }
+  :is([data-record-row], [data-board-card]) [data-row-more] { opacity: 1 !important; }
+}
+
+[data-drop-slot] { height: 12px; display: grid; align-items: center; pointer-events: none; }
+[data-drop-slot="ready"]::after {
+  content: "";
+  border-block-start: 1px dashed var(--muted-foreground);
+}
+[data-drop-slot="ready"][data-target="true"]::after {
+  border-block-start: 3px solid #2563eb;
+}
+[data-field-trigger] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline-end: 12px;
+}
+[data-field-trigger] :is([data-chevron], svg.lucide-chevron-down) {
+  stroke-width: 2;
+  width: 16px;
+  height: 16px;
+  margin-inline-start: auto;
+  flex: none;
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+[data-search-heading] {
+  margin: 0;
+  padding-block: 16px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+[data-sidebar-search] { box-shadow: 0 1px 2px rgb(0 0 0 / 4%); }
+
+/* View switcher inside a wrapping toolbar */
+[data-field-trigger]:has(> [data-view-label]) {
+  width: max-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 2.25rem;
+}
+[data-field-trigger] > [data-view-label] {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+[data-field-trigger] > svg { flex-shrink: 0; }
+
+[data-slot="checkbox"] {
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  flex: none;
+  border-radius: 4px;
+}
+
+[data-table-frame] thead th {
+  font-weight: 500;
+  font-synthesis: none;
+  text-shadow: none;
+  -webkit-text-stroke-width: 0;
+}
+
+[data-panel-grid], [data-short-fields], [data-document-stack] {
+  display: grid;
+  align-items: start;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+[data-panel-grid] {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+}
+[data-short-fields] {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+[data-document-stack] { max-width: 72ch; margin-inline: auto; }
+[data-backlinks-heading] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+[data-short-fields] > *, [data-panel-grid] > * { min-width: 0; }
+[data-short-fields] [data-field-trigger] { width: 100%; }
+
+/* Put data-editor-content on the inner content, not the tools wrapper. */
+[data-editor-block] { position: relative; padding-inline-start: 0; }
+[data-block-tools] { display: flex; gap: 4px; }
+[data-block-tools] button {
+  display: grid;
+  place-items: center;
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--muted-foreground, #737373);
+}
+[data-block-tools] svg { width: 16px; height: 16px; }
+[data-block-tools] button:is(:hover, :focus-visible) {
+  color: var(--foreground, currentColor);
+  background: var(--muted, transparent);
+}
+/* Opt in only when the writing column has a free leading gutter. */
+@media (hover: hover) and (pointer: fine) {
+  [data-editor-block][data-has-gutter] > [data-block-tools] {
+    position: absolute;
+    inset-inline-end: 100%;
+    inset-block-start: 0;
+    padding-inline-end: 4px;
+  }
+  [data-editor-block][data-has-gutter]:not(:hover, :focus-within, [data-dragging]) > [data-block-tools] {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+@media (pointer: coarse) {
+  [data-block-tools] button { min-inline-size: 44px; min-block-size: 44px; }
+}
+
+/* Single-select fields keep the native picker and keyboard behavior. */
+body select:not([multiple]):is(:not([size]),[size="1"],[size="0"]) {
+  appearance: none;
+  padding-inline-end: 36px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 16px 16px;
+  text-overflow: ellipsis;
+}
+body select:not([multiple]):dir(rtl) { background-position: left 12px center; }
+@media (forced-colors: active) {
+  body select:not([multiple]):is(:not([size]),[size="1"],[size="0"]) {
+    appearance: auto;
+    background-image: none;
+    padding-inline-end: 0;
+  }
+}
+
+/* Dashboard and collection defaults */
+a[href]:not(:hover):not(:focus-visible) { text-decoration-line: none; }
+[data-widget-icon="work"] { --ui-blue: #2563eb; }
+[data-widget-icon="time"] { color: var(--ui-teal); }
+[data-widget-icon="status"] { --ui-violet: #7c3aed; color: var(--ui-violet); }
+.dark [data-widget-icon="status"] { --ui-violet: #c4b5fd; }
+[data-title-expand]:not(:hover):not(:focus-visible) {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+[data-title-expand] { padding: 0; min-inline-size: 24px; min-block-size: 24px; }
+[data-title-expand] svg { width: 14px; height: 14px; }
+@media (pointer: coarse) {
+  [data-title-expand] { min-inline-size: 44px; min-block-size: 44px; }
+}
+[data-time-slot][aria-pressed="true"] {
+  border: 1px solid #2563eb;
+}
+[data-time-slot][aria-pressed="true"]:not(:focus-visible) {
+  box-shadow: none;
+}

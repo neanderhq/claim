@@ -40,19 +40,20 @@ try {
   await page.waitForURL(url => url.pathname === '/sign-in' && url.searchParams.get('next') === `/invitation?token=${token}`);
   assert.match(page.url(), /\/sign-in\?next=%2Finvitation%3Ftoken%3Dinvite-browser-token$/);
   await page.getByLabel('Email address').fill('member@example.test');
-  await page.getByLabel('Password').fill('a-long-test-password');
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByLabel('Password', { exact: true }).fill('a-long-test-password');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.waitForURL(`${origin}/invitation?token=${token}`);
 
   await page.goto(`${origin}/claims?id=report-visible`);
   await page.getByRole('heading', { name: 'Visible email report' }).waitFor();
-  const lineForm = page.locator('article.claim-card form').first();
-  await page.waitForFunction(() => { const form = document.querySelector('article.claim-card form'); return form?.querySelector('[name="rate"]')?.value === '' && form?.querySelector('[name="rateDate"]')?.value === ''; });
-  assert.equal(await lineForm.getByLabel(/Manual rate:/).inputValue(), '');
-  assert.equal(await lineForm.getByLabel('Rate date (required for foreign currency)').inputValue(), '');
+  await page.getByRole('button', { name: 'Open expense 1, Coffee' }).click();
+  const lineForm = page.locator('#expense-form');
+  await page.waitForFunction(() => { const form = document.querySelector('#expense-form'); return form?.querySelector('[name="rate"]')?.value === '' && form?.querySelector('[name="rateDate"]')?.value === ''; });
+  assert.equal(await lineForm.getByLabel('Exchange rate').inputValue(), '');
+  assert.equal(await lineForm.getByLabel('Rate date').inputValue(), '');
   await lineForm.getByLabel('Original currency').selectOption('USD');
-  assert.equal(await lineForm.getByLabel(/Manual rate:/).inputValue(), '');
-  assert.equal(await lineForm.getByLabel('Rate date (required for foreign currency)').inputValue(), '');
+  assert.equal(await lineForm.getByLabel('Exchange rate').inputValue(), '');
+  assert.equal(await lineForm.getByLabel('Rate date').inputValue(), '');
   await page.goto(`${origin}/claims?id=report-other-company`);
   await page.getByRole('status').getByText('Report not found or you do not have access to it.').waitFor();
 

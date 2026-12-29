@@ -1,0 +1,27 @@
+/* What only this app needs. The house look comes from components/house. */
+:root { --product-mark: #0c6b53; }
+
+/* A label above its control. */
+.claim-field { display: grid; gap: 8px; min-width: 0; font-size: 14px; line-height: 20px; font-weight: 500; }
+.claim-field > :is(input, select, textarea) { font-weight: 400; }
+.claim-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); align-items: start; gap: 16px; min-width: 0; }
+
+/* The browser's list and date field look like every other field. */
+.claim-select { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; height: 36px; padding: 0 12px; border: 1px solid var(--input); border-radius: 8px; background-color: var(--card); color: var(--foreground); font: inherit; font-weight: 400; cursor: pointer; }
+.claim-select:disabled { opacity: .5; cursor: not-allowed; }
+input[type="date"] { -webkit-appearance: none; appearance: none; min-width: 0; max-width: 100%; inline-size: 100%; text-align: left; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }
+.dark { color-scheme: dark; }
+@media (max-width: 767px) { .claim-select { height: 44px; font-size: 16px; } }
+
+/* A row that opens a record shows where the keyboard is. */
+[data-record-row]:focus-within { background: var(--secondary); }
+
+/* The list of settings pages: beside the page on a wide window, one scrolling row above it on a phone. */
+.claim-sections { display: flex; gap: 4px; min-width: 0; }
+.claim-sections a { display: flex; align-items: center; flex: none; min-height: 36px; padding: 0 12px; border-radius: 8px; color: var(--muted-foreground); font-size: 14px; line-height: 20px; font-weight: 500; white-space: nowrap; transition: color 200ms, background 200ms; }
+.claim-sections a:hover { background: var(--secondary); color: var(--foreground); }
+.claim-sections a[aria-current="page"] { background: var(--nav-active); color: var(--foreground); }
+.claim-sections > [data-slide-mark] { border-radius: 8px; background: var(--nav-active); }
+@media (min-width: 901px) { .claim-sections { flex-direction: column; width: 208px; flex: none; } }
+@media (max-width: 900px) { .claim-sections { margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections a { min-height: 44px; } }

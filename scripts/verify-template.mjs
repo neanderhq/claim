@@ -133,11 +133,11 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   const recovered=(await db.query('SELECT status,attempts,last_error FROM receipt_jobs WHERE receipt_id=$1',[reports[0].receiptId])).rows[0];
   assert.deepEqual(recovered,{status:'ok',attempts:1,last_error:null});
   browser=await chromium.launch();const context=await browser.newContext({viewport:{width:1500,height:1000},ignoreHTTPSErrors:true,storageState:await admin.storageState()});const page=await context.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
-  await page.goto(origin+'/claims');await page.getByRole('heading',{name:'Your expenses, with the evidence',exact:true}).waitFor();await page.getByText('6 matching reports',{exact:true}).waitFor();
+  await page.goto(origin+'/claims');await page.getByRole('heading',{name:'Expense reports',exact:true}).waitFor();await page.getByText('6 matching reports',{exact:true}).waitFor();
   if(capture){await mkdir(join(capture,'screenshots'),{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:join(capture,'thumbnail.png'),animations:'disabled',fullPage:true});}
-  await page.goto(origin+'/claims?id='+reports[0].id);await page.getByRole('heading',{name:reports[0].title,exact:true}).waitFor();await page.getByRole('button',{name:'Download original',exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:reports[0].title,exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
-  await page.goto(origin+'/claims?id='+reports[3].id);await page.getByRole('heading',{name:reports[3].title,exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:reports[3].title,exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','review.png'),animations:'disabled'});}
-  await page.goto(origin+'/settings');await page.getByRole('heading',{name:'People & permissions',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.getByRole('heading',{name:'People & permissions',exact:true}).evaluate(element=>element.scrollIntoView({block:'start'}));await page.evaluate(()=>window.scrollBy(0,-32));await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
+  await page.goto(origin+'/claims?id='+reports[0].id);await page.getByRole('heading',{name:reports[0].title,exact:true}).waitFor();await page.getByRole('button',{name:/^Open expense 1,/}).click();await page.getByRole('button',{name:'Download original',exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
+  await page.goto(origin+'/claims?id='+reports[3].id);await page.getByRole('heading',{name:reports[3].title,exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','review.png'),animations:'disabled'});}
+  await page.goto(origin+'/settings?section=people');await page.getByRole('heading',{name:'People & permissions',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
   await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();await browser.close();browser=undefined;
   const batch=await json(await finance.post('/api/export',{data:{}}));assert.equal(batch.reportCount,1);for(const format of ['csv','pdf']){const exported=await finance.get(`/api/export?id=${batch.id}&format=${format}`);assert.equal(exported.status(),200);assert.ok((await exported.body()).length>100);}
   const financeBrowser=await chromium.launch();
@@ -171,7 +171,7 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   await enrollmentPage.waitForURL(url=>url.pathname==='/sign-up'&&url.searchParams.get('next')===invitationURL.pathname+invitationURL.search);
   const signupPageURL=new URL(enrollmentPage.url());
   await expect(enrollmentPage.getByLabel('Your name')).toHaveCount(0);
-  await expect(enrollmentPage.getByLabel('Password')).toHaveCount(0);
+  await expect(enrollmentPage.getByLabel('Password',{exact:true})).toHaveCount(0);
   await enrollmentPage.getByLabel('Email address').fill(invitee);
   const submitSignup=enrollmentPage.getByRole('button',{name:'Create account',exact:true});
   await submitSignup.click();
@@ -191,7 +191,7 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   await enrollmentPage.goto(enrollmentURL.href);
   await enrollmentPage.getByLabel('Email address').fill(invitee);
   await enrollmentPage.getByLabel('Your name').fill('Template invitee');
-  await enrollmentPage.getByLabel('Password').fill(randomUUID());
+  await enrollmentPage.getByLabel('Password',{exact:true}).fill(randomUUID());
   await submitSignup.click();
   await enrollmentPage.waitForURL(url=>url.href===invitationURL.href);
   await expect(enrollmentPage.getByRole('button',{name:'Accept invitation',exact:true})).toBeEnabled();

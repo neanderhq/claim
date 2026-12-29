@@ -1,0 +1,139 @@
+'use client';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Download, FileText, RotateCw, TriangleAlert } from 'lucide-react';
+import { Badge, type Tone } from '../components/ui/badge';
+import { Button } from '../components/ui/button';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
+import { decimalAmount } from '../lib/expense-money';
+import { readLineDraft, restoreDraft, saveThenClear, writeLineDraft, type DraftElements } from '../lib/line-draft-storage';
+import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
+import { CheckField, Confirm, Field, formatDay, NativeSelect, stateLabel, TextField } from './parts';
+import type { Report } from './report-parts';
+
+const formId='expense-form';
+function LineForm({line,report,categories,centers,save,storageKey}:{line?:Line;report:Report;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;storageKey:string}) {
+  const form=useRef<HTMLFormElement>(null);
+  const savedCurrency=line?.original_currency,savedRate=line?.rate;
+  useEffect(()=>{
+    try {
+      const values=readLineDraft(sessionStorage,storageKey);
+      if(values&&form.current){
+        if(savedCurrency&&values.currency!==savedCurrency&&savedCurrency===report.currency&&savedRate==='1'&&values.rate==='1'){values.rate='';values.rateDate='';values.rateConfirmed='false';}
+        restoreDraft(form.current.elements as unknown as DraftElements,values);
+      }
+    } catch {/* Storage may be unavailable; manual entry remains usable. */}
+  },[storageKey,savedCurrency,savedRate,report.currency]);
+  function read(element:HTMLFormElement) {
+    const values:Record<string,unknown>={...Object.fromEntries(new FormData(element))};
+    values.billable=(element.elements.namedItem('billable') as HTMLInputElement).checked;
+    return values;
+  }
+  function change(event:FormEvent<HTMLFormElement>) {
+    const target=event.target,elements=event.currentTarget.elements,confirmed=elements.namedItem('rateConfirmed') as HTMLInputElement|null;
+    if(target instanceof HTMLSelectElement&&target.name==='currency'&&line&&target.value!==line.original_currency){
+      const rate=elements.namedItem('rate') as HTMLInputElement|null,rateDate=elements.namedItem('rateDate') as HTMLInputElement|null;
+      if(rate)rate.value='';
+      if(rateDate)rateDate.value='';
+      if(confirmed)confirmed.value='false';
+    } else if(target instanceof HTMLInputElement&&target.name==='rate'&&confirmed)confirmed.value='true';
+    try{writeLineDraft(sessionStorage,storageKey,read(event.currentTarget));}catch{/* The form remains usable without browser storage. */}
+  }
+  async function submit(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values=read(event.currentTarget);
+    const saveValues=(draft:Record<string,unknown>)=>save({...draft,action:'line',lineId:line?.id});
+    try{writeLineDraft(sessionStorage,storageKey,values);await saveThenClear(saveValues,sessionStorage,storageKey);}
+    catch{/* Storage may be unavailable; submit the current form values anyway. */await saveValues(values);}
+  }
+  return <form ref={form} id={formId} method="post" onSubmit={submit} onChange={change} className="grid gap-4"><input type="hidden" name="rateConfirmed" defaultValue="false"/>
+    <div className="claim-form"><TextField name="merchant" label="Merchant" defaultValue={line?.merchant} maxLength={160}/><TextField name="expenseDate" label="Expense date" type="date" defaultValue={line?.expense_date?.slice(0,10)}/></div>
+    <div className="claim-form"><TextField name="amount" label="Original amount" hint="Decimal, no separators: 1250.50" inputMode="decimal" defaultValue={line?.original_amount??(line?.original_minor?decimalAmount(line.original_minor,line.original_currency):'')} maxLength={40}/>
+      <Field label="Original currency"><NativeSelect name="currency" defaultValue={line?.original_currency||report.currency}>{Intl.supportedValuesOf('currency').map(code=><option key={code}>{code}</option>)}</NativeSelect></Field></div>
+    <div className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one unit of the original currency, up to 12 decimals.`} inputMode="decimal" defaultValue={line?.rate||''} maxLength={40}/><TextField name="rateDate" label="Rate date" hint="Required for a foreign currency." type="date" defaultValue={line?.rate_date?.slice(0,10)}/></div>
+    <TextField name="purpose" label="Business purpose" defaultValue={line?.purpose} maxLength={2000}/>
+    <div className="claim-form"><Field label="Category"><NativeSelect name="categoryId" defaultValue={line?.category_id||''}><option value="">Choose category</option>{categories.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</NativeSelect></Field>
+      <Field label="Cost center"><NativeSelect name="costCenterId" defaultValue={line?.cost_center_id||''}><option value="">None</option>{centers.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}</NativeSelect></Field></div>
+    <TextField name="notes" label="Notes" defaultValue={line?.notes} maxLength={4000}/>
+    <CheckField name="billable" label="Billable" defaultChecked={line?.billable}/>
+  </form>;
+}
+
+// The server names the missing fields as it stores them.
+const plainWords=(text:string)=>text.replace(/\b[a-z]+(?:_[a-z]+)+\b/g,name=>name.replace(/_id$/,'').replaceAll('_',' '));
+
+function Section({title,children}:{title:string;children:ReactNode}) { return <section className="grid gap-3 border-t border-(--edge) px-6 py-5"><h3 className="text-sm font-semibold">{title}</h3>{children}</section>; }
+// What happened when the text was read from the file.
+const reading:Record<string,[string,Tone]>={ok:['Text read','success'],uncertain:['Check the values','warning'],failed:['Not readable','critical'],queued:['Waiting','info'],running:['Reading','info']};
+const fileSize=(size:number)=>size<1000?`${size} bytes`:size<1000000?`${Math.round(size/1000)} KB`:`${(size/1000000).toFixed(1)} MB`;
+
+function ReceiptItem({receipt,canEdit,busy,open,use}:{receipt:Receipt;canEdit:boolean;busy:boolean;open:(retry?:boolean)=>void;use:(field:string)=>void}) {
+  return <li className="grid gap-3 rounded-lg border p-4 text-sm">
+    <div className="flex flex-wrap items-center gap-3"><span data-row-icon=""><FileText aria-hidden="true"/></span>
+      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{receipt.filename}</span><span className="block text-xs text-muted-foreground">{fileSize(receipt.size)} · attempt {receipt.attempts}/3</span></span>
+      <Badge tone={reading[receipt.status]?.[1]??'info'}>{reading[receipt.status]?.[0]??stateLabel(receipt.status)}</Badge></div>
+    {receipt.last_error&&<p className="text-muted-foreground">{receipt.last_error} Manual entry is always available.</p>}
+    {receipt.result&&<><dl className="grid gap-2">{['merchant','date','amount','currency'].map(field=>{const candidate=receipt.result?.[field];return <div key={field} className="flex min-h-8 items-center gap-3"><dt className="w-20 flex-none text-muted-foreground">{stateLabel(field)}</dt>
+      <dd className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={candidate?.source||undefined}>{candidate?.value||'Not recognized'}<span className="block text-xs text-muted-foreground">{candidate?.confidence||0}% · {candidate?.state||'failed'}</span></dd>
+      {canEdit&&candidate?.value&&candidate.state!=='failed'&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>use(field)}>Use {field}</Button>}</div>;})}</dl>
+      {canEdit&&<p className="text-xs text-muted-foreground">A suggestion fills an empty field. Your existing entries stay unchanged.</p>}</>}
+    <div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open()}><Download aria-hidden="true"/>Download original</Button>
+      {canEdit&&['failed','uncertain'].includes(receipt.status)&&receipt.attempts<3&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open(true)}><RotateCw aria-hidden="true"/>Retry local extraction</Button>}</div>
+    <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">SHA256 {receipt.sha256}</p>
+  </li>;
+}
+
+function UploadForm({busy,upload}:{busy:boolean;upload:(event:FormEvent<HTMLFormElement>)=>void}) {
+  const camera=useRef<HTMLInputElement>(null),picker=useRef<HTMLInputElement>(null);
+  const [locale,setLocale]=useState('en-GB');
+  // Both ways put the file in the one field the form sends.
+  function take() {
+    const files=camera.current?.files;
+    if(files?.length&&picker.current)picker.current.files=files;
+  }
+  return <form method="post" onSubmit={upload} className="grid gap-4">
+    <TextField ref={picker} label="Choose a receipt" hint="JPEG, PNG or PDF, up to 10 MB." name="file" type="file" accept="image/jpeg,image/png,application/pdf" required/>
+    <div className="claim-form"><Field label="Date format"><NativeSelect name="locale" value={locale} onChange={event=>setLocale(event.target.value)}><option value="en-GB">Day / month / year</option><option value="en-US">Month / day / year</option><option value="it-IT">Italian</option><option value="de-DE">German</option></NativeSelect></Field>
+      <div className="flex flex-wrap gap-2 self-end"><input ref={camera} type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take a photo" tabIndex={-1} className="sr-only" onChange={take}/>
+        <Button type="button" variant="outline" className="md:hidden" disabled={busy} onClick={()=>camera.current?.click()}>Take a photo</Button>
+        <Button type="submit" variant="outline" disabled={busy}>Upload receipt</Button></div></div>
+  </form>;
+}
+
+/** One expense over its report: its fields, what needs a review and its receipts. */
+export function ExpenseDrawer({open,close,expense,detail,listing,save,busy,upload,receiptAction,storageKey,feedback}:{
+  open:boolean;close:()=>void;expense:string|null;detail:Detail;listing:Listing;save:Save;busy:boolean;
+  upload:(event:FormEvent<HTMLFormElement>,lineId:string)=>void;receiptAction:(receipt:Receipt,retry?:boolean)=>void;storageKey:string;feedback:ReactNode;
+}) {
+  const index=detail.lines.findIndex(item=>item.id===expense),line=index<0?undefined:detail.lines[index];
+  const {report,canEdit}=detail,adding=expense==='new';
+  const receipts=detail.receipts.filter(item=>item.line_id===line?.id),exceptions=detail.exceptions.filter(item=>item.lineId===line?.id);
+  const title=line?`Expense ${index+1} · ${line.merchant||'Incomplete merchant'}`:adding?'Add an expense':'Expense';
+  const name=(items:Named[],id?:string|null)=>items.find(item=>item.id===id)?.name??'—';
+  return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer className="w-[min(calc(100vw-24px),680px)]">
+    <header className="flex-none border-b border-(--edge) px-6 py-4 pr-14"><DialogTitle>{title}</DialogTitle>
+      <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${decimalAmount(line.company_minor,line.company_currency)} ${line.company_currency}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
+    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      {canEdit?<div className="px-6 py-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
+        :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 py-5 text-sm">{[
+          ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_amount} ${line.original_currency}`:'—'],['Business purpose',line.purpose||'—'],
+          ['Category',name(listing.categories,line.category_id)],['Cost center',name(listing.costCenters,line.cost_center_id)],['Billable',line.billable?'Yes':'No'],['Notes',line.notes||'—'],
+        ].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd></div>)}</dl>}
+      {exceptions.length>0&&<Section title="Review needed">{exceptions.map(item=><div key={item.type} className="grid gap-3 rounded-lg border p-4 text-sm">
+        <p className="flex items-center gap-2 font-medium"><TriangleAlert aria-hidden="true" data-widget-icon="attention" className="size-4 shrink-0"/>{item.severity==='block'?'Needs review':'Possible duplicate'}</p>
+        <p className="text-muted-foreground">{plainWords(item.message)}</p>
+        {item.decision?<p>Reviewed with reason: {item.decision.reason}</p>:detail.canOverride&&item.overridable?<form method="post" className="flex flex-wrap items-end gap-3" onSubmit={event=>{event.preventDefault();void save({action:'override',lineId:item.lineId,type:item.type,evidence:item.evidence,reason:new FormData(event.currentTarget).get('reason')});}}>
+          <TextField name="reason" label="Review reason" maxLength={2000} className="flex-[1_1_14rem]"/><Button type="submit" variant="outline" disabled={busy}>Record review reason</Button></form>
+          :<p className="text-muted-foreground">{item.overridable?'An authorized manager or finance reviewer can record a reason.':'Complete the missing fields.'}</p>}</div>)}</Section>}
+      {line&&(canEdit||receipts.length>0)&&<Section title="Receipts">
+        {receipts.length>0&&<ul className="grid gap-3">{receipts.map(receipt=><ReceiptItem key={receipt.id} receipt={receipt} canEdit={canEdit} busy={busy} open={retry=>receiptAction(receipt,retry)} use={field=>void save({action:'apply_ocr',lineId:line.id,receiptId:receipt.id,fields:[field]})}/>)}</ul>}
+        {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={event=>upload(event,line.id)}/>}</Section>}
+    </div>
+    <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">
+      {canEdit&&line&&<Confirm trigger={<Button type="button" variant="ghost" className="-ml-3 text-destructive" disabled={busy}>Remove expense</Button>} title="Remove this expense?" description="It leaves the report together with its receipts." action="Remove expense" onConfirm={()=>void save({action:'remove_line',lineId:line.id},close)}/>}
+      <span className="flex-1"/>
+      <DialogClose asChild><Button type="button" variant="outline" className={canEdit&&line?'max-sm:hidden':undefined}>{canEdit?'Cancel':'Close'}</Button></DialogClose>
+      {canEdit&&<Button type="submit" form={formId} disabled={busy}>{line?'Save expense':'Add expense'}</Button>}
+    </footer>
+    {feedback}
+  </DialogContent></Dialog>;
+}

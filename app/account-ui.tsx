@@ -1,0 +1,60 @@
+'use client';
+import Link from 'next/link';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { MailWarning, Plus } from 'lucide-react';
+import { Badge } from '../components/ui/badge';
+import { Button } from '../components/ui/button';
+import { Card } from '../components/ui/card';
+import { PageHeading, PanelHeading } from '../components/house/app-shell';
+import { PendingLabel, Shimmer } from '../components/house/motion';
+import { SecretInput } from '../components/house/secret-input';
+import { api } from './api-client';
+import { Confirm, formatTime, Notice } from './parts';
+import { useWorkspace } from './workspace';
+
+type Session={id:string;token:string;userAgent?:string;createdAt:string;expiresAt:string};
+function device(userAgent?:string) {
+  if(!userAgent)return 'Unknown device';
+  const browser=/Edg\//.test(userAgent)?'Edge':/Firefox\//.test(userAgent)?'Firefox':/Chrome\//.test(userAgent)?'Chrome':/Safari\//.test(userAgent)?'Safari':'';
+  const system=/iPhone|iPad/.test(userAgent)?'iOS':/Android/.test(userAgent)?'Android':/Mac OS X/.test(userAgent)?'macOS':/Windows/.test(userAgent)?'Windows':/Linux/.test(userAgent)?'Linux':'';
+  return browser&&system?`${browser} on ${system}`:browser||system||userAgent;
+}
+
+export function AccountScreen() {
+  const {user,load}=useWorkspace(),[sessions,setSessions]=useState<Session[]|null>(null),[notice,setNotice]=useState(''),[busy,setBusy]=useState('');
+  const loadSessions=useCallback(async()=>{try{setSessions(await api('/api/auth/list-sessions'));}catch(error){setSessions(list=>list??[]);setNotice((error as Error).message);}},[]);
+  useEffect(()=>{void Promise.resolve().then(loadSessions);},[loadSessions]);
+  async function run(path:string,body:unknown,message:string,form?:HTMLFormElement) {
+    setBusy(path);setNotice('');
+    try {await api(path,body);setNotice(message);form?.reset();await load();await loadSessions();}
+    catch(error){setNotice((error as Error).message);}
+    finally{setBusy('');}
+  }
+  function changePassword(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form=event.currentTarget;
+    void run('/api/auth/change-password',Object.fromEntries(new FormData(form)),'Password changed. Other sessions have been revoked.',form);
+  }
+  if(!user)return null;
+  return <><PageHeading title="Account & security" description="Your sign-in details and the devices that use them."><Button asChild variant="outline"><Link href="/setup"><Plus aria-hidden="true"/>Set up a new company</Link></Button></PageHeading>
+    <Notice message={notice} className="mb-4"/>
+    <div className="grid max-w-3xl grid-cols-[minmax(0,1fr)] gap-4">
+      <Card className="claim-card"><PanelHeading title={user.name} description={user.email}><Badge tone={user.emailVerified?'success':'warning'}>{user.emailVerified?'Verified':'Not verified'}</Badge></PanelHeading>
+        {!user.emailVerified&&<div data-action-row="" className="border-t border-(--edge) px-6 py-4"><p className="flex items-center gap-2 text-sm text-muted-foreground"><MailWarning aria-hidden="true" className="size-4 shrink-0"/>Verify your email to accept invitations.</p>
+          <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={()=>run('/api/auth/send-verification-email',{email:user.email,callbackURL:window.location.origin+'/account'},'Verification email queued. Check your inbox.')}>Send verification email</Button></div>}
+      </Card>
+      <Card className="claim-card"><PanelHeading title="Change password" description="Changing your password revokes every other session."/>
+        <form method="post" className="grid gap-4 border-t border-(--edge) px-6 py-5" onSubmit={changePassword}><div className="claim-form">
+          <div className="claim-field"><label htmlFor="current-password">Current password</label><SecretInput id="current-password" name="currentPassword" what="current password" required autoComplete="current-password"/></div>
+          <div className="claim-field"><label htmlFor="new-password">New password (at least 12 characters)</label><SecretInput id="new-password" name="newPassword" what="new password" required minLength={12} maxLength={128} autoComplete="new-password"/></div></div>
+          <Button type="submit" className="justify-self-end" disabled={Boolean(busy)}><PendingLabel busy={busy==='/api/auth/change-password'} label="Change password" pending="Changing…"/></Button>
+        </form>
+      </Card>
+      <Card className="claim-card"><PanelHeading title="Your sessions" description="Revoke access on a device you no longer use. Revoking this device signs you out here too."/>
+        <ul data-panel-list="" aria-busy={!sessions}>{!sessions?<li><Shimmer className="h-5 w-56 rounded"/></li>:sessions.map(session=><li key={session.id}>
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={session.userAgent}><span className="block font-medium">{device(session.userAgent)}</span><span className="block text-xs text-muted-foreground">Started {formatTime(session.createdAt)} · Expires {formatTime(session.expiresAt)}</span></span>
+          <Confirm trigger={<Button type="button" size="sm" variant="outline" disabled={Boolean(busy)}>Revoke</Button>} title="Revoke this session?" description={`${device(session.userAgent)} is signed out and needs the password to return.`} action="Revoke session" onConfirm={()=>void run('/api/auth/revoke-session',{token:session.token},'Session revoked.')}/>
+        </li>)}</ul>
+      </Card>
+    </div></>;
+}
