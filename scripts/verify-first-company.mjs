@@ -127,7 +127,7 @@ async function signup(page,email,name){
  await admin.setViewportSize({width:1440,height:960});
  currentPublisher=publisherEmail;
  await admin.getByRole('button',{name:'Create company',exact:true}).click();
- await admin.getByRole('heading',{name:'Company policy',exact:true}).waitFor();
+ await admin.getByRole('heading',{name:'General',exact:true}).waitFor();
  await capture(admin,'candidate-policy-desktop');
  const sections=admin.getByRole('navigation',{name:'Settings'});
  await sections.getByRole('link',{name:'Categories',exact:true}).click();
@@ -135,12 +135,12 @@ async function signup(page,email,name){
  const category=admin.getByRole('dialog',{name:'New category'});
  await category.getByLabel('New category').fill('Supplies');
  await category.getByRole('button',{name:'Add',exact:true}).click();
- await admin.getByRole('button',{name:'Change threshold for Supplies'}).waitFor();
- await sections.getByRole('link',{name:'Invitations',exact:true}).click();
+ await admin.getByRole('button',{name:'More for Supplies'}).waitFor();
+ await sections.getByRole('link',{name:'People',exact:true}).click();
  await admin.getByRole('button',{name:'Invite a colleague',exact:true}).click();
  const invite=admin.getByRole('dialog',{name:'Invite a colleague'});
  await invite.getByLabel('Email address').fill(person);
- await invite.getByRole('button',{name:'Queue invitation',exact:true}).click();
+ await invite.getByRole('button',{name:'Send invitation',exact:true}).click();
  await admin.getByText(person,{exact:true}).waitFor();
  const inviteUrl=await queued(person,'Your invitation');
  await member.goto(inviteUrl);await capture(member,'candidate-invite-phone');
@@ -153,7 +153,7 @@ async function signup(page,email,name){
  await member.keyboard.press('Enter');
  await member.getByRole('link',{name:'Open expense reports',exact:false}).waitFor();
  await capture(member,'candidate-workspace-phone');
- await member.goto(origin+'/settings');await member.getByRole('heading',{name:'Company policy'}).waitFor();await capture(member,'candidate-settings-phone');await member.goto(origin);
+ await member.goto(origin+'/settings?section=general');await member.getByRole('heading',{name:'General',exact:true}).waitFor();await capture(member,'candidate-settings-phone');await member.goto(origin);
  await member.getByRole('link',{name:'Open expense reports',exact:false}).click();
  await member.getByRole('button',{name:'New report',exact:true}).first().click();
  await member.getByLabel('New report title').fill(report);
@@ -210,7 +210,7 @@ async function signup(page,email,name){
  assert.equal((await fetch(path)).status,401);
  await member.reload();
  await member.getByText('Please confirm the project allocation.',{exact:true}).waitFor();
- await member.getByText(/Total 18\.40 EUR/).waitFor();
+ await member.getByText(/Total EUR 18\.40/).waitFor();
  await member.locator('[data-page-heading]').getByText('Changes requested',{exact:true}).waitFor();
  await capture(member,'candidate-reopened-phone');
  const detail=await getPool().query('SELECT state,revision FROM expense_reports WHERE id=$1',[new URL(reportURL).searchParams.get('id')]);

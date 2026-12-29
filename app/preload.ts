@@ -44,7 +44,9 @@ export function warmPage(href:string) {
   else if(url.pathname==='/claims') {
     const query=listQuery(startFilters(url.searchParams,role));
     void warm(keys.list(member,query),()=>readList(company,member,query));
-  } else if(url.pathname==='/settings')void warm(keys.settings(member),()=>api('/api/settings',undefined,company));
+  } else if(url.pathname==='/settings') {
+    void warm(keys.settings(member),()=>api('/api/settings',undefined,company));
+    if(url.searchParams.get('section')==='devices')void warm(keys.sessions,()=>api('/api/auth/list-sessions'));
+  }
   else if(url.pathname==='/exports')void warm(keys.exports(member),()=>api('/api/export',undefined,company));
-  else if(url.pathname==='/account')void warm(keys.sessions,()=>api('/api/auth/list-sessions'));
 }

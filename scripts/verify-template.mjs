@@ -137,7 +137,7 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   if(capture){await mkdir(join(capture,'screenshots'),{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:join(capture,'thumbnail.png'),animations:'disabled',fullPage:true});}
   await page.goto(origin+'/claims?id='+reports[0].id);await page.getByRole('heading',{name:reports[0].title,exact:true}).waitFor();await page.getByRole('button',{name:/^Open expense 1,/}).click();await page.getByRole('button',{name:'Download original',exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
   await page.goto(origin+'/claims?id='+reports[3].id);await page.getByRole('heading',{name:reports[3].title,exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','review.png'),animations:'disabled'});}
-  await page.goto(origin+'/settings?section=people');await page.getByRole('heading',{name:'People & permissions',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
+  await page.goto(origin+'/settings?section=people');await page.getByRole('heading',{name:'People',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
   await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();await browser.close();browser=undefined;
   const batch=await json(await finance.post('/api/export',{data:{}}));assert.equal(batch.reportCount,1);for(const format of ['csv','pdf']){const exported=await finance.get(`/api/export?id=${batch.id}&format=${format}`);assert.equal(exported.status(),200);assert.ok((await exported.body()).length>100);}
   const financeBrowser=await chromium.launch();
@@ -145,13 +145,14 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
     const financeView=await financeBrowser.newContext({viewport:{width:375,height:812},ignoreHTTPSErrors:true,storageState:await finance.storageState()});
     const financePage=await financeView.newPage();
     await financePage.goto(origin+'/claims?id='+reports[4].id);
-    const csv=financePage.getByRole('button',{name:'Download CSV',exact:true}).last();
+    const csv=financePage.getByRole('button',{name:/^More for export/}).last();
     await csv.waitFor();
     assert.equal(await financePage.evaluate(()=>document.documentElement.scrollWidth),375);
     await csv.focus();
     assert.ok(await csv.evaluate(element=>document.activeElement===element));
     const download=financePage.waitForEvent('download');
     await financePage.keyboard.press('Enter');
+    await financePage.getByRole('menuitem',{name:'Download CSV'}).press('Enter');
     assert.match((await download).suggestedFilename(),/\.csv$/);
     await mkdir('test-results',{recursive:true});
     await financePage.screenshot({path:'test-results/finance-375.png',animations:'disabled',fullPage:true});

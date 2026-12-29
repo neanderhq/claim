@@ -5,11 +5,10 @@ import { Button } from '../components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog';
 import { PendingLabel, Shimmer } from '../components/house/motion';
 import { api } from './api-client';
-import { Notice } from './parts';
-import { money } from './report-parts';
+import { money, Notice } from './parts';
 
 export type Ready={currency:string;count:number;total_minor:string};
-export type ExportRecord={id:string;version:number;created_at:string;created_by_name:string;currency:string|null;total_minor:string|null;reports:{id:string;title:string;owner:string}[]|null};
+export type ExportRecord={id:string;version:number;created_at:string;created_by_name:string;created_by_id:string|null;currency:string|null;total_minor:string|null;reports:{id:string;title:string;owner:string;ownerId:string}[]|null};
 export type ExportData={batches:ExportRecord[];ready:Ready[]};
 export const readExports=(company:string):Promise<ExportData>=>api('/api/export',undefined,company);
 export const reportCount=(count:number)=>`${count} report${count===1?'':'s'}`;

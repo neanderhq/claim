@@ -143,6 +143,10 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 [data-avatar="small"] { width: 30px; height: 30px; font-size: 12px; }
 [data-avatar="tiny"] { width: 20px; height: 20px; font-size: 11px; font-weight: 600; }
 [data-avatar] > svg { width: 100%; height: 100%; border-radius: 50%; }
+/* A group has an icon where a person has letters: the same circle, ink and light edge. */
+[data-avatar][data-group] > svg { width: 18px; height: 18px; border-radius: 0; filter: drop-shadow(0 1px 1px rgb(255 255 255 / 33%)); }
+[data-avatar="small"][data-group] > svg { width: 16px; height: 16px; }
+[data-avatar="tiny"][data-group] > svg { width: 12px; height: 12px; }
 [data-avatar] > img { width: 100%; height: 100%; object-fit: cover; }
 [data-side-account] [data-identity] { display: block; min-width: 0; max-height: 42px; overflow: hidden; white-space: nowrap; }
 [data-side-account] [data-identity] > * { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 12px; line-height: 20px; }
@@ -357,6 +361,75 @@ body [data-slot="select-trigger"]:focus-visible:not([aria-invalid="true"]) { bor
 [data-secret] > button:focus-visible { outline: 2px solid var(--focus-soft, rgb(37 99 235 / 45%)); outline-offset: -4px; box-shadow: none; }
 [data-secret] > button:disabled { opacity: .5; cursor: default; }
 [data-secret] > button > svg { width: 16px; height: 16px; }
+
+/* One setting per row over the full width. setting-row.tsx, inline-text.tsx */
+[data-setting-row] { display: grid; grid-template: minmax(40px, auto) / minmax(0, 1fr) fit-content(60%); align-items: center; gap: 4px 24px; padding: 16px 24px; font-size: 14px; line-height: 20px; }
+[data-setting-row] + [data-setting-row] { border-top: 1px solid var(--edge); }
+[data-setting-row] > :first-child { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+[data-setting-row] > :first-child > :is(label, span:first-child) { justify-self: start; font-weight: 500; }
+[data-setting-row] p { margin: 0; color: var(--muted-foreground); }
+[data-setting-row] p[role="alert"] { color: var(--destructive); }
+[data-setting-value] { min-width: 0; text-align: end; overflow-wrap: anywhere; }
+[data-setting-row="wide"] { grid-template: auto / minmax(0, 1fr); row-gap: 12px; }
+[data-setting-row="wide"] > [data-setting-value] { text-align: start; }
+/* The text and its field share one size, and the tick takes the pencil's place. The cross stands in the margin of the row, so nothing moves. */
+[data-inline-text] { --buttons: 32px; display: flex; align-items: flex-start; justify-content: flex-end; gap: 4px; }
+[data-inline-text] > :first-child { min-width: 0; max-width: calc(100% - var(--buttons)); white-space: pre-wrap; overflow-wrap: anywhere; }
+[data-inline-text] > button { display: grid; place-items: center; flex: none; width: 24px; height: 24px; margin-block: -2px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted-foreground); cursor: pointer; }
+[data-inline-text] > button:first-of-type { margin-inline-start: 4px; }
+[data-inline-text] > button + button { margin-inline: -4px -24px; }
+[data-inline-text] > button:is(:hover, :focus-visible) { background: var(--accent); color: var(--foreground); }
+[data-inline-text] > button:focus-visible { outline: 2px solid var(--focus-soft, rgb(37 99 235 / 45%)); }
+[data-inline-text] > button[aria-disabled="true"] { opacity: .6; cursor: default; }
+[data-inline-text] > button > svg { width: 14px; height: 14px; }
+[data-inline-field] { display: grid; border-radius: 2px; background: var(--accent); box-shadow: 0 0 0 4px var(--accent); }
+[data-inline-field][aria-busy="true"] { opacity: .6; }
+[data-inline-field]::after { content: attr(data-text); visibility: hidden; }
+[data-inline-field] > textarea, [data-inline-field]::after { grid-area: 1 / 1; min-width: 8ch; font: inherit; letter-spacing: inherit; text-align: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+body [data-inline-field] > textarea, body [data-inline-field] > textarea:focus { width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; outline: none; background: none; color: inherit; box-shadow: none; resize: none; overflow: hidden; }
+@media (max-width: 767px) {
+  [data-setting-row] { padding: 16px; }
+  [data-setting-row=""] { grid-template: auto / minmax(0, 1fr); row-gap: 8px; }
+  [data-setting-row=""] > [data-setting-value] { font-size: 16px; line-height: 24px; text-align: start; }
+  [data-inline-text] { --buttons: 92px; gap: 0; justify-content: flex-start; }
+  [data-inline-text] > button { width: 44px; height: 44px; margin-block: -10px; }
+  [data-inline-text] > button + button { margin-inline: 0; }
+}
+
+/* Numbers in equal columns. Each cell draws its upper and left line, and the outer ones fall outside the panel. summary-numbers.tsx */
+[data-summary] { container-type: inline-size; overflow: clip; }
+[data-summary]:not([data-panel]) { border-top: 1px solid var(--edge); }
+[data-summary] > dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: -1px 0 0 -1px; }
+[data-summary] > dl > div { min-width: 0; padding: 16px 24px; border: solid var(--edge); border-width: 1px 0 0 1px; }
+[data-summary] dt { font-size: 12px; line-height: 16px; color: var(--muted-foreground); }
+[data-summary] dd { margin: 2px 0 0; font-size: 20px; line-height: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+[data-summary] dd > small { font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+[data-summary] dd[data-tone="quiet"] { color: var(--muted-foreground); }
+[data-summary] dd[data-tone="warning"] { color: #996106; }
+.dark [data-summary] dd[data-tone="warning"] { color: #e2ad60; }
+[data-summary] dd[data-tone="critical"] { color: var(--destructive); }
+[data-summary] > dl[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+[data-summary] > dl[data-count="5"] > :last-child { grid-column: span 2; }
+@container (max-width: 479px) { [data-summary] > dl > div { padding-inline: 16px 8px; } }
+@container (min-width: 480px) { [data-summary] > dl[data-count="6"] { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container (min-width: 704px) {
+  [data-summary] > dl[data-count="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  [data-summary] > dl[data-count="5"] { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  [data-summary] > dl[data-count="5"] > :last-child { grid-column: auto; }
+}
+@container (min-width: 832px) { [data-summary] > dl[data-count="6"] { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+
+/* A dropdown that takes several values. multi-select.tsx */
+[data-multi-select] { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; height: 36px; padding: 0 12px; border: 1px solid var(--input); background: var(--card); color: var(--foreground); font-size: 14px; line-height: 20px; white-space: nowrap; cursor: pointer; }
+[data-multi-select] > span { overflow: hidden; text-overflow: ellipsis; }
+[data-multi-select] > svg { flex: none; width: 16px; height: 16px; color: var(--muted-foreground); }
+[data-multi-list] { min-width: var(--radix-dropdown-menu-trigger-width); }
+[data-multi-list] > [role^="menuitem"] { min-height: 36px; padding: 6px 8px; }
+[data-multi-list] > [role="menuitemcheckbox"] > span:first-child:not([data-multi-box]) { display: none; }
+[data-multi-box] { display: grid; place-items: center; flex: none; width: 16px; height: 16px; border: 1px solid var(--field-focus); border-radius: 4px; }
+[aria-checked="true"] > [data-multi-box] { border-color: var(--primary); background: var(--primary); }
+[data-multi-list] [data-multi-box] > svg { width: 12px; height: 12px; stroke-width: 3; color: var(--primary-foreground); }
+@media (max-width: 767px) { [data-multi-select] { height: 44px; font-size: 16px; } [data-multi-list] > [role^="menuitem"] { min-height: 44px; } }
 
 /* A record's type icon: a muted tile as large as the avatars in the same list, centered on the title and its second line. */
 [data-row-icon] { display: grid; place-items: center; flex: none; align-self: center; width: var(--avatar-size, 32px); height: var(--avatar-size, 32px); border-radius: 8px; background: var(--muted); color: var(--muted-foreground); }

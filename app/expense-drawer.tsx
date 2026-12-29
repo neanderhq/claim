@@ -9,7 +9,7 @@ import { readLineDraft, saveThenClear, writeLineDraft } from '../lib/line-draft-
 import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
 import { DateField } from './date-field';
 import { FileField, fileSize, type Sending } from './file-field';
-import { CheckField, chosen, Confirm, currencies, formatDay, none, SelectField, stateLabel, TextField } from './parts';
+import { CheckField, chosen, Confirm, currencies, formatDay, grouped, money, none, SelectField, stateLabel, TextField } from './parts';
 import { AppLink } from './link';
 import { ReceiptView } from './receipt-view';
 import type { Report } from './report-parts';
@@ -59,9 +59,9 @@ function LineForm({line,report,admin,categories,centers,save,storageKey}:{line?:
   }
   return <form id={formId} method="post" onSubmit={submit} onChange={change} className="grid gap-4"><input type="hidden" name="rateConfirmed" defaultValue={first('rateConfirmed')}/>
     <div className="claim-form"><TextField name="merchant" label="Merchant" defaultValue={first('merchant')} maxLength={160}/><DateField name="expenseDate" label="Expense date" defaultValue={first('expenseDate')}/></div>
-    <div className="claim-form"><TextField name="amount" label="Original amount" hint="Decimal, no separators: 1250.50" inputMode="decimal" defaultValue={first('amount')} maxLength={40}/>
+    <div className="claim-form"><TextField name="amount" label="Original amount" hint="For example 1250.50" inputMode="decimal" defaultValue={first('amount')} maxLength={40}/>
       <SelectField name="currency" label="Original currency" defaultValue={first('currency')} options={currencies}/></div>
-    {foreign&&<div key={currency} className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one ${currency}, up to 12 decimals.`} inputMode="decimal" defaultValue={rateOf('rate')} maxLength={40}/><DateField name="rateDate" label="Rate date" defaultValue={rateOf('rateDate')}/></div>}
+    {foreign&&<div key={currency} className="claim-form"><TextField name="rate" label="Exchange rate" hint={`${report.currency} for one ${currency}, for example 0.92.`} inputMode="decimal" defaultValue={rateOf('rate')} maxLength={40}/><DateField name="rateDate" label="Rate date" defaultValue={rateOf('rateDate')}/></div>}
     <TextField name="purpose" label="Business purpose" defaultValue={first('purpose')} maxLength={2000}/>
     <div className="claim-form"><div className="grid gap-1.5"><SelectField name="categoryId" label="Category" defaultValue={first('categoryId')||none} options={[{value:none,label:'Choose category'},...named(categories)]}/>
         {!categories.length&&<p className="text-xs text-muted-foreground">{admin?<>Your company has no categories yet. <AppLink href="/settings?section=categories" className="underline">Add the first one</AppLink>.</>:'Your company has no categories yet. An administrator can add them. You can save this expense now and choose one later.'}</p>}</div>
@@ -81,18 +81,17 @@ const reading:Record<string,[string,Tone]>={ok:['Text read','success'],uncertain
 function ReceiptItem({receipt,company,wide,shown,view,canEdit,busy,open,use}:{receipt:Receipt;company:string;wide:boolean;shown:boolean;view:()=>void;canEdit:boolean;busy:boolean;open:(retry?:boolean)=>void;use:(field:string)=>void}) {
   return <li className="grid gap-3 rounded-lg border p-4 text-sm">
     <div className="flex flex-wrap items-center gap-3"><span data-row-icon=""><FileText aria-hidden="true"/></span>
-      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{receipt.filename}</span><span className="block text-xs text-muted-foreground">{fileSize(receipt.size)} · attempt {receipt.attempts}/3</span></span>
+      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{receipt.filename}</span><span className="block text-xs text-muted-foreground">{fileSize(receipt.size)}</span></span>
       <Badge tone={reading[receipt.status]?.[1]??'info'}>{reading[receipt.status]?.[0]??stateLabel(receipt.status)}</Badge></div>
-    {receipt.last_error&&<p className="text-muted-foreground">{receipt.last_error} Manual entry is always available.</p>}
+    {receipt.last_error&&<p className="text-muted-foreground">{receipt.last_error.replace('Retry local extraction','Read the text again')} You can always type the values yourself.</p>}
     {receipt.result&&<><dl className="grid gap-2">{['merchant','date','amount','currency'].map(field=>{const candidate=receipt.result?.[field];return <div key={field} className="flex min-h-8 items-center gap-3"><dt className="w-20 flex-none text-muted-foreground">{stateLabel(field)}</dt>
-      <dd className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={candidate?.source||undefined}>{candidate?.value||'Not recognized'}<span className="block text-xs text-muted-foreground">{candidate?.confidence||0}% · {candidate?.state||'failed'}</span></dd>
+      <dd className="min-w-0 flex-1 [overflow-wrap:anywhere]" title={candidate?.source||undefined}>{candidate?.value||'Not recognized'}<span className="block text-xs text-muted-foreground">{candidate?.value?`${candidate.confidence}% sure`:'Not found'}</span></dd>
       {canEdit&&candidate?.value&&candidate.state!=='failed'&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>use(field)}>Use {field}</Button>}</div>;})}</dl>
       {canEdit&&<p className="text-xs text-muted-foreground">A suggestion fills an empty field. Your existing entries stay unchanged.</p>}</>}
     <div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="outline" aria-pressed={shown} disabled={wide&&shown} onClick={view}><Eye aria-hidden="true"/>{!shown?'View receipt':wide?'Shown at the left':'Hide receipt'}</Button>
       <Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open()}><Download aria-hidden="true"/>Download original</Button>
-      {canEdit&&['failed','uncertain'].includes(receipt.status)&&receipt.attempts<3&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open(true)}><RotateCw aria-hidden="true"/>Retry local extraction</Button>}</div>
+      {canEdit&&['failed','uncertain'].includes(receipt.status)&&receipt.attempts<3&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={()=>open(true)}><RotateCw aria-hidden="true"/>Read the text again</Button>}</div>
     {shown&&!wide&&<ReceiptView receipt={receipt} company={company}/>}
-    <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">SHA256 {receipt.sha256}</p>
   </li>;
 }
 
@@ -131,13 +130,13 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
   const name=(items:Named[],id?:string|null)=>items.find(item=>item.id===id)?.name??'—';
   return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer >
     <header className="flex-none px-6 pt-4 pb-2 pr-14"><DialogTitle>{title}</DialogTitle>
-      <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${decimalAmount(line.company_minor,line.company_currency)} ${line.company_currency}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
+      <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${money(line.company_minor,line.company_currency)}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
     <div className={beside?'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,520px)] border-t border-(--edge)':'flex min-h-0 flex-1 flex-col'}>
     {beside&&<ReceiptView key={beside.id} receipt={beside} company={company} className="border-r border-(--edge) p-4"/>}
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
       {canEdit?<div className="px-6 pt-3 pb-5"><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
         :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-3 pb-5 text-sm">{[
-          ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_amount} ${line.original_currency}`:'—'],['Business purpose',line.purpose||'—'],
+          ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_currency} ${grouped(line.original_amount)}`:'—'],['Business purpose',line.purpose||'—'],
           ['Category',name(listing.categories,line.category_id)],['Cost center',name(listing.costCenters,line.cost_center_id)],['Billable',line.billable?'Yes':'No'],['Notes',line.notes||'—'],
         ].map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd></div>)}</dl>}
       {exceptions.length>0&&<Section title="Review needed">{exceptions.map(item=><div key={item.type} className="grid gap-3 rounded-lg border p-4 text-sm">

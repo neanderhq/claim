@@ -27,9 +27,13 @@ function DropdownMenuRadioItem({ className, ...props }: React.ComponentProps<typ
   return <Menu.RadioItem data-slot="dropdown-menu-radio-item" className={cn(row, className)} {...props} />
 }
 
+function DropdownMenuCheckboxItem({ className, ...props }: React.ComponentProps<typeof Menu.CheckboxItem>) {
+  return <Menu.CheckboxItem data-slot="dropdown-menu-checkbox-item" className={cn(row, className)} {...props} />
+}
+
 function DropdownMenuSeparator({ className, ...props }: React.ComponentProps<typeof Menu.Separator>) {
   return <Menu.Separator className={cn("-mx-1 my-1 h-px bg-border", className)} {...props} />
 }
 
-export { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator }
+export { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator }
 export const DropdownMenuItemIndicator = Menu.ItemIndicator

@@ -1,25 +1,29 @@
 'use client';
 import { useId, useState, type ComponentProps, type ReactNode } from 'react';
-import { CircleCheck, Inbox, X, type LucideIcon } from 'lucide-react';
+import { CircleCheck, Inbox, MoreHorizontal, X, type LucideIcon } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { Button } from '../components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import type { Tone } from '../components/ui/badge';
-import { SlideMark } from '../components/house/motion';
+import { InitialsAvatar } from '../components/house/initials-avatar';
 import { amountMinor, decimalAmount, exponent } from '../lib/expense-money';
 import { cn } from '../lib/utils';
 
-const day=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
-const moment=new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
+const day=new Intl.DateTimeFormat('en-US',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+const local=new Intl.DateTimeFormat('en-US',{day:'numeric',month:'short',year:'numeric'});
+const moment=new Intl.DateTimeFormat('en-US',{day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit'});
 /** A calendar day, such as an expense date. It has no time zone. */
 export const formatDay=(value?:string|null)=>value?day.format(new Date(value.slice(0,10)+'T00:00:00Z')):'—';
 /** A moment in time, in the reader's own time zone. */
 export const formatTime=(value:string)=>moment.format(new Date(value));
+/** The day something happened. The exact time shows on hover. */
+export function When({at}:{at?:string|null}) {return at?<time dateTime={at} title={formatTime(at)}>{local.format(new Date(at))}</time>:<>—</>;}
 
 const states:Record<string,[string,Tone]>={
-  draft:['Draft','neutral'],submitted:['Submitted','info'],manager_review:['Manager review','info'],finance_review:['Finance review','info'],
-  changes_requested:['Changes requested','warning'],approved:['Approved','success'],exported:['Exported','success'],archived:['Archived','neutral'],
+  draft:['Draft','neutral'],submitted:['Submitted','warning'],manager_review:['Manager review','warning'],finance_review:['Finance review','warning'],
+  changes_requested:['Changes requested','critical'],approved:['Approved','success'],exported:['Exported','success'],archived:['Archived','neutral'],
 };
 export const reportStates=Object.keys(states);
 export function stateLabel(state:string){return states[state]?.[0]??state.replaceAll('_',' ').replace(/^\w/,letter=>letter.toUpperCase());}
@@ -48,13 +52,21 @@ export function TextField({label,hint,className,...props}:ComponentProps<typeof 
   return <Field label={label} hint={hint} className={className}><Input {...props}/></Field>;
 }
 
-/** What a person types as money, such as 25.00 or 25,00, in the smallest unit of its currency. It throws what is wrong. */
-export const typedMinor=(value:unknown,currency:string)=>amountMinor(String(value).trim().replace(',','.'),currency).toString();
+/** An amount with its currency, such as EUR 1,250.50. */
+export const money=(minor:string,currency:string)=>`${currency} ${grouped(decimalAmount(minor,currency))}`;
+export const grouped=(amount:string)=>amount.replace(/^\d+/,whole=>whole.replace(/\B(?=(\d{3})+$)/g,','));
+/** What a person types as money, such as 25.00, 25,00 or EUR 1,250.50, in the smallest unit of its currency. It throws what is wrong. */
+export function typedMinor(value:unknown,currency:string) {
+  const text=String(value).trim().replace(new RegExp(`^${currency}\\s*|\\s*${currency}$`,'i'),'');
+  const plain=/^\d{1,3}(,\d{3})+(\.\d*)?$/.test(text)&&(text.includes('.')||exponent(currency)===0)?text.replaceAll(',',''):text.replace(',','.');
+  if(!/^\d+(\.\d+)?$/.test(plain))throw new Error(`Enter an amount, such as ${decimalAmount(10n**BigInt(exponent(currency))*50n,currency)}.`);
+  return amountMinor(plain,currency).toString();
+}
 export function MoneyField({minor,currency,label,...props}:Omit<ComponentProps<typeof TextField>,'defaultValue'>&{minor:string|null;currency:string}) {
   return <TextField label={`${label} (${currency})`} inputMode="decimal" maxLength={20} placeholder={decimalAmount(10n**BigInt(exponent(currency))*25n,currency)} defaultValue={minor===null?'':decimalAmount(minor,currency)} {...props}/>;
 }
 
-export type Choice={value:string;label:string};
+export type Choice={value:string;label:string;person?:{id:string;name:string}};
 /** The choice "none" of a list. A list cannot hold an empty value, so read it with `chosen`. */
 export const none='none';
 export const chosen=(value:unknown)=>value===none?'':value;
@@ -64,21 +76,27 @@ export function SelectField({label,hint,className,options,placeholder,...props}:
   const id=useId();
   return <div className={cn('grid min-w-0 gap-2',className)}><label htmlFor={id} className="text-sm font-medium">{label}</label>
     <Select {...props}><SelectTrigger id={id}><SelectValue placeholder={placeholder}/></SelectTrigger>
-      <SelectContent>{options.map(option=><SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent></Select>
+      <SelectContent>{options.map(option=><SelectItem key={option.value} value={option.value}>{option.person?<span className="flex min-w-0 items-center gap-2"><InitialsAvatar id={option.person.id} name={option.person.name} size="tiny"/><span className="truncate">{option.label}</span></span>:option.label}</SelectItem>)}</SelectContent></Select>
     {hint&&<p className="text-xs text-muted-foreground">{hint}</p>}</div>;
 }
 export function CheckField({label,...props}:ComponentProps<'input'>&{label:string}) {
   return <label className="flex min-h-9 w-fit cursor-pointer items-center gap-2 text-sm font-medium"><input type="checkbox" className="size-4 shrink-0" {...props}/>{label}</label>;
 }
 
-/** Two or three views of the same list. The surface glides to the pressed one. */
-export function Segments({label,value,items,onChange}:{label:string;value:string;items:{value:string;label:string;count?:number}[];onChange:(value:string)=>void}) {
-  return <div role="group" aria-label={label} data-slide-track="" className="inline-flex h-9 w-fit max-w-full items-center rounded-lg bg-muted p-0.5 max-md:h-11">
-    <SlideMark className="rounded-md bg-card shadow-sm dark:bg-[#3a3a3a]"/>
-    {items.map(item=><button key={item.value} type="button" aria-pressed={value===item.value} onClick={()=>onChange(item.value)}
-      className="inline-flex h-full cursor-pointer items-center rounded-md px-3 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground aria-pressed:text-foreground">
-      {item.label}{Boolean(item.count)&&<><span className="sr-only">, {item.count}</span><span data-count-badge="" aria-hidden="true">{item.count!>99?'99+':item.count}</span></>}</button>)}
-  </div>;
+/** A person wherever they are named: their picture beside the name, with `note` as a quiet second line. */
+export function Person({id,name,note}:{id?:string|null;name?:string|null;note?:ReactNode}) {
+  return <span className="flex min-w-0 items-center gap-2"><InitialsAvatar id={id} name={name} size={note?'small':'tiny'}/>
+    <span className="min-w-0 [overflow-wrap:anywhere]"><span className={note?'block font-medium':undefined}>{name}</span>{note&&<span className="block text-xs text-muted-foreground">{note}</span>}</span></span>;
+}
+
+/** Records with the same fields. `head` holds the header cells. */
+export function RecordTable({label,head,busy,frame=true,children}:{label:string;head:ReactNode;busy?:boolean;frame?:boolean;children:ReactNode}) {
+  const table=<div data-table-scroll="" role="region" aria-label={label} aria-busy={busy} tabIndex={0} className="overflow-x-auto"><table className="w-full border-collapse"><thead><tr>{head}</tr></thead><tbody>{children}</tbody></table></div>;
+  return frame?<div data-table-frame="" className="overflow-clip">{table}</div>:table;
+}
+/** The rare actions of one record, behind one button at the end of its row. */
+export function RowMenu({label,disabled,children}:{label:string;disabled?:boolean;children:ReactNode}) {
+  return <DropdownMenu><DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon-sm" aria-label={label} disabled={disabled}><MoreHorizontal aria-hidden="true"/></Button></DropdownMenuTrigger><DropdownMenuContent align="end">{children}</DropdownMenuContent></DropdownMenu>;
 }
 
 export function EmptyState({icon:Icon=Inbox,title,children,action,compact=false}:{icon?:LucideIcon;title:string;children?:ReactNode;action?:ReactNode;compact?:boolean}) {

@@ -54,7 +54,7 @@ async function capture(desktopStep, mobileStep, role) {
 async function signIn(role) {
   await page.context().clearCookies();
   await page.goto(new URL('/sign-in', baseURL).href);
-  await page.getByRole('heading', { name: 'Welcome to Neander Expense Management' }).waitFor();
+  await page.getByRole('heading', { name: 'Welcome back' }).waitFor();
   await page.getByLabel('Email address').fill(actors[role]);
   await page.getByLabel('Password', { exact: true }).fill(password);
   const signInButton = page.getByRole('button', { name: 'Sign in', exact: true });
@@ -132,21 +132,24 @@ try {
   const exported = page.getByRole('region', { name: 'Exports of this report' });
   await expect(exported).toBeVisible();
   const csvDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.csv') });
-  await exported.getByRole('button', { name: /^Download CSV/ }).click();
+  await exported.getByRole('button', { name: /^More for export/ }).click();
+  await page.getByRole('menuitem', { name: 'Download CSV' }).click();
   await csvDownload;
   const pdfDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.pdf') });
-  await exported.getByRole('button', { name: /^Download PDF/ }).click();
+  await exported.getByRole('button', { name: /^More for export/ }).click();
+  await page.getByRole('menuitem', { name: 'Download PDF' }).click();
   await pdfDownload;
   await capture('05', '06', 'finance-export');
 
   await signIn('admin');
-  await page.goto(new URL('/settings', baseURL).href);
-  await page.getByRole('heading', { name: 'Company settings' }).waitFor();
-  await page.getByLabel('Company name').waitFor();
-  const savePolicy = page.getByRole('button', { name: 'Save policy' });
-  await assertTabReaches(savePolicy);
-  await savePolicy.click();
-  await expect(page.getByText('Saved.', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await page.goto(new URL('/settings?section=general', baseURL).href);
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  const editName = page.getByRole('button', { name: 'Edit company name' });
+  await assertTabReaches(editName);
+  await editName.click();
+  await expect(page.getByRole('textbox', { name: 'Company name' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(editName).toBeFocused();
   await capture('07', '08', 'admin');
   for (const filename of [
     '01-owner-desktop.png', '02-owner-390.png', '03-manager-desktop.png', '04-manager-390.png',

@@ -232,15 +232,15 @@ export async function listReports(request:Request){
       return Response.json(await details(c,member,report,before===null?null:uuid(before)));
     }
     const page=Number(params.get('page')??'0'),size=Number(params.get('size')??'50');if(!Number.isSafeInteger(page)||page<0||page>100000||!Number.isSafeInteger(size)||size<1||size>100)throw new HttpError(400,'Choose a valid report page and page size.');
-    const status=params.get('status')||'',search=params.get('q')?.trim()||'',category=params.get('category')||'',from=params.get('from')||'',to=params.get('to')||'',queue=params.get('queue')||'';
+    const status=[...new Set((params.get('status')||'').split(',').filter(Boolean))],search=params.get('q')?.trim()||'',category=params.get('category')||'',from=params.get('from')||'',to=params.get('to')||'',queue=params.get('queue')||'';
     if(queue&&!['mine'].includes(queue))throw new HttpError(400,'Choose a valid approval queue.');
-    if(status&&!['draft','submitted','manager_review','finance_review','changes_requested','approved','exported','archived'].includes(status))throw new HttpError(400,'Choose a valid report status.');
+    if(status.some(state=>!['draft','submitted','manager_review','finance_review','changes_requested','approved','exported','archived'].includes(state)))throw new HttpError(400,'Choose a valid report status.');
     const scope=reportVisibility('$2','$3'),base=[member.company_id,member.id,member.role];
     const totals=(await c.query(`SELECT r.state,r.currency,count(DISTINCT r.id)::int AS count,COALESCE(sum(l.company_minor),0)::text AS total_minor,COALESCE(bool_or(l.id IS NOT NULL AND l.company_minor IS NULL),false) AS incomplete FROM expense_reports r LEFT JOIN expense_lines l ON l.company_id=r.company_id AND l.report_id=r.id AND l.removed_at IS NULL WHERE r.company_id=$1 AND ${scope} GROUP BY r.state,r.currency ORDER BY r.state,r.currency`,base)).rows;
     const filters:string[]=[];const values:unknown[]=[...base];
     const queueMine=waitingFor('$2','$3');
     if(queue==='mine')filters.push(queueMine);
-    if(status){values.push(status);filters.push(`r.state=$${values.length}`);}
+    if(status.length){values.push(status);filters.push(`r.state=ANY($${values.length}::text[])`);}
     if(search){values.push(`%${search.replace(/[\\%_]/g,'\\$&')}%`);filters.push(`(r.title ILIKE $${values.length} ESCAPE '\\' OR EXISTS(SELECT 1 FROM expense_lines q WHERE q.company_id=r.company_id AND q.report_id=r.id AND q.removed_at IS NULL AND q.merchant ILIKE $${values.length} ESCAPE '\\') OR EXISTS(SELECT 1 FROM memberships om JOIN auth_user ou ON ou.id=om.user_id WHERE om.company_id=r.company_id AND om.id=r.owner_id AND ou.name ILIKE $${values.length} ESCAPE '\\'))`);}
     if(category){values.push(uuid(category));filters.push(`EXISTS(SELECT 1 FROM expense_lines q WHERE q.company_id=r.company_id AND q.report_id=r.id AND q.removed_at IS NULL AND q.category_id=$${values.length})`);}
     if(from||to){const start=from?date(from):null,end=to?date(to):null;values.push(start,end);filters.push(`EXISTS(SELECT 1 FROM expense_lines q WHERE q.company_id=r.company_id AND q.report_id=r.id AND q.removed_at IS NULL AND ($${values.length-1}::date IS NULL OR q.expense_date >= $${values.length-1}::date) AND ($${values.length}::date IS NULL OR q.expense_date <= $${values.length}::date))`);}

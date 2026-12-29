@@ -13,8 +13,7 @@ import type { Comment, Detail, Exception, FinanceExport, Listing, Save } from '.
 import { DateField } from './date-field';
 import { EditTitle, EditValue } from './edit-in-place';
 import { ExportReports } from './export-files';
-import { Confirm, EmptyState, Field, formatDay, formatTime, roleLabel, SelectField, stateLabel, stateTone, useLast } from './parts';
-import { money } from './report-parts';
+import { Confirm, EmptyState, Field, formatDay, grouped, money, Person, roleLabel, RowMenu, SelectField, stateLabel, stateTone, useLast, When } from './parts';
 
 function CommentForm({storageKey,busy,save}:{storageKey:string;busy:boolean;save:Save}) {
   const form=useRef<HTMLFormElement>(null);
@@ -64,7 +63,7 @@ function RequestChanges({disabled,submit}:{disabled:boolean;submit:(reason:strin
 
 function CommentItem({comment,busy,edit,remove}:{comment:Comment;busy:boolean;edit:()=>void;remove:()=>void}) {
   return <li className="flex gap-3 px-6 py-3 text-sm"><span data-avatar="small" aria-hidden="true" style={avatarStyle(comment.author_id,comment.author)}>{avatarInitials(comment.author)}</span>
-    <div className="min-w-0 flex-1"><p className="flex flex-wrap items-baseline gap-x-2"><strong className="font-medium">{comment.author}</strong><span className="text-xs text-muted-foreground">{formatTime(comment.created_at)}{comment.removed_at?' · removed':comment.edited?' · edited':''}</span></p>
+    <div className="min-w-0 flex-1"><p className="flex flex-wrap items-baseline gap-x-2"><strong className="font-medium">{comment.author}</strong><span className="text-xs text-muted-foreground"><When at={comment.created_at}/>{comment.removed_at?' · removed':comment.edited?' · edited':''}</span></p>
       <p className={`mt-0.5 whitespace-pre-wrap [overflow-wrap:anywhere] ${comment.removed_at?'text-muted-foreground':''}`}>{comment.removed_at?'This comment was removed.':comment.body}</p></div>
     {!comment.removed_at&&comment.canManage&&<DropdownMenu><DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon-sm" aria-label={`More for comment by ${comment.author}`} disabled={busy}><MoreHorizontal aria-hidden="true"/></Button></DropdownMenuTrigger>
       <DropdownMenuContent align="end"><DropdownMenuItem onSelect={edit}>Edit comment</DropdownMenuItem><DropdownMenuItem destructive onSelect={remove}>Remove comment</DropdownMenuItem></DropdownMenuContent></DropdownMenu>}
@@ -115,7 +114,7 @@ function Expenses({detail,listing,open}:{detail:Detail;listing:Listing;open:(id:
   const add=canEdit&&<Button type="button" variant="outline" onClick={()=>open('new')}><Plus aria-hidden="true"/>Add expense</Button>;
   return <Card><PanelHeading title="Expenses">{lines.length>0&&add}</PanelHeading>
     {!lines.length?<EmptyState compact icon={ReceiptText} title="No expenses yet" action={add}>{canEdit?'Add each cost with its receipt, then submit the report.':'This report has no expenses.'}</EmptyState>
-      :<div data-table-scroll="" role="region" aria-label="Expenses" tabIndex={0} className="overflow-x-auto"><table className="w-full border-collapse"><thead><tr><th>Expense</th><th className="max-md:hidden">Date</th><th className="max-md:hidden">Category</th><th className="max-sm:hidden">Receipt</th><th className="text-right">Amount</th></tr></thead>
+      :<div data-table-scroll="" role="region" aria-label="Expenses" tabIndex={0} className="overflow-x-auto"><table className="w-full border-collapse"><thead><tr><th>Expense</th><th className="max-md:hidden">Date</th><th className="max-md:hidden">Category</th><th className="max-sm:hidden">Receipt</th><th className="text-right!">Amount</th></tr></thead>
         <tbody>{lines.map((line,index)=>{
           const receipts=detail.receipts.filter(item=>item.line_id===line.id).length,blocked=detail.exceptions.filter(item=>item.lineId===line.id&&!item.decision);
           return <tr key={line.id} data-record-row="" className="cursor-pointer transition-colors duration-150 hover:bg-secondary" onClick={event=>{if(!(event.target as HTMLElement).closest('button'))open(line.id);}}>
@@ -126,7 +125,7 @@ function Expenses({detail,listing,open}:{detail:Detail;listing:Listing;open:(id:
             <td className="max-md:hidden">{listing.categories.find(item=>item.id===line.category_id)?.name??'—'}</td>
             <td className="max-sm:hidden">{receipts?<span className="inline-flex items-center gap-1.5"><Paperclip aria-hidden="true" className="size-4 text-muted-foreground"/>{receipts}</span>:<span className="text-muted-foreground">None</span>}</td>
             <td className="text-right whitespace-nowrap tabular-nums">{line.company_minor===null?<span className="text-muted-foreground">Incomplete</span>:money(line.company_minor,line.company_currency)}
-              {line.original_amount&&line.original_currency!==line.company_currency&&<span className="block text-xs text-muted-foreground">{line.original_amount} {line.original_currency}</span>}</td></tr>;})}</tbody>
+              {line.original_amount&&line.original_currency!==line.company_currency&&<span className="block text-xs text-muted-foreground">{line.original_currency} {grouped(line.original_amount)}</span>}</td></tr>;})}</tbody>
         <tfoot><tr><td colSpan={5} className="border-t border-(--edge) px-6 py-3"><span className="flex items-center justify-between text-sm font-medium"><span>Total</span><span className="tabular-nums">{money(detail.totalMinor,report.currency)}</span></span></td></tr></tfoot></table></div>}
   </Card>;
 }
@@ -135,7 +134,7 @@ function History({detail}:{detail:Detail}) {
   const decided=detail.approvals.filter(approval=>approval.decision!=='pending');
   if(!decided.length)return null;
   return <Card><PanelHeading title="Review history"/><ul data-panel-list="">{decided.map(approval=>{const own=approval.approver_id===detail.report.owner_id;return <li key={approval.id} className="flex-wrap">
-    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]"><span className="block font-medium">{stateLabel(approval.stage)}</span><span className="block text-xs text-muted-foreground">{approval.approver_name}{approval.decided_at&&` · ${formatTime(approval.decided_at)}`}</span></span>
+    <span className="min-w-0 flex-1"><Person id={approval.approver_id} name={approval.approver_name} note={<>{stateLabel(approval.stage)}{approval.decided_at&&<> · <When at={approval.decided_at}/></>}</>}/></span>
     <Badge tone={own&&approval.decision==='approved'?'warning':stateTone(approval.decision)}>{own&&approval.decision==='approved'?'Approved by the owner':stateLabel(approval.decision)}</Badge>
     {approval.reason&&<p className="w-full text-muted-foreground [overflow-wrap:anywhere]">{approval.reason}</p>}</li>;})}</ul></Card>;
 }
@@ -148,7 +147,7 @@ function PassOn({detail,open,close,busy,save,feedback}:{detail:Detail;open:boole
       if(approverId)void save({action:'reassign',approvalId:shown?.id,approverId}).then(saved=>{if(saved)close();});
     }}>
       <DialogHeader><DialogTitle>Pass on this review</DialogTitle><DialogDescription>{shown?.active?`The ${shown.stage} review waits for ${shown.approver_name}.`:`${shown?.approver_name} is no longer active.`} The new reviewer gets an email.</DialogDescription></DialogHeader>
-      <SelectField name="approverId" label="New reviewer" required placeholder="Choose a person" options={(reviewers??[]).map(person=>({value:person.id,label:`${person.name} (${roleLabel(person.role)})`}))}/>
+      <SelectField name="approverId" label="New reviewer" required placeholder="Choose a person" options={(reviewers??[]).map(person=>({value:person.id,label:`${person.name} (${roleLabel(person.role)})`,person}))}/>
       {feedback&&feedback!=='Saved.'&&<p role="alert" className="text-sm text-destructive">{feedback}</p>}
       <DialogFooter><DialogClose asChild><Button type="button" variant="outline">Cancel</Button></DialogClose><Button type="submit" disabled={busy}>Pass on</Button></DialogFooter>
     </form></DialogContent></Dialog>;
@@ -166,24 +165,24 @@ export function ReportDetail({detail,listing,company,role,busy,save,rename,scope
   const pending=['submitted','manager_review','finance_review'].includes(state)?detail.approvals.find(approval=>approval.decision==='pending'):undefined;
   // The next step of the report is a button. Everything rarer waits in one menu.
   const more:{label:string;run:()=>void;destructive?:boolean}[]=[];
-  if(!detail.canEdit&&detail.isOwner&&['submitted','manager_review','finance_review','changes_requested'].includes(state))more.push({label:'Withdraw for a new revision',run:()=>void save({action:'withdraw'})});
+  if(!detail.canEdit&&detail.isOwner&&['submitted','manager_review','finance_review','changes_requested'].includes(state))more.push({label:'Withdraw',run:()=>void save({action:'withdraw'})});
   if(detail.canReassign)more.push({label:'Pass on this review',run:()=>setPassing(true)});
-  if(detail.canCorrect)more.push({label:'Start authorized correction',run:()=>void save({action:'correct'})});
-  if(detail.canArchive)more.push({label:'Archive exported report',run:()=>void save({action:'archive'})});
-  if(detail.canRestore)more.push({label:'Restore archived report',run:()=>void save({action:'restore'})});
+  if(detail.canCorrect)more.push({label:'Reopen for a correction',run:()=>void save({action:'correct'})});
+  if(detail.canArchive)more.push({label:'Archive',run:()=>void save({action:'archive'})});
+  if(detail.canRestore)more.push({label:'Restore',run:()=>void save({action:'restore'})});
   if(detail.canDelete)more.push({label:'Delete draft',run:()=>setDeleting(true),destructive:true});
   const primary:ReactNode[]=[];
   if(detail.canStartReview)primary.push(<Button key="start" type="button" disabled={busy} onClick={()=>void save({action:'start_review',revision:report.revision})}>Start manager review</Button>);
-  if(state==='changes_requested'&&detail.isOwner)primary.push(<Button key="revise" type="button" disabled={busy} onClick={()=>void save({action:'revise'})}>Open requested changes</Button>);
+  if(state==='changes_requested'&&detail.isOwner)primary.push(<Button key="revise" type="button" disabled={busy} onClick={()=>void save({action:'revise'})}>Make changes</Button>);
   if(detail.canDecide)primary.push(<RequestChanges key="changes" disabled={busy} submit={reason=>decide('changes_requested',reason)}/>,<Button key="approve" type="button" disabled={busy} onClick={()=>void decide('approved')}>Approve</Button>);
   if(detail.canExport&&state==='approved')primary.push(<ExportReports key="export" company={company} done={exported}/>);
   if(detail.canAskReason)primary.push(<Button key="ask" type="button" variant="outline" disabled={busy} onClick={()=>void save({action:'ask_reason'})}>Ask for a reason</Button>);
   if(detail.canEdit)primary.push(<Button key="submit" type="button" disabled={busy||Boolean(missing)} aria-describedby={missing?'submit-disabled-reason':undefined} onClick={()=>void save({action:'submit'})}>Submit for approval</Button>);
   const note=missing||(!detail.isOwner&&state==='draft'&&detail.reasonAsked&&detail.canOverride?`${report.owner_name} asks for your reason. Open the marked expense and record it.`:'');
-  const facts:[string,ReactNode][]=[['Employee',report.owner_name],['Status',stateLabel(state)]];
-  if(pending)facts.push(['Waiting for',pending.active?pending.stage==='finance'&&pending.approver_id!==report.owner_id?`${pending.approver_name} or another finance reviewer`:pending.approver_name:`${pending.approver_name}, who is no longer active`]);
+  const facts:[string,ReactNode][]=[['Employee',<Person key="owner" id={report.owner_id} name={report.owner_name}/>],['Status',stateLabel(state)]];
+  if(pending)facts.push(['Waiting for',<Person key="waiting" id={pending.approver_id} name={!pending.active?`${pending.approver_name}, who is no longer active`:pending.stage==='finance'&&pending.approver_id!==report.owner_id?`${pending.approver_name} or another finance reviewer`:pending.approver_name}/>]);
   facts.push(['Currency',report.currency],['Expenses',String(detail.lines.length)],['Review due',finance?<EditValue label="Edit review due date" value={formatDay(report.due_date)} busy={busy} save={form=>save({action:'dueDate',dueDate:form.get('dueDate')||null})}>
-    <DateField bare name="dueDate" label="Review due date" defaultValue={report.due_date?.slice(0,10)||''}/></EditValue>:formatDay(report.due_date)],['Updated',report.updated_at?formatTime(report.updated_at):'—']);
+    <DateField bare name="dueDate" label="Review due date" defaultValue={report.due_date?.slice(0,10)||''}/></EditValue>:formatDay(report.due_date)],['Updated',<When key="updated" at={report.updated_at}/>]);
   return <>
     <div data-page-heading=""><div className="max-w-full"><div data-title-row="">{detail.canEdit?<EditTitle title={report.title} name="Report title" maxLength={160} storageKey={scope+':title'} busy={busy} save={rename}/>:<h1>{report.title}</h1>}<Badge tone={stateTone(state)}>{stateLabel(state)}</Badge></div>
       <p>{detail.isOwner?'Your report':`By ${report.owner_name}`} · Total {money(detail.totalMinor,report.currency)}{detail.totalIncomplete&&' so far'}</p></div>
@@ -202,8 +201,8 @@ export function ReportDetail({detail,listing,company,role,busy,save,rename,scope
             <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-1 pb-5 text-sm">{facts.map(([label,value])=><div key={label} className="contents"><dt className="text-muted-foreground">{label}</dt><dd className="[overflow-wrap:anywhere]">{value}</dd></div>)}</dl>
           </Card>
           <History detail={detail}/>
-          {exports.length>0&&<Card role="region" aria-label="Exports of this report"><PanelHeading title="Exports"/><ul data-panel-list="">{exports.map(batch=><li key={batch.id} className="flex-wrap"><span className="min-w-0 flex-1 font-medium">Export {batch.version}</span>
-            {(['csv','pdf'] as const).map(format=><Button key={format} type="button" size="sm" variant="outline" aria-label={`Download ${format.toUpperCase()} of export ${batch.version}`} onClick={()=>downloadExport(batch,format)}><Download aria-hidden="true"/>{format.toUpperCase()}</Button>)}</li>)}</ul></Card>}
+          {exports.length>0&&<Card role="region" aria-label="Exports of this report"><PanelHeading title="Exports"/><ul data-panel-list="">{exports.map(batch=><li key={batch.id}><span className="min-w-0 flex-1 font-medium">Export {batch.version}</span>
+            <RowMenu label={`More for export ${batch.version}`}>{(['csv','pdf'] as const).map(format=><DropdownMenuItem key={format} onSelect={()=>downloadExport(batch,format)}><Download aria-hidden="true"/>Download {format.toUpperCase()}</DropdownMenuItem>)}</RowMenu></li>)}</ul></Card>}
         </div>
       </div>
     </div>

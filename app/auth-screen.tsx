@@ -10,7 +10,7 @@ import { currencies, SelectField, typedMinor } from './parts';
 import '../components/house/auth.css';
 
 type Mode='sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup';
-const titles:Record<Mode,string>={ 'sign-in':'Welcome to Neander Expense Management', 'sign-up':'Create your account', 'forgot-password':'Reset your password', 'reset-password':'Choose a new password', invitation:'Join your company',setup:'Set up your company' };
+const titles:Record<Mode,string>={ 'sign-in':'Welcome back', 'sign-up':'Create your account', 'forgot-password':'Reset your password', 'reset-password':'Choose a new password', invitation:'Join your company',setup:'Set up your company' };
 const descriptions:Record<Mode,string>={
   'sign-in':'Sign in to your expenses and approvals.','sign-up':'We’ll email you a link to finish creating it.','forgot-password':'We’ll email you a link to choose a new one.',
   'reset-password':'Use at least 12 characters.',invitation:'Sign in with the invited email and verify it before accepting. Your invitation sets your company and role.',
@@ -72,7 +72,7 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
         else { await api('/api/auth/sign-up/email',{email:body.email,callbackURL:window.location.origin+(destination||'/')}); setMessage('Check your email for a link to finish creating your account.'); }
       }
       if (mode==='forgot-password') { await api('/api/auth/request-password-reset',{email:body.email,redirectTo:window.location.origin+'/reset-password'}); setMessage('If an account exists, a reset email has been queued. Check your inbox.'); }
-      if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password was reset and previous sessions were revoked. You can sign in now.'); }
+      if (mode==='reset-password') { await api('/api/auth/reset-password',{newPassword:body.password,token:new URLSearchParams(window.location.search).get('token')}); setMessage('Your password is changed and your devices were signed out. You can sign in now.'); }
       if (mode==='invitation') { const result=await api('/api/invitations/accept',{token:new URLSearchParams(window.location.search).get('token')}); localStorage.setItem('claim-company',result.companyId); router.push('/'); }
       if (mode==='setup') {
         try {
@@ -80,7 +80,7 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
           const result=await api('/api/setup',{...rest,receiptThresholdMinor:typedMinor(receiptThreshold,String(body.currency))});
           localStorage.setItem('claim-company',result.companyId);
           sessionStorage.setItem('claim-focus-company-settings',result.companyId);
-          router.push('/settings');
+          router.push('/settings?section=general');
         }
         catch(error) { if(error instanceof ApiError && error.status===401){ router.push('/sign-in?next=%2Fsetup'); return; } throw error; }
       }

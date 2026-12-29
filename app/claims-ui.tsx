@@ -242,7 +242,7 @@ function Reports(){
   try{
    const response=await fetch(`/api/receipts/${receipt.id}${retry?'/ocr?run=now':''}`,{method:retry?'POST':'GET',headers:{'x-claim-company':company,...(retry?{'Content-Type':'application/json'}:{})},...(retry?{body:'{}'}:{})});
    if(!response.ok)throw new Error((await response.json()).error);
-   if(retry){setMessage('Extraction status updated.');await refresh();}
+   if(retry){setMessage('The text was read again.');await refresh();}
    else saveFile(await response.blob(),receipt.filename);
   }catch(e){setMessage((e as Error).message);}finally{setBusy(false);}
  }
@@ -251,7 +251,7 @@ function Reports(){
  return <>
   <Notice id="claim-report-read-feedback" message={problem} className="mb-4"/>
   <PageEnter page={selected||'list'}>
-   {!selected?<ReportsList company={company} people={role!=='employee'} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
+   {!selected?<ReportsList company={company} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
      change={next=>{setFilters(value=>({...value,...next}));setPage(0);}}
      create={async name=>await save({action:'create',title:name})?'':lastProblem.current||'Try again.'} onImported={refresh}/>
     :current&&facts?<ReportDetail detail={current} listing={facts} company={company} role={role??''} busy={busy} save={save} rename={async name=>await save({action:'title',title:name})?'':lastProblem.current||'Try again.'} scope={reportDraftScope} openExpense={openExpense} feedback={feedback}

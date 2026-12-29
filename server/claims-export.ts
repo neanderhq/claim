@@ -83,9 +83,9 @@ export async function readFinanceExport(actor:Actor,id:string|null,format:string
  if(!['finance','admin'].includes(actor.role))throw new HttpError(403,'Finance access is required to download exports.');
  return transaction(async c=>{
   if(!id){
-   const rows=(await c.query(`SELECT b.id,b.version,b.created_at,b.report_revision_ids,b.csv_sha256,b.pdf_sha256,u.name AS created_by_name,held.reports,held.currency,held.total_minor
+   const rows=(await c.query(`SELECT b.id,b.version,b.created_at,b.report_revision_ids,b.csv_sha256,b.pdf_sha256,u.name AS created_by_name,(SELECT m.id FROM memberships m WHERE m.company_id=b.company_id AND m.user_id=b.created_by) AS created_by_id,held.reports,held.currency,held.total_minor
     FROM export_batches b JOIN auth_user u ON u.id=b.created_by CROSS JOIN LATERAL (
-     SELECT jsonb_agg(jsonb_build_object('id',r.id,'title',rv.snapshot->'report'->>'title','owner',rv.snapshot->'owner'->>'name') ORDER BY r.id) AS reports,min(r.currency) AS currency,
+     SELECT jsonb_agg(jsonb_build_object('id',r.id,'title',rv.snapshot->'report'->>'title','owner',rv.snapshot->'owner'->>'name','ownerId',r.owner_id) ORDER BY r.id) AS reports,min(r.currency) AS currency,
       sum((SELECT COALESCE(sum((line->>'company_minor')::numeric),0) FROM jsonb_array_elements(rv.snapshot->'lines') line))::text AS total_minor
      FROM jsonb_array_elements(b.report_revision_ids) item JOIN report_revisions rv ON rv.company_id=b.company_id AND rv.id::text=item->>'revisionId'
      JOIN expense_reports r ON r.company_id=rv.company_id AND r.id=rv.report_id

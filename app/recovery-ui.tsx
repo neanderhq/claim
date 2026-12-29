@@ -2,10 +2,10 @@
 import { useState, type FormEvent } from 'react';
 import { Download } from 'lucide-react';
 import { Button } from '../components/ui/button';
-import { Card } from '../components/ui/card';
-import { PanelHeading } from '../components/house/app-shell';
 import { PendingLabel } from '../components/house/motion';
+import { SettingRow, SettingRows } from '../components/house/setting-row';
 import { Notice } from './parts';
+import { SettingsPart } from './settings-parts';
 import { FileField } from './file-field';
 import { useWorkspace } from './workspace';
 
@@ -32,20 +32,18 @@ export function Recovery({company:selected}:{company:string}) {
       const text=await file.text();
       const response=await fetch('/api/recovery',{method:'POST',headers:{'Content-Type':'application/json','x-claim-company':selected},body:text}),body=await response.json();
       if(!response.ok)throw new Error(body.error||'Backup could not be restored.');
-      setMessage(`Restored into a new company (${body.companyId}); ${body.receiptSha256Verified} receipt files passed SHA256 checks. Pending email jobs were cancelled and invitations revoked.`);
+      setMessage(`Restored into a new company. ${body.receiptSha256Verified} receipt ${body.receiptSha256Verified===1?'file was':'files were'} checked. Choose the company at the top of the side panel.`);
       await load(undefined,true);
     } catch(e){setMessage((e as Error).message);}finally{setBusy('');}
   }
-  return <>
-    <Notice message={message} className="mb-4"/>
-    <div className="grid gap-4">
-      <Card className="claim-card"><PanelHeading title="Company backup" description="Includes company records and original receipt files. Keep it private.">
-        <Button type="button" disabled={Boolean(busy)} onClick={()=>void downloadBackup()}><Download aria-hidden="true"/><PendingLabel busy={busy==='backup'} label="Download company backup" pending="Preparing…"/></Button></PanelHeading></Card>
-      <Card className="claim-card"><PanelHeading title="Restore a backup" description="Always creates a separate company, so this one stays unchanged."/>
-        <form method="post" className="grid gap-4 px-6 pt-1 pb-5" onSubmit={restore}>
-          <FileField label="Backup file" name="backup" accept="application/json,.json" kinds="a backup file" required hint="The JSON file you downloaded. Its records and receipts are checked first. Open invitations and waiting messages are not carried over."/>
+  return <SettingsPart title="Backup" description="A copy of this company’s records and original receipt files."><Notice message={message} className="mb-4"/>
+    <SettingRows>
+      <SettingRow id="backup" label="Company backup" help="One file with everything in it. Keep it private.">
+        <Button type="button" variant="outline" disabled={Boolean(busy)} onClick={()=>void downloadBackup()}><Download aria-hidden="true"/><PendingLabel busy={busy==='backup'} label="Download backup" pending="Preparing…"/></Button></SettingRow>
+      <SettingRow id="restore" control="wide" label="Restore a backup" help="Always creates a separate company, so this one stays unchanged.">
+        <form method="post" className="grid gap-4" onSubmit={restore}>
+          <FileField label="Backup file" name="backup" accept="application/json,.json" kinds="a backup file" required hint="The file you downloaded. Its records and receipts are checked first. Open invitations and waiting messages are not carried over."/>
           <Button type="submit" variant="outline" className="justify-self-end" disabled={Boolean(busy)}><PendingLabel busy={busy==='restore'} label="Restore into a new company" pending="Restoring…"/></Button>
-        </form></Card>
-    </div>
-  </>;
+        </form></SettingRow>
+    </SettingRows></SettingsPart>;
 }

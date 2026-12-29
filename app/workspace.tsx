@@ -51,14 +51,7 @@ export function useWorkspace() {
   return state;
 }
 
-const pages:Record<string,{label:string;current:string;parent?:{label:string;href:string}}>={
-  '/':{label:'Home',current:'/'},
-  '/claims':{label:'Expense reports',current:'/claims'},
-  '/exports':{label:'Exports',current:'/exports'},
-  '/settings':{label:'Company settings',current:'/settings'},
-  '/recovery':{label:'Backup and restore',current:'/settings',parent:{label:'Company settings',href:'/settings'}},
-  '/account':{label:'Account & security',current:'/account'},
-};
+const pages:Record<string,string>={'/':'Home','/claims':'Expense reports','/exports':'Exports','/settings':'Settings'};
 
 /** The signed-in frame around every page. It stays in place while the pages change. */
 export function WorkspaceShell({children}:{children:ReactNode}) {
@@ -105,7 +98,7 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
     // The open report belongs to the other company.
     if(pathname==='/claims'&&window.location.search)router.replace('/claims');
   }
-  const path=pending??pathname,page=pages[path]??pages['/'];
+  const path=pending??pathname,label=pages[path]??pages['/'];
   const steps=trail?.path===path?[trail.label]:[];
   const problem=signOutError||state.message;
   function follow(_:unknown,href:string) {
@@ -126,9 +119,9 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
       </DropdownMenuContent>:undefined}:undefined}
       groups={[{caption:'Workspace',items:[{label:'Home',href:'/',icon:House},{label:'Expense reports',href:'/claims',icon:ReceiptText},...(role&&['admin','finance'].includes(role)?[{label:'Exports',href:'/exports',icon:FileDown}]:[])]}]}
       manage={[{label:'Settings',href:'/settings',icon:SettingsIcon}]}
-      account={{page:{href:'/account',label:'Account & security'},id:user.email,name:user.name,role:membership?roleLabel(membership.role):'Member',email:user.email,signOut:()=>void signOut(),signingOut}}
-      current={page.current}
-      crumbs={[...(page.parent?[page.parent]:[]),{label:page.label,href:path},...steps.map(label=>({label}))]}
+      account={{page:{href:'/settings?section=profile',label:'Your profile'},id:membership?.id??user.email,name:user.name,role:membership?roleLabel(membership.role):'Member',email:user.email,signOut:()=>void signOut(),signingOut}}
+      current={path}
+      crumbs={[...(path==='/settings'?[]:[{label:'Workspace'}]),{label,href:path},...steps.map(label=>({label}))]}
       headerEnd={<HeaderSettings href="/settings" link={AppLink} onNavigate={follow}/>}
       link={AppLink}
       onNavigate={follow}

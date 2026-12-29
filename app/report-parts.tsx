@@ -1,41 +1,35 @@
 'use client';
 import type { ReactNode } from 'react';
+import { ChevronRight } from 'lucide-react';
 import { Badge } from '../components/ui/badge';
 import { Shimmer } from '../components/house/motion';
-import { decimalAmount } from '../lib/expense-money';
 import { FormDialog } from './form-dialog';
 import { AppLink, useGo } from './link';
-import { formatDay, stateLabel, stateTone, TextField } from './parts';
+import { formatDay, money, Person, RecordTable, stateLabel, stateTone, TextField, When } from './parts';
 import { warmPage } from './preload';
 
 export type Report={id:string;owner_id:string;owner_name?:string;title:string;currency:string;version:number;revision:number;state:string;due_date:string|null;total_minor?:string;updated_at?:string};
-export const money=(minor:string,currency:string)=>`${decimalAmount(minor,currency)} ${currency}`;
 
-/** Reports as rows, with `people` also whose they are. The whole row opens the report; its title is the link for the keyboard and a new tab. */
-export function ReportTable({label,reports,empty,updating=false,people=false}:{label:string;reports?:Report[];empty?:ReactNode;updating?:boolean;people?:boolean}) {
+/** Reports as rows, with whose they are. The whole row opens the report; its title is the link for the keyboard and a new tab. */
+export function ReportTable({label,reports,empty,updating=false,frame=false}:{label:string;reports?:Report[];empty?:ReactNode;updating?:boolean;frame?:boolean}) {
   const go=useGo();
-  const optional='max-md:hidden';
-  if(reports?.length===0&&empty)return empty;
-  return <div data-table-scroll="" role="region" aria-label={label} aria-busy={!reports||updating} tabIndex={0} className="overflow-x-auto">
-    {!reports&&<span role="status" className="sr-only">Loading reports…</span>}
-    <table className={`w-full border-collapse transition-opacity duration-150 ${updating?'opacity-60':''}`}>
-      <thead><tr><th>Report</th>{people&&<th className={optional}>Employee</th>}<th className={optional}>Status</th><th className={optional}>Due</th><th className={optional}>Updated</th><th className="text-right">Total</th></tr></thead>
-      <tbody>
-        {!reports&&[0,1,2].map(row=><tr key={row}><td><Shimmer className="h-5 w-44 rounded"/></td>{people&&<td className={optional}><Shimmer className="h-5 w-24 rounded"/></td>}<td className={optional}><Shimmer className="h-5 w-20 rounded"/></td><td className={optional}><Shimmer className="h-5 w-20 rounded"/></td><td className={optional}><Shimmer className="h-5 w-20 rounded"/></td><td><Shimmer className="ml-auto h-5 w-20 rounded"/></td></tr>)}
-        {reports?.map(report=>{const href=`/claims?id=${encodeURIComponent(report.id)}`;return <tr key={report.id} data-record-row="" className="cursor-pointer transition-colors duration-150 hover:bg-secondary"
-          onPointerDown={()=>warmPage(href)} onClick={event=>{if(!(event.target as HTMLElement).closest('a'))go(href);}}>
-          <td className="max-w-md"><AppLink href={href} className="font-medium [overflow-wrap:anywhere] hover:underline">{report.title}</AppLink>
-            {people&&<span className="block text-xs text-muted-foreground md:hidden">{report.owner_name}</span>}
-            <span className="mt-1.5 block md:hidden"><Badge tone={stateTone(report.state)}>{stateLabel(report.state)}</Badge></span></td>
-          {people&&<td className={optional}>{report.owner_name}</td>}
-          <td className={optional}><Badge tone={stateTone(report.state)}>{stateLabel(report.state)}</Badge></td>
-          <td className={`whitespace-nowrap ${optional}`}>{formatDay(report.due_date)}</td>
-          <td className={`whitespace-nowrap text-muted-foreground ${optional}`}>{formatDay(report.updated_at)}</td>
-          <td className="text-right whitespace-nowrap tabular-nums">{money(report.total_minor||'0',report.currency)}</td>
-        </tr>;})}
-      </tbody>
-    </table>
-  </div>;
+  const wide='max-md:hidden',cell=(width:string)=><td className={wide}><Shimmer className={`h-5 ${width} rounded`}/></td>;
+  if(reports?.length===0&&empty)return frame?<div data-table-frame="" className="overflow-clip">{empty}</div>:empty;
+  return <>{!reports&&<span role="status" className="sr-only">Loading reports…</span>}
+    <RecordTable label={label} busy={!reports||updating} frame={frame} head={<><th>Report</th><th className={wide}>Employee</th><th className={wide}>Status</th><th className={wide}>Due</th><th className="text-right!">Total</th><th className={`w-10 ${wide}`}><span className="sr-only">Open</span></th></>}>
+      {!reports&&[0,1,2].map(row=><tr key={row}><td><Shimmer className="h-9 w-44 rounded"/></td>{cell('w-28')}{cell('w-20')}{cell('w-20')}<td><Shimmer className="ml-auto h-5 w-20 rounded"/></td><td className={wide}/></tr>)}
+      {reports?.map(report=>{const href=`/claims?id=${encodeURIComponent(report.id)}`,state=<Badge tone={stateTone(report.state)}>{stateLabel(report.state)}</Badge>;return <tr key={report.id} data-record-row="" className={`cursor-pointer transition-[background-color,opacity] duration-150 hover:bg-secondary ${updating?'opacity-60':''}`}
+        onPointerDown={()=>warmPage(href)} onClick={event=>{if(!(event.target as HTMLElement).closest('a'))go(href);}}>
+        <td className="max-w-md"><AppLink href={href} className="font-medium [overflow-wrap:anywhere] hover:underline">{report.title}</AppLink>
+          <span className="block text-xs text-muted-foreground max-md:hidden">Updated <When at={report.updated_at}/></span>
+          <span className="mt-1 block text-muted-foreground md:hidden"><Person id={report.owner_id} name={report.owner_name}/></span><span className="mt-1.5 block md:hidden">{state}</span></td>
+        <td className={wide}><Person id={report.owner_id} name={report.owner_name}/></td>
+        <td className={wide}>{state}</td>
+        <td className={`whitespace-nowrap ${wide}`}>{formatDay(report.due_date)}</td>
+        <td className="text-right whitespace-nowrap tabular-nums">{money(report.total_minor||'0',report.currency)}</td>
+        <td className={wide}><ChevronRight aria-hidden="true" className="size-4 text-muted-foreground"/></td>
+      </tr>;})}
+    </RecordTable></>;
 }
 
 /** Asks for the title only. `create` returns what went wrong, or nothing when the report is there. */
