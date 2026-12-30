@@ -67,12 +67,20 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
   const state=useWorkspaceState(),{load,loaded,user,companies,selected,membership}=state;
   const pathname=usePathname(),router=useRouter();
   const [trail,setTrailState]=useState<{path:string;label:string}|null>(null);
-  const [pending,setPending]=useState<string|null>(null);
+  // A wait belongs to one click on one visit. A new page or the browser's Back and Forward start the next visit, and a wait from before no longer counts.
+  const [visit,setVisit]=useState(0),[asked,setAsked]=useState<{to:string;visit:number}|null>(null);
+  const pending=asked?.visit===visit?asked.to:null;
   const [shownPath,setShownPath]=useState(pathname);
-  if(shownPath!==pathname){setShownPath(pathname);setPending(null);}
+  if(shownPath!==pathname){setShownPath(pathname);setVisit(visit+1);}
   // A page that is ready opens at once. A slow one shows the logo, together with its place in the menu.
   const waiting=useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(()=>()=>clearTimeout(waiting.current),[pathname]);
+  // Back can lead to another address of the same page, such as from a report to the list.
+  useEffect(()=>{
+    const back=()=>{clearTimeout(waiting.current);setVisit(value=>value+1);};
+    window.addEventListener('popstate',back);
+    return()=>window.removeEventListener('popstate',back);
+  },[]);
   const [signingOut,setSigningOut]=useState(false),[signOutError,setSignOutError]=useState('');
   const setTrail=useCallback((label:string|null)=>setTrailState(label?{path:pathname,label}:null),[pathname]);
   // Once for the whole visit, and again when the person comes back to this tab. Every read and change is checked by the server anyway.
@@ -113,8 +121,8 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
   function follow(_:unknown,href:string) {
     clearTimeout(waiting.current);
     const to=href.split('?')[0];
-    if(to!==pathname&&pages[to])waiting.current=setTimeout(()=>setPending(to),100);
-    else setPending(null);
+    if(to!==pathname&&pages[to])waiting.current=setTimeout(()=>setAsked({to,visit}),100);
+    else setAsked(null);
   }
   return <WorkspaceContext.Provider value={{...state,choose,setTrail}}>
     <PageTitle page={steps[0]??label}/>
