@@ -34,16 +34,17 @@ export function FileField({label,hint,kinds,accept,name,required,disabled,maxByt
   }
   useDrop(area,anywhere,setOver,take);
   return <div className="grid min-w-0 gap-2"><span id={id} className="text-sm font-medium">{label}</span>
-    <div ref={area} role="group" aria-labelledby={id} aria-describedby={`${id}-hint`} data-file-field="" className={cn('relative min-w-0 rounded-lg border transition-colors duration-150',file?'bg-card':'border-dashed',over&&'border-primary bg-(--nav-active)')}>
+    <div ref={area} role="group" aria-labelledby={id} aria-describedby={`${id}-hint`} data-file-field="" className={cn('relative min-w-0 rounded-lg border transition-colors duration-150',cancel&&'grid min-h-[78px] grid-cols-1 content-center',file?'bg-card':'border-dashed',over&&'border-primary bg-(--nav-active)')}>
       <input ref={input} type="file" name={name} accept={accept} required={required} disabled={disabled} aria-label={label} tabIndex={-1} className="sr-only" onChange={event=>take(event.target.files?.[0])}/>
       {camera&&<input ref={photo} type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take a photo" tabIndex={-1} className="sr-only" onChange={event=>{take(event.target.files?.[0]);event.target.value='';}}/>}
       {file?<div className="flex items-center gap-3 p-3"><span data-row-icon=""><FileText aria-hidden="true"/></span>
-        <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]"><span className="block font-medium">{file.name}</span>
+        <span className="min-w-0 flex-1 text-sm [overflow-wrap:anywhere]"><span className={cn('block font-medium',sending&&'truncate')} title={file.name}>{file.name}</span>
           <span className="block text-xs text-muted-foreground tabular-nums">{fileSize(file.size)}{moving&&(sending!.percent<100?` · Uploading ${sending!.percent}%`:' · Saving…')}</span>
-          {moving&&<span role="progressbar" aria-label={`Uploading ${file.name}`} aria-valuenow={sending!.percent} aria-valuemin={0} aria-valuemax={100} className="mt-2 block h-1 overflow-hidden rounded-full bg-secondary"><span className="block h-full rounded-full bg-primary transition-[width] duration-150" style={{width:`${sending!.percent}%`}}/></span>}</span>
-        {sending?.error&&retry&&<Button type="button" size="sm" variant="outline" onClick={retry}><RotateCw aria-hidden="true"/>Try again</Button>}
+          {/* A stopped upload keeps the bar's place, so the row stays still. */}
+          {sending&&<span role="progressbar" aria-label={`Uploading ${file.name}`} aria-valuenow={sending.percent} aria-valuemin={0} aria-valuemax={100} data-progress-track="" className={cn('mt-2 block h-2 overflow-hidden rounded-full bg-secondary',!moving&&'invisible')}><span data-progress-fill="neutral" className="block h-full rounded-full transition-[width] duration-150" style={{width:`${sending.percent}%`}}/></span>}</span>
+        {sending?.error&&retry&&<Button type="button" size="sm" variant="outline" onClick={retry}><RotateCw aria-hidden="true"/><span className="max-[359px]:sr-only">Try again</span></Button>}
         <Button type="button" variant="ghost" size="icon-sm" aria-label={moving?`Stop uploading ${file.name}`:`Remove ${file.name}`} disabled={disabled} onClick={remove}><X aria-hidden="true"/></Button></div>
-        :<div className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3"><Button type="button" variant="outline" disabled={disabled} aria-describedby={`${id}-hint`} onClick={()=>input.current?.click()}><Upload aria-hidden="true"/>Choose a file</Button>
+        :<div className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3 max-[359px]:gap-x-2 max-[359px]:[&_button]:px-2.5 max-[359px]:[&_svg]:hidden"><Button type="button" variant="outline" disabled={disabled} aria-describedby={`${id}-hint`} onClick={()=>input.current?.click()}><Upload aria-hidden="true"/>Choose a file</Button>
           {camera&&<Button type="button" variant="outline" className="md:hidden" disabled={disabled} onClick={()=>photo.current?.click()}><Camera aria-hidden="true"/>Take a photo</Button>}
           <span className="text-sm text-muted-foreground max-md:hidden">or drop it here</span></div>}
     </div>

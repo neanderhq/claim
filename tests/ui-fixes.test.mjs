@@ -71,6 +71,11 @@ test('the expense drawer keeps its frame and its buttons free', () => {
   assert.match(drawer, /\{feedback\}\s*<footer/);
 });
 
+test('the upload bar is as thick as every other bar and keeps its place', () => {
+  assert.match(fileField, /\{sending&&<span role="progressbar"[^\n]*data-progress-track=""[^\n]*\bh-2\b[^\n]*!moving&&'invisible'/);
+  assert.match(fileField, /data-progress-fill="neutral"/);
+});
+
 test('a press beside a drawer closes it, but never over unsaved text, a running save or an open menu', async () => {
   const [windows, shell, settings] = await Promise.all(['components/ui/dialog.tsx', 'components/house/app-shell.tsx', 'app/settings-ui.tsx'].map(read));
   assert.match(drawer, /onOpenChange=\{next=>\{if\(!next\)leave\(\);\}\}><DialogContent drawer>/);
