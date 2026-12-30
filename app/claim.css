@@ -31,5 +31,18 @@
 /* Between a heading and its own rows there is only space. Lines stay between rows. */
 [data-panel] > [data-panel-list] > :first-child, [data-panel-head] + [data-panel-list] > :first-child { border-top: 0; }
 
-/* A single number takes the whole panel. */
-[data-summary] > dl[data-count="1"] { grid-template-columns: minmax(0, 1fr); }
+/* The cards on Home. Colors as on the status badges. */
+[data-step-card] { color: var(--foreground); transition: background-color 200ms; }
+[data-step-card]:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--muted) 50%, var(--card)); }
+a[href][data-step-card][class]:focus-visible { outline: 2px solid var(--focus-soft); outline-offset: 2px; }
+[data-step-tone="critical"] { color: #b34048; }
+[data-step-tone="draft"] { color: var(--muted-foreground); }
+[data-step-tone="warning"] { color: #996106; }
+[data-step-tone="healthy"] { color: #237657; }
+.dark [data-step-tone="critical"] { color: #f18a92; }
+.dark [data-step-tone="warning"] { color: #e2ad60; }
+.dark [data-step-tone="healthy"] { color: #66ba94; }
+[data-progress-fill="draft"] { background: #8a8a8a; }
+/* A full bar of parts needs no track behind it. */
+[data-split-bar][data-split-bar] { background: none; box-shadow: none; }
+[data-split-bar] > span { flex-basis: 0; }

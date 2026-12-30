@@ -1,3 +1,4 @@
+import type { StatusTotal } from '../lib/home-totals';
 import type { Report } from './report-parts';
 export type Named={id:string;name:string};
 export type Line={id:string;merchant:string;expense_date:string|null;category_id:string|null;purpose:string;billable:boolean;cost_center_id:string|null;notes:string;original_amount:string|null;original_minor:string|null;original_currency:string;company_minor:string|null;company_currency:string;rate:string|null;rate_date:string|null;rounding:string;entered_by:string};
@@ -9,7 +10,7 @@ export type Approval={id:string;approver_id:string;stage:string;decision:string;
 export type Reviewer={id:string;name:string;role:string};
 export type FinanceExport={id:string;version:number};
 export type Detail={financeExports?:FinanceExport[];report:Report;lines:Line[];receipts:Receipt[];removedReceipts:{id:string;filename:string;created_at:string}[];comments:Comment[];olderCommentsBefore:string|null;approvals:Approval[];exceptions:Exception[];totalMinor:string;totalIncomplete:boolean;isOwner:boolean;canEdit:boolean;canDelete:boolean;canOverride:boolean;reasonAsked:boolean;canAskReason:boolean;canReassign:boolean;reviewers:Reviewer[];canDecide:boolean;canStartReview:boolean;canExport:boolean;canCorrect:boolean;canArchive:boolean;canRestore:boolean};
-export type Listing={reports:Report[];categories:Named[];costCenters:Named[];company:{currency:string;name:string};count:number;pages:number;waitingForMeCount:number;statusTotals:{state:string;currency:string;count:number;total_minor:string;incomplete:boolean}[]};
+export type Listing={reports:Report[];categories:Named[];costCenters:Named[];company:{currency:string;name:string};count:number;pages:number;waitingForMeCount:number;statusTotals:StatusTotal[]};
 export type Save=(body:Record<string,unknown>,onSaved?:()=>void)=>Promise<boolean>;
 
 export class ClaimApiError extends Error {
