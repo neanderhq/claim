@@ -13,7 +13,7 @@ import type { Comment, Detail, Exception, FinanceExport, Listing, Save } from '.
 import { DateField } from './date-field';
 import { EditTitle, EditValue } from './edit-in-place';
 import { ExportReports } from './export-files';
-import { Confirm, EmptyState, Field, formatDay, grouped, money, Person, roleLabel, RowMenu, SelectField, stateLabel, stateTone, useLast, When } from './parts';
+import { Confirm, ConfirmDiscard, EmptyState, Field, formatDay, grouped, money, Person, roleLabel, RowMenu, SelectField, stateLabel, stateTone, useLast, When } from './parts';
 
 function CommentForm({storageKey,busy,save}:{storageKey:string;busy:boolean;save:Save}) {
   const form=useRef<HTMLFormElement>(null);
@@ -43,21 +43,22 @@ function CommentForm({storageKey,busy,save}:{storageKey:string;busy:boolean;save
 }
 
 function RequestChanges({disabled,submit}:{disabled:boolean;submit:(reason:string)=>Promise<boolean>}) {
-  const [open,setOpen]=useState(false),[reason,setReason]=useState(''),[failed,setFailed]=useState(false);
+  const [open,setOpen]=useState(false),[reason,setReason]=useState(''),[failed,setFailed]=useState(false),[asking,setAsking]=useState(false);
+  function close() {setOpen(false);setFailed(false);setReason('');}
   async function send(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if(!reason.trim()){setFailed(true);return;}
-    if(await submit(reason.trim())){setReason('');setOpen(false);}
+    if(await submit(reason.trim()))close();
     else setFailed(true);
   }
-  return <Dialog open={open} onOpenChange={value=>{setOpen(value);setFailed(false);if(!value)setReason('');}}>
+  return <Dialog open={open} onOpenChange={next=>{if(next)setOpen(true);else if(disabled)return;else if(reason.trim())setAsking(true);else close();}}>
     <DialogTrigger asChild><Button type="button" variant="outline" disabled={disabled}>Request changes</Button></DialogTrigger>
     <DialogContent><form method="post" onSubmit={send} className="grid gap-5">
       <DialogHeader><DialogTitle>Request changes</DialogTitle><DialogDescription>The submitter will see this reason with the review decision.</DialogDescription></DialogHeader>
       <Field label="Reason"><Textarea name="reason" required rows={4} maxLength={1200} value={reason} onChange={event=>{setReason(event.target.value);setFailed(false);}}/></Field>
       {failed&&<p role="alert" className="text-sm text-destructive">Check the reason and current report status before retrying. Your message is still here.</p>}
       <DialogFooter><DialogClose asChild><Button type="button" variant="outline">Cancel</Button></DialogClose><Button type="submit" disabled={disabled||!reason.trim()}>Send request</Button></DialogFooter>
-    </form></DialogContent>
+    </form><ConfirmDiscard open={asking} onOpenChange={setAsking} onConfirm={close}/></DialogContent>
   </Dialog>;
 }
 
@@ -72,23 +73,24 @@ function CommentItem({comment,busy,edit,remove}:{comment:Comment;busy:boolean;ed
 
 function Comments({detail,save,busy,scope,older,latest,feedback,commentPaged,pageReady}:{detail:Detail;save:Save;busy:boolean;scope:string;older:()=>void;latest:()=>void;feedback:string;commentPaged:boolean;pageReady:boolean}) {
   const [editing,setEditing]=useState<Comment|null>(null),[removing,setRemoving]=useState<Comment|null>(null),edited=useLast(editing);
+  const text=useRef<HTMLTextAreaElement>(null),[asking,setAsking]=useState(false);
   return <Card role="region" aria-label="Comments"><PanelHeading title="Comments"/>
     {(commentPaged||detail.olderCommentsBefore)&&<div className="flex flex-wrap gap-2 px-6 pb-3">
       {commentPaged&&<Button type="button" size="sm" variant="outline" disabled={busy} onClick={latest}>Latest comments</Button>}
       {detail.olderCommentsBefore&&<Button type="button" size="sm" variant="outline" disabled={busy||!pageReady} onClick={older}>Older comments</Button>}</div>}
     {detail.comments.length>0&&<ul className="divide-y divide-(--edge)">{detail.comments.map(comment=><CommentItem key={comment.id} comment={comment} busy={busy} edit={()=>setEditing(comment)} remove={()=>setRemoving(comment)}/>)}</ul>}
     <div className={detail.comments.length?'border-t border-(--edge) px-6 py-5':'px-6 pt-1 pb-5'}><CommentForm key={scope+':comment'} storageKey={scope+':comment'} busy={busy} save={save}/></div>
-    <Dialog open={editing!==null} onOpenChange={open=>{if(!open)setEditing(null);}}><DialogContent>
+    <Dialog open={editing!==null} onOpenChange={open=>{if(open||busy)return;if(text.current&&text.current.value.trim()!==(editing?.body??'').trim())setAsking(true);else setEditing(null);}}><DialogContent>
       <form key={edited?.id} method="post" className="grid gap-5" onSubmit={event=>{
         event.preventDefault();
         const body=String(new FormData(event.currentTarget).get('body')??'');
         if(body.trim())void save({action:'edit_comment',commentId:edited?.id,body}).then(saved=>{if(saved)setEditing(null);});
       }}>
         <DialogHeader><DialogTitle>Edit comment</DialogTitle><DialogDescription>Everyone on this report sees that it was edited.</DialogDescription></DialogHeader>
-        <Field label="Comment"><Textarea name="body" required rows={4} maxLength={4000} defaultValue={edited?.body??''}/></Field>
+        <Field label="Comment"><Textarea ref={text} name="body" required rows={4} maxLength={4000} defaultValue={edited?.body??''}/></Field>
         {feedback&&feedback!=='Saved.'&&<p role="alert" className="text-sm text-destructive">{feedback}</p>}
         <DialogFooter><DialogClose asChild><Button type="button" variant="outline">Cancel</Button></DialogClose><Button type="submit" disabled={busy}>Save comment</Button></DialogFooter>
-      </form></DialogContent></Dialog>
+      </form><ConfirmDiscard open={asking} onOpenChange={setAsking} onConfirm={()=>setEditing(null)}/></DialogContent></Dialog>
     <Confirm open={removing!==null} onOpenChange={open=>{if(!open)setRemoving(null);}} title="Remove this comment?" description="Others will see that a comment was removed." action="Remove comment" onConfirm={()=>void save({action:'remove_comment',commentId:removing?.id})}/>
   </Card>;
 }

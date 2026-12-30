@@ -9,7 +9,7 @@ import { clearLineDraft, readLineDraft, saveThenClear, writeLineDraft } from '..
 import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
 import { DateField } from './date-field';
 import { FileField, fileSize, type Sending } from './file-field';
-import { CheckField, chosen, Confirm, currencies, formatDay, grouped, money, none, SelectField, stateLabel, TextField } from './parts';
+import { CheckField, chosen, Confirm, ConfirmDiscard, currencies, formatDay, grouped, money, none, SelectField, stateLabel, TextField } from './parts';
 import { AppLink } from './link';
 import { ReceiptView } from './receipt-view';
 import type { Report } from './report-parts';
@@ -209,7 +209,7 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
         {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={(file,locale,progress,signal)=>upload(file,locale,line.id,progress,signal)}/>}</div></Section>}
     </div>
     </div>
-    <Confirm open={asking} onOpenChange={setAsking} cancel="Keep editing" title="Discard what you typed?" description="It has not been saved." action="Discard" onConfirm={discard}/>
+    <ConfirmDiscard open={asking} onOpenChange={setAsking} onConfirm={discard}/>
     {feedback}
     <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">
       {canEdit&&line&&<Confirm trigger={<Button type="button" variant="ghost" className="-ml-3 text-destructive" disabled={busy}>Remove expense</Button>} title="Remove this expense?" description="It leaves the report together with its receipts." action="Remove expense" onConfirm={()=>void save({action:'remove_line',lineId:line.id},close)}/>}

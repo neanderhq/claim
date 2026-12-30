@@ -127,6 +127,11 @@ export function Confirm({trigger,open,onOpenChange,title,description,action,canc
   </AlertDialog.Root>;
 }
 
+/** Asked before unsaved text in a window is given up. */
+export function ConfirmDiscard({open,onOpenChange,onConfirm}:{open:boolean;onOpenChange:(open:boolean)=>void;onConfirm:()=>void}) {
+  return <Confirm open={open} onOpenChange={onOpenChange} cancel="Keep editing" title="Discard what you typed?" description="It has not been saved." action="Discard" onConfirm={onConfirm}/>;
+}
+
 /** Keeps what an overlay shows while it closes, so it never empties before it is gone. */
 export function useLast<T>(value:T|null) {
   const [last,setLast]=useState(value);
