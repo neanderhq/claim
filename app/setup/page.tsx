@@ -1,3 +1,4 @@
-import { AuthScreen } from '../foundation-ui';
-export const metadata = { title:'Company setup' };
+import { AuthScreen } from '../auth-screen';
+import { authTitles } from '../../lib/page-titles';
+export const metadata = { title:authTitles.setup };
 export default function Page() { return <AuthScreen mode="setup"/>; }

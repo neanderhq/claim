@@ -4,8 +4,10 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { query } from '../db/client';
 import { appOrigin } from './config';
+import { settleReasonRequests } from './claims';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
+import { receiptIsEvidence } from './receipt-evidence';
 import { publisherEmail } from './publisher';
 import { assertInvitationCapacity } from './invitation-budget';
 import { transaction } from './transaction';
@@ -17,14 +19,7 @@ function threshold(value: unknown) { if (typeof value !== 'string' || !/^\d{1,15
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
 
-const unusedReceipt = `NOT EXISTS (
-  SELECT 1 FROM report_revisions frozen
-  WHERE frozen.company_id=r.company_id AND frozen.report_id=report.id
-    AND frozen.snapshot @> jsonb_build_object('receipts',jsonb_build_array(jsonb_build_object('id',r.id::text)))
-) AND NOT EXISTS (
-  SELECT 1 FROM expense_line_edits edit
-  WHERE edit.company_id=r.company_id AND edit.line_id=r.line_id AND edit.receipt_id=r.id
-) AND (l.removed_at IS NOT NULL OR NOT EXISTS (
+const unusedReceipt = `NOT ${receiptIsEvidence} AND (l.removed_at IS NOT NULL OR NOT EXISTS (
   SELECT 1 FROM receipts matching
   JOIN expense_lines other ON other.company_id=matching.company_id AND other.id=matching.line_id
   WHERE matching.company_id=r.company_id AND matching.id<>r.id AND matching.sha256=r.sha256
@@ -61,6 +56,8 @@ async function reclaimDraftReceipts(client: PoolClient, member: Actor, reportId:
   return { receipts:rows.length, bytes:rows.reduce((total,receipt)=>total+receipt.size,0) };
 }
 
+// Enough to add a first expense. The administrator can rename or remove them.
+const startingCategories = ['Travel','Accommodation','Meals','Office supplies','Software','Other'];
 export async function bootstrap(request: Request) {
   sameOrigin(request);
   // Global durable limit does not trust spoofable proxy/IP headers.
@@ -79,6 +76,7 @@ export async function bootstrap(request: Request) {
     await requireVerifiedSession(client,session);
     await client.query('INSERT INTO companies (id,name,currency) VALUES ($1,$2,$3)',[companyId,name,code]);
     await client.query('INSERT INTO company_policy (company_id,receipt_threshold_minor) VALUES ($1,$2)',[companyId,receipt]);
+    for (const category of startingCategories) await client.query('INSERT INTO categories (id,company_id,name) VALUES ($1,$2,$3)',[randomUUID(),companyId,category]);
     await client.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'admin')",[randomUUID(),companyId,session.user.id]);
     await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)',[randomUUID(),companyId,session.user.id,'company.created',companyId]);
   });
@@ -86,12 +84,12 @@ export async function bootstrap(request: Request) {
 }
 export async function memberships(request: Request) {
   const session = await identity(request);
-  const result = await query('SELECT m.id,m.company_id,m.role,c.name,c.currency FROM memberships m JOIN companies c ON c.id=m.company_id WHERE m.user_id=$1 AND m.active=true ORDER BY c.name',[session.user.id]);
+  const result = await query('SELECT m.id,m.company_id,m.role,c.name,c.currency,c.logo_version FROM memberships m JOIN companies c ON c.id=m.company_id WHERE m.user_id=$1 AND m.active=true ORDER BY c.name',[session.user.id]);
   return Response.json({ user: { name:session.user.name,email:session.user.email,emailVerified:session.user.emailVerified }, companies:result.rows });
 }
 export async function settings(request: Request) {
   const member = await actor(request);
-  const company = await query('SELECT c.id,c.name,c.currency,p.version,p.receipt_threshold_minor FROM companies c JOIN company_policy p ON p.company_id=c.id WHERE c.id=$1',[member.company_id]);
+  const company = await query('SELECT c.id,c.name,c.currency,c.logo_version,p.version,p.receipt_threshold_minor FROM companies c JOIN company_policy p ON p.company_id=c.id WHERE c.id=$1',[member.company_id]);
   if (member.role !== 'admin') return Response.json({ company:company.rows[0], role:member.role });
   const [people, teams, assignments, categories, centers, invitations, mail, deliveries, inactiveDrafts] = await Promise.all([
     query('SELECT m.id,m.role,m.active,m.version,u.name,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE company_id=$1 ORDER BY u.name',[member.company_id]),
@@ -130,6 +128,7 @@ export async function updateSettings(request: Request) {
       const result = await client.query('UPDATE company_policy SET receipt_threshold_minor=$1,version=version+1 WHERE company_id=$2 AND version=$3 RETURNING company_id',[threshold(body.receiptThresholdMinor),member.company_id,version]);
       if (!result.rowCount) throw new HttpError(409,'Settings changed. Reload and try again.');
       await client.query('UPDATE companies SET name=$1,currency=$2 WHERE id=$3',[text(body.name,'Company name'),currency(body.currency),member.company_id]);
+      await settleReasonRequests(client,member);
     } else if (action === 'member') {
       target = uuid(body.id);
       const nextRole = role(body.role);
@@ -143,7 +142,8 @@ export async function updateSettings(request: Request) {
         if (admins.rowCount === 1) throw new HttpError(409,'The company must keep at least one active administrator.');
       }
       await client.query('UPDATE memberships SET role=$1,active=$2,version=version+1 WHERE id=$3',[nextRole,body.active,target]);
-      if (!body.active || !['admin','manager'].includes(nextRole)) await client.query('UPDATE team_members SET manager=false WHERE company_id=$1 AND member_id=$2',[member.company_id,target]);
+      // A person who comes back leads the same teams. Only another role ends that.
+      if (!['admin','manager'].includes(nextRole)) await client.query('UPDATE team_members SET manager=false WHERE company_id=$1 AND member_id=$2',[member.company_id,target]);
     } else if (['category','costCenter','team'].includes(action)) {
       const table = { category:'categories', costCenter:'cost_centers', team:'teams' }[action]!;
       if (body.id) {
@@ -157,6 +157,7 @@ export async function updateSettings(request: Request) {
       const value=body.thresholdMinor===''?null:threshold(body.thresholdMinor);
       const result=await client.query('UPDATE categories SET threshold_minor=$1 WHERE company_id=$2 AND id=$3 RETURNING id',[value,member.company_id,target]);
       if(!result.rowCount)throw new HttpError(404,'Category not found.');
+      await settleReasonRequests(client,member);
     } else if (action === 'assignment') {
       const teamId = uuid(body.teamId), memberId = uuid(body.memberId);
       target = teamId;

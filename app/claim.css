@@ -1,0 +1,50 @@
+/* What only this app needs. The house look comes from components/house. */
+:root { --product-mark: #0c6b53; }
+
+/* The logo is a circle, so the box around it is one too, wherever it appears. */
+:root :is([data-ui="brand-mark"], [data-brand-mark]):is(span) { border-radius: 50%; }
+
+/* A label above its control. */
+.claim-field { display: grid; gap: 8px; min-width: 0; font-size: 14px; line-height: 20px; font-weight: 500; }
+.claim-field > :is(input, select, textarea) { font-weight: 400; }
+.claim-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); align-items: start; gap: 16px; min-width: 0; }
+
+.dark { color-scheme: dark; }
+
+/* A row that opens a record shows where the keyboard is. */
+[data-record-row]:focus-within { background: var(--secondary); }
+
+/* The list of settings pages: beside the page on a wide window, one scrolling row above it on a phone. */
+.claim-sections, .claim-sections > div { display: flex; gap: 2px; min-width: 0; }
+.claim-sections p { margin: 0; padding: 4px 12px; color: var(--muted-foreground); font-size: 12px; line-height: 16px; font-weight: 500; }
+.claim-sections a { display: flex; align-items: center; gap: 10px; flex: none; min-height: 36px; padding: 0 12px; border-radius: 8px; color: var(--muted-foreground); font-size: 14px; line-height: 20px; font-weight: 500; white-space: nowrap; transition: color 200ms, background 200ms; }
+.claim-sections a > svg { width: 16px; height: 16px; flex: none; }
+.claim-sections a:hover { background: var(--secondary); color: var(--foreground); }
+.claim-sections a[aria-current="page"] { background: var(--nav-active); color: var(--foreground); }
+.claim-sections > [data-slide-mark] { border-radius: 8px; background: var(--nav-active); }
+/* Beside the side panel a second menu needs a wide window, or tables lose their last buttons. */
+@media (min-width: 1101px) { .claim-sections, .claim-sections > div { flex-direction: column; } .claim-sections { gap: 16px; width: 206px; flex: none; } }
+@media (max-width: 1100px) { .claim-sections[data-stick] { position: relative; top: auto; align-self: stretch; margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections > div { flex: none; } .claim-sections p { display: none; } }
+@media (max-width: 900px) { .claim-sections a { min-height: 44px; } }
+
+/* Account pages have taller fields. */
+[data-auth-field] [data-slot="select-trigger"] { height: 44px; border-radius: 8px; font-size: 16px; }
+
+/* Between a heading and its own rows there is only space. Lines stay between rows. */
+[data-panel] > [data-panel-list] > :first-child, [data-panel-head] + [data-panel-list] > :first-child { border-top: 0; }
+
+/* The cards on Home. Colors as on the status badges. */
+[data-step-card] { color: var(--foreground); transition: background-color 200ms; }
+[data-step-card]:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--muted) 50%, var(--card)); }
+a[href][data-step-card][class]:focus-visible { outline: 2px solid var(--focus-soft); outline-offset: 2px; }
+[data-step-tone="critical"] { color: #b34048; }
+[data-step-tone="draft"] { color: var(--muted-foreground); }
+[data-step-tone="warning"] { color: #996106; }
+[data-step-tone="healthy"] { color: #237657; }
+.dark [data-step-tone="critical"] { color: #f18a92; }
+.dark [data-step-tone="warning"] { color: #e2ad60; }
+.dark [data-step-tone="healthy"] { color: #66ba94; }
+[data-progress-fill="draft"] { background: #8a8a8a; }
+/* A full bar of parts needs no track behind it. */
+[data-split-bar][data-split-bar] { background: none; box-shadow: none; }
+[data-split-bar] > span { flex-basis: 0; }

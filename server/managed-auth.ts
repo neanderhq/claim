@@ -4,7 +4,7 @@ import { appOrigin } from './config';
 import { HttpError } from './http';
 import { importTenantPasswordUser, withEnrollmentSlot } from './tenant-password-enrollment';
 
-const invalidCredentials = 'Sign in with the email and password for your Neander Expense Management account.';
+const invalidCredentials = 'The email or password is wrong. Check both and try again, or reset your password.';
 
 function configuration() {
   const projectId = process.env.NEANDER_AUTH_PROJECT_ID;
