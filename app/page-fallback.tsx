@@ -11,6 +11,6 @@ export function PageFallback({path}:{path:string}) {
     <HomeShape/></PageSkeleton>;
   if(path==='/exports')return <PageSkeleton label="Loading exports…"><PageHeading title="Exports" description="The files made for your accounts. Exported does not mean paid."/><Shimmer className="h-64 rounded-[14px]"/></PageSkeleton>;
   return <PageSkeleton label="Loading settings…"><PageHeading title="Settings"/>
-    <div className="flex min-w-0 flex-col gap-6 min-[901px]:flex-row min-[901px]:gap-10"><Shimmer className="h-11 rounded-lg min-[901px]:h-96 min-[901px]:w-52"/>
+    <div className="flex min-w-0 flex-col gap-6 min-[1101px]:flex-row min-[1101px]:gap-10"><Shimmer className="h-11 rounded-lg min-[1101px]:h-96 min-[1101px]:w-52"/>
       <div className="min-w-0 flex-1"><Shimmer className="mb-4 h-12 w-64 max-w-full rounded-lg"/><Shimmer className="h-56 rounded-[14px]"/></div></div></PageSkeleton>;
 }

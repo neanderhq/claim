@@ -1,6 +1,9 @@
 'use client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Camera, ImageUp, LoaderCircle, Trash2 } from 'lucide-react';
+import { Tooltip } from 'radix-ui';
 import { Button } from '../components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
 import { PendingLabel } from '../components/house/motion';
 import { SettingRow } from '../components/house/setting-row';
 import { isPicture, LOGO_BYTES, LOGO_FILE_BYTES, LOGO_SIDE, logoAddress, logoBackground } from '../lib/logo';
@@ -46,21 +49,25 @@ async function toLogo(file:File):Promise<string> {
 }
 
 const help='Shown in the side panel, on sign-in and invitation pages, in emails and on exported PDFs. PNG, JPEG or WebP, up to 20 MB. A square picture works best.';
-function Tile({name,logo,alt}:{name:string;logo:string|null;alt:string}) {
-  return <span className={`grid size-14 flex-none place-items-center overflow-hidden rounded-lg text-lg font-semibold ${logo?'':'border border-(--edge) bg-muted'}`}>
+function Tile({name,logo,alt,children}:{name:string;logo:string|null;alt:string;children?:ReactNode}) {
+  return <span className={`relative grid size-14 flex-none place-items-center overflow-hidden rounded-lg text-lg font-semibold ${logo?'':'border border-(--edge) bg-muted'}`}>
     {/* eslint-disable-next-line @next/next/no-img-element -- served by this app, already at its size */}
-    {logo?<img src={logo} alt={alt} className="size-full object-contain"/>:<span aria-hidden="true">{(name.trim()[0]??'').toUpperCase()}</span>}</span>;
+    {logo?<img src={logo} alt={alt} className="size-full object-contain"/>:<span aria-hidden="true">{(name.trim()[0]??'').toUpperCase()}</span>}{children}</span>;
 }
 
-/** The first row of General. Only administrators get the buttons. `saved` runs once the server has the change. */
+/** The first row of General. For administrators the logo itself is the button. `saved` runs once the server has the change. */
 export function LogoField({name,version,company,admin,saved}:{name:string;version:string|null;company:string;admin:boolean;saved:()=>Promise<void>}) {
-  const input=useRef<HTMLInputElement>(null),choose=useRef<HTMLButtonElement>(null),save=useRef<HTMLButtonElement>(null);
-  // The buttons trade places, so the focus moves on once the next one is there.
-  const next=useRef<typeof choose|null>(null);
+  const input=useRef<HTMLInputElement>(null),picture=useRef<HTMLButtonElement>(null),save=useRef<HTMLButtonElement>(null);
+  // Save and Cancel come and go, so the focus moves on once the next one is there.
+  const next=useRef<typeof picture|null>(null);
+  // Focus that comes back by itself shows no hint. It would cover the picture that was just changed.
+  const quiet=useRef(false);
   const [picked,setPicked]=useState<string|null>(null),[error,setError]=useState(''),[status,setStatus]=useState(''),[busy,setBusy]=useState<'open'|'save'|'remove'|null>(null);
+  const [menu,setMenu]=useState(false),[hint,setHint]=useState(false);
   const current=logoAddress(version);
   useEffect(()=>{
     if(busy||!next.current?.current)return;
+    quiet.current=true;
     next.current.current.focus();
     next.current=null;
   },[busy,picked]);
@@ -70,7 +77,7 @@ export function LogoField({name,version,company,admin,saved}:{name:string;versio
     if(!file)return;
     setBusy('open');setError('');setStatus('');setPicked(null);
     try {setPicked(await toLogo(file));next.current=save;}
-    catch(problem) {setError((problem as Error).message);next.current=choose;}
+    catch(problem) {setError((problem as Error).message);next.current=picture;}
     setBusy(null);
   }
   async function send(kind:'save'|'remove') {
@@ -78,21 +85,41 @@ export function LogoField({name,version,company,admin,saved}:{name:string;versio
     try {
       await api('/api/logo',{image:kind==='save'&&picked?picked.slice(picked.indexOf(',')+1):null},company);
       await saved();
-      setPicked(null);setStatus(kind==='save'?'Company logo saved.':'Company logo removed.');next.current=choose;
-    } catch(problem) {setError(problem instanceof ApiError?problem.message:'The server can’t be reached. Check your connection and try again.');}
+      setPicked(null);setStatus(kind==='save'?'Company logo saved.':'Company logo removed.');next.current=picture;
+    } catch(problem) {
+      setError(problem instanceof ApiError?problem.message:'The server can’t be reached. Check your connection and try again.');
+      next.current=kind==='save'?save:picture;
+    }
     setBusy(null);
   }
-  function drop() {next.current=choose;setPicked(null);setError('');}
-  // Every picture on show can be removed: a saved one on the server, a new one that is not saved yet just here.
+  function drop() {next.current=picture;setPicked(null);setError('');}
+  const choose=()=>{if(!busy)input.current?.click();};
+  // Only a saved logo leaves a choice. Without one, or while a new one waits for Save, a press opens the files at once.
+  const choice=Boolean(current&&!picked),label=current||picked?'Change logo':'Add logo';
   return <SettingRow id="company-logo" label="Company logo" help={help} error={error} status={status}>
     <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-3 max-md:justify-start">
-      <Tile name={name} logo={picked??current} alt={picked?'Preview of the new logo':'Current logo'}/>
-      <div className="flex flex-wrap gap-2">{picked
-        ?<><Button ref={save} type="button" disabled={busy!==null} onClick={()=>void send('save')}><PendingLabel busy={busy==='save'} label="Save logo" pending="Saving…"/></Button>
-          {current&&<Button type="button" variant="outline" disabled={busy!==null} onClick={drop}>Cancel</Button>}</>
-        :<Button ref={choose} type="button" variant="outline" disabled={busy!==null} onClick={()=>input.current?.click()}><PendingLabel busy={busy==='open'} label={current?'Replace':'Upload logo'} pending="Opening…"/></Button>}
-        {(picked||current)&&<Button type="button" variant="ghost" disabled={busy!==null} onClick={()=>current?void send('remove'):drop()}><PendingLabel busy={busy==='remove'} label="Remove" pending="Removing…"/></Button>}</div>
-      <input ref={input} type="file" accept="image/png,image/jpeg,image/webp" aria-label="Logo file" tabIndex={-1} className="sr-only" onChange={event=>{void open(event.target.files?.[0]);event.target.value='';}}/>
+      {picked&&<div className="flex flex-wrap gap-2 max-md:order-1">
+        <Button ref={save} type="button" disabled={busy!==null} onClick={()=>void send('save')}><PendingLabel busy={busy==='save'} label="Save logo" pending="Saving…"/></Button>
+        <Button type="button" variant="outline" disabled={busy!==null} onClick={drop}>Cancel</Button></div>}
+      <DropdownMenu open={menu} onOpenChange={open=>setMenu(open&&choice&&!busy)}>
+        <Tooltip.Provider delayDuration={300}><Tooltip.Root open={hint&&!menu&&!busy} onOpenChange={open=>setHint(open&&!quiet.current)}>
+          <Tooltip.Trigger asChild><DropdownMenuTrigger asChild
+            onPointerDown={event=>{if(!choice)event.preventDefault();}}
+            onKeyDown={event=>{if(choice||!['Enter',' ','ArrowDown'].includes(event.key))return;event.preventDefault();if(event.key!=='ArrowDown')choose();}}>
+            <button ref={picture} type="button" data-picture-button="logo" data-busy={busy?'':undefined} aria-label={label} aria-describedby="company-logo-help" aria-disabled={busy!==null}
+              {...(!choice&&{'aria-haspopup':undefined,'aria-expanded':undefined})}
+              onClick={()=>{if(!choice)choose();}} onBlur={()=>{quiet.current=false;}} onPointerLeave={()=>{quiet.current=false;}}>
+              <Tile name={name} logo={picked??current} alt=""><span data-picture-layer="" aria-hidden="true">{busy?<LoaderCircle data-loader="spin"/>:<Camera/>}</span></Tile>
+              <span data-picture-badge="" aria-hidden="true"><Camera/></span>
+            </button></DropdownMenuTrigger></Tooltip.Trigger>
+          <Tooltip.Portal><Tooltip.Content data-side-hint="" sideOffset={8} collisionPadding={8}>{label}</Tooltip.Content></Tooltip.Portal>
+        </Tooltip.Root></Tooltip.Provider>
+        <DropdownMenuContent align="end" onCloseAutoFocus={()=>{quiet.current=true;}}>
+          <DropdownMenuItem onSelect={choose}><ImageUp aria-hidden="true"/>Choose another</DropdownMenuItem>
+          <DropdownMenuItem destructive onSelect={()=>void send('remove')}><Trash2 aria-hidden="true"/>Remove logo</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <input ref={input} type="file" accept="image/png,image/jpeg,image/webp" aria-label="Logo file" hidden onChange={event=>{void open(event.target.files?.[0]);event.target.value='';}}/>
     </div>
   </SettingRow>;
 }

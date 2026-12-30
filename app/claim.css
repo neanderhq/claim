@@ -22,8 +22,10 @@
 .claim-sections a:hover { background: var(--secondary); color: var(--foreground); }
 .claim-sections a[aria-current="page"] { background: var(--nav-active); color: var(--foreground); }
 .claim-sections > [data-slide-mark] { border-radius: 8px; background: var(--nav-active); }
-@media (min-width: 901px) { .claim-sections, .claim-sections > div { flex-direction: column; } .claim-sections { gap: 16px; width: 206px; flex: none; } }
-@media (max-width: 900px) { .claim-sections[data-stick] { position: relative; top: auto; align-self: stretch; margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections > div { flex: none; } .claim-sections p { display: none; } .claim-sections a { min-height: 44px; } }
+/* Beside the side panel a second menu needs a wide window, or tables lose their last buttons. */
+@media (min-width: 1101px) { .claim-sections, .claim-sections > div { flex-direction: column; } .claim-sections { gap: 16px; width: 206px; flex: none; } }
+@media (max-width: 1100px) { .claim-sections[data-stick] { position: relative; top: auto; align-self: stretch; margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections > div { flex: none; } .claim-sections p { display: none; } }
+@media (max-width: 900px) { .claim-sections a { min-height: 44px; } }
 
 /* Account pages have taller fields. */
 [data-auth-field] [data-slot="select-trigger"] { height: 44px; border-radius: 8px; font-size: 16px; }

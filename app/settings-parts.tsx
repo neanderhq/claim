@@ -27,7 +27,7 @@ export const settingsHref=(id:SettingsSection)=>`/settings?section=${id}`;
 /** One title and one menu for every settings page. */
 export function SettingsFrame({current,member,admin,headingRef,children}:{current:SettingsSection;member:boolean;admin:boolean;headingRef?:Ref<HTMLHeadingElement>;children:ReactNode}) {
   const sections=useRef<HTMLElement>(null);
-  // On a phone the list scrolls sideways, so bring the open section into view.
+  // Up to 1100 px the list stands above the page and scrolls sideways, so bring the open section into view.
   useEffect(()=>{
     const list=sections.current,open=list?.querySelector<HTMLElement>('[aria-current]');
     if(list&&open)list.scrollLeft=open.offsetLeft-(list.clientWidth-open.offsetWidth)/2;
@@ -35,7 +35,7 @@ export function SettingsFrame({current,member,admin,headingRef,children}:{curren
   const groups=[{name:'You',items:you as readonly Entry[]},...(member?[{name:'Workspace',items:(admin?company:company.slice(0,1)) as readonly Entry[]}]:[])];
   return <>
     <div data-page-heading=""><div><h1 ref={headingRef} tabIndex={-1} className="outline-none">Settings</h1><p>{admin?'Your account, and how this company works.':'Your account and your company.'}</p></div></div>
-    <div className="flex min-w-0 flex-col gap-6 min-[901px]:flex-row min-[901px]:gap-10">
+    <div className="flex min-w-0 flex-col gap-6 min-[1101px]:flex-row min-[1101px]:gap-10">
       <nav ref={sections} aria-label="Settings" className="claim-sections" data-stick="" data-slide-track=""><SlideMark className=""/>
         {groups.map(group=><div key={group.name} role="group" aria-label={group.name}><p aria-hidden="true">{group.name}</p>
           {group.items.map(([id,label,Icon])=><AppLink key={id} href={settingsHref(id as SettingsSection)} aria-current={current===id?'page':undefined}><Icon aria-hidden="true"/>{label}</AppLink>)}</div>)}

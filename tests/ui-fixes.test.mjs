@@ -46,8 +46,8 @@ test('forms use the shared list and calendar, never the browser\'s own', () => {
 
 test('files use the house field, never the bare browser control', () => {
   for (const name of readdirSync('app').filter(name => name.endsWith('.tsx') && name !== 'file-field.tsx'))
-    // The logo row opens its hidden field from a button of its own.
-    if (name === 'logo-field.tsx') assert.match(readFileSync(`app/${name}`, 'utf8'), /type="file"[^>]+className="sr-only"/);
+    // The logo is its own button and opens this hidden field.
+    if (name === 'logo-field.tsx') assert.match(readFileSync(`app/${name}`, 'utf8'), /type="file"[^>]+ hidden /);
     else assert.doesNotMatch(readFileSync(`app/${name}`, 'utf8'), /type="file"/);
 });
 

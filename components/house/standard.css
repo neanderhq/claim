@@ -413,6 +413,17 @@ body [data-inline-field] > textarea, body [data-inline-field] > textarea:focus {
 [data-setting-value] > :is([data-slot="input"], [data-slot="select-trigger"], [data-secret]) { width: 360px; max-width: 100%; }
 [data-setting-value] > [data-slot="input"][type="number"] { width: 120px; }
 [data-setting-row="wide"] > [data-setting-value] > :is([data-slot="input"], [data-slot="textarea"]) { width: 100%; }
+/* A picture that is its own button: a dark layer with a camera on hover and focus, a small badge where nothing hovers. */
+[data-picture-button] { position: relative; display: block; flex: none; margin: 0; padding: 0; border: 0; border-radius: 8px; background: none; cursor: pointer; }
+[data-picture-button]::after { content: ""; position: absolute; inset: -2px; }
+[data-picture-layer] { position: absolute; inset: 0; display: grid; place-items: center; background: rgb(0 0 0 / 58%); color: #fff; opacity: 0; transition: opacity 150ms ease-out; }
+[data-picture-layer] > svg { width: 16px; height: 16px; stroke-width: 2; }
+:is([data-picture-button]:focus-visible, [data-picture-button][data-state="open"], [data-picture-button][aria-expanded="true"], [data-picture-button][data-busy]) [data-picture-layer] { opacity: 1; }
+@media (hover: hover) { [data-picture-button]:hover [data-picture-layer] { opacity: 1; } }
+[data-picture-badge] { position: absolute; right: -4px; bottom: -4px; display: none; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--card); color: var(--foreground); box-shadow: 0 0 0 1px var(--edge), 0 1px 2px rgb(0 0 0 / 12%); }
+[data-picture-badge] > svg { width: 12px; height: 12px; }
+@media (hover: none) { [data-picture-button]:not([data-busy]) > [data-picture-badge] { display: grid; } }
+@media (prefers-reduced-motion: reduce) { [data-picture-layer] { transition: none; } }
 [data-setting-foot] { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px 8px; padding: 16px 24px; border-top: 1px solid var(--edge); font-size: 14px; line-height: 20px; }
 /* What was saved or went wrong, or a consent, stands at the left of the button. */
 [data-setting-foot] > :is(p, label) { flex: 1 1 320px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
