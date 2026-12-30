@@ -14,6 +14,7 @@ import { DateField } from './date-field';
 import { openForm } from './form-dialog';
 import type { Filters } from './preload';
 import { EmptyState, Field, Notice, reportStates, stateLabel } from './parts';
+import { PageLoader } from './page-loader';
 import { FileField } from './file-field';
 import { NewReportForm, ReportTable } from './report-parts';
 
@@ -34,6 +35,7 @@ export function ReportsList({company,listing,facts,updating,filters,change,page,
   const filtered=Boolean(extra||filters.status||filters.q);
   function clear() {clearTimeout(timer.current);setText('');change({q:'',status:'',category:'',from:'',to:''});}
   const newReport=<Button type="button" onClick={()=>openForm('report')}><Plus aria-hidden="true"/>New report</Button>;
+  if(!facts)return <><PageLoader label="Loading expense reports…"/><NewReportForm create={create}/></>;
   let empty:ReactNode;
   if(filtered)empty=<EmptyState icon={SearchX} title="No matching reports" action={<Button type="button" variant="outline" onClick={clear}>Clear filters</Button>}>Try another word or fewer filters.</EmptyState>;
   else if(filters.mine)empty=<EmptyState icon={Inbox} title="Nothing is waiting for you" action={<Button type="button" variant="outline" onClick={()=>change({mine:false})}>Show all reports</Button>}>Reports that need your decision or your reason show up here.</EmptyState>;
@@ -47,11 +49,11 @@ export function ReportsList({company,listing,facts,updating,filters,change,page,
       </form>
       <MultiSelect label="Status" all="All statuses" many="statuses" options={reportStates.map(state=>({value:state,label:stateLabel(state)}))} value={filters.status.split(',').filter(Boolean)} onChange={value=>change({status:value.join(',')})} className="w-44 max-sm:w-auto max-sm:flex-[1_1_40%]"/>
       <Select value={filters.mine?'mine':'all'} onValueChange={value=>change({mine:value==='mine'})}><SelectTrigger aria-label="Reports to show" className="w-44 max-sm:w-auto max-sm:flex-[1_1_40%]"><SelectValue/></SelectTrigger>
-        <SelectContent><SelectItem value="all">All reports</SelectItem><SelectItem value="mine">Waiting for me{facts?.waitingForMeCount?` (${facts.waitingForMeCount})`:''}</SelectItem></SelectContent></Select>
+        <SelectContent><SelectItem value="all">All reports</SelectItem><SelectItem value="mine">Waiting for me{facts.waitingForMeCount?` (${facts.waitingForMeCount})`:''}</SelectItem></SelectContent></Select>
       <Popover><PopoverTrigger asChild><Button type="button" variant="outline" className="max-md:h-11 max-sm:w-full"><ListFilter aria-hidden="true"/>Filters{extra>0&&<span data-count-badge="" className="ml-0!">{extra}</span>}</Button></PopoverTrigger>
         <PopoverContent align="end" aria-label="Filters"><div className="grid gap-4">
           <div className="claim-field"><label htmlFor="filter-category">Category</label><Select value={filters.category||'all'} onValueChange={value=>change({category:value==='all'?'':value})}><SelectTrigger id="filter-category"><SelectValue/></SelectTrigger>
-            <SelectContent><SelectItem value="all">All categories</SelectItem>{facts?.categories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></div>
+            <SelectContent><SelectItem value="all">All categories</SelectItem>{facts.categories.map(item=><SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></div>
           <DateField label="From date" value={filters.from} max={filters.to} onChange={from=>change({from})}/>
           <DateField label="To date" value={filters.to} min={filters.from} onChange={to=>change({to})}/>
           <Button type="button" variant="outline" disabled={!extra} onClick={()=>change({category:'',from:'',to:''})}>Clear filters</Button>

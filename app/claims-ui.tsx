@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { FileX } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
-import { PageEnter, PageSkeleton, Shimmer } from '../components/house/motion';
+import { PageEnter } from '../components/house/motion';
 import { claimsApi as api, ClaimApiError, isConnectionError, requestFeedback, type Detail, type Listing, type Receipt, type Save } from './claims-api';
 import { ExpenseDrawer } from './expense-drawer';
 import { downloadExport, saveFile } from './export-files';
@@ -16,6 +16,7 @@ import { sendFile } from './send-file';
 import { forgetAll, keep, useKept } from './kept';
 import { useGo } from './link';
 import { keys, listQuery, readList, readReport, startFilters, warmPage, type Filters, type HomeData } from './preload';
+import { PageLoader } from './page-loader';
 import { ReportsList } from './reports-list';
 import { useWorkspace } from './workspace';
 
@@ -252,14 +253,15 @@ function Reports(){
  return <>
   <Notice id="claim-report-read-feedback" message={problem} className="mb-4"/>
   <PageEnter page={selected||'list'}>
-   {!selected?<ReportsList company={company} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
+   {!selected&&!facts&&problem?<Card><EmptyState icon={FileX} title="The reports could not be loaded" action={<Button type="button" variant="outline" onClick={()=>void refresh()}>Try again</Button>}/></Card>
+    :!selected?<ReportsList company={company} listing={listing} facts={facts} updating={!asked} filters={filters} page={page} setPage={setPage} busy={busy}
      change={next=>{setFilters(value=>({...value,...next}));setPage(0);}}
      create={async name=>await save({action:'create',title:name})?'':lastProblem.current||'Try again.'} onImported={refresh}/>
     :current&&facts?<ReportDetail detail={current} listing={facts} company={company} role={role??''} busy={busy} save={save} rename={async name=>await save({action:'title',title:name})?'':lastProblem.current||'Try again.'} scope={reportDraftScope} openExpense={openExpense} feedback={feedback}
      exported={text=>{setMessage(text);void refresh();}} downloadExport={(batch,format)=>void downloadExport(company,batch,format).then(setMessage)}
      comments={{paged:commentsBefore!==null,ready:detail?.context!==reportContext||detail.commentsBefore===commentsBefore,older:()=>setCommentPage({context:reportContext,before:current.olderCommentsBefore}),latest:()=>setCommentPage({context:reportContext,before:null})}}/>
     :problem?<Card><EmptyState icon={FileX} title="This report is not available" action={<Button type="button" variant="outline" onClick={()=>go('/claims')}>Back to expense reports</Button>}/></Card>
-    :<PageSkeleton label="Loading report…"><Shimmer className="mb-2 h-8 w-64 max-w-full rounded-lg"/><Shimmer className="mb-6 h-5 w-48 rounded"/><div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_320px]"><Shimmer className="h-72 rounded-[14px]"/><Shimmer className="h-72 rounded-[14px]"/></div></PageSkeleton>}
+    :<PageLoader label="Loading report…"/>}
   </PageEnter>
   {current&&facts&&<ExpenseDrawer company={company} admin={role==='admin'} open={drawerOpen} close={closeExpense} expense={shownExpense} detail={current} listing={facts} save={saveExpense} busy={busy} upload={upload} receiptAction={(receipt,retry)=>void receiptAction(receipt,retry)}
    storageKey={`claim-line:${company}:${current.report.id}:`} feedback={toast}/>}

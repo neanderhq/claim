@@ -4,6 +4,7 @@ import "@fontsource/inter/600.css";
 import "./globals.css";
 import "./claim.css";
 import "../components/house/motion.css";
+import "../components/house/loader.css";
 import "../components/house/actions-and-data.css";
 import "../components/house/standard.css";
 import type { ReactNode } from "react";

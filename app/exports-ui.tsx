@@ -7,7 +7,7 @@ import { Card } from '../components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
 import { DropdownMenuItem } from '../components/ui/dropdown-menu';
 import { PageHeading } from '../components/house/app-shell';
-import { Shimmer } from '../components/house/motion';
+import { PageLoader } from './page-loader';
 import { ApiError } from './api-client';
 import { downloadExport, ExportReports, readExports, reportCount, type ExportData, type ExportRecord } from './export-files';
 import { NoCompany } from './home';
@@ -45,12 +45,12 @@ function Exports({company,memberId}:{company:string;memberId:string}) {
   const formats=['csv','pdf'] as const,get=(batch:ExportRecord,format:'csv'|'pdf')=>void downloadExport(company,batch,format).then(setMessage);
   const exportButton=waiting>0&&<ExportReports company={company} done={text=>{setMessage(text);void load();}}/>;
   const toast=message&&<Toast id="export-notice" message={message} good={good} close={()=>setMessage('')}/>;
+  if(!data&&!problem)return <PageLoader label="Loading exports…"/>;
   return <><PageHeading title="Exports" description="The files made for your accounts. Exported does not mean paid.">{Boolean(data?.batches.length)&&exportButton}</PageHeading>
     {problem&&<div className="mb-4 flex flex-wrap items-center gap-3"><Notice message={problem} className="flex-1"/><Button type="button" variant="outline" onClick={()=>void load()}>Try again</Button></div>}
-    {(data||!problem)&&<div data-table-frame="" className="overflow-clip">{data&&!data.batches.length?<EmptyState icon={FileDown} title="No exports yet" action={exportButton}>{waiting?`${reportCount(waiting)} approved and ready.`:'Reports show up here after they are approved and exported.'}</EmptyState>
-      :<RecordTable frame={false} label="Exports" busy={!data} head={<><th>Export</th><th className="max-md:hidden">Created by</th><th className="max-md:hidden">Reports</th><th className="text-right!">Total</th><th className="w-12 text-right!"><span className="sr-only">Files</span></th></>}>
-        {!data?[0,1,2].map(row=><tr key={row}><td><Shimmer className="h-9 w-44 rounded"/></td><td className="max-md:hidden"><Shimmer className="h-5 w-24 rounded"/></td><td className="max-md:hidden"><Shimmer className="h-5 w-20 rounded"/></td><td><Shimmer className="ml-auto h-5 w-20 rounded"/></td><td/></tr>)
-          :data.batches.map(batch=><tr key={batch.id} data-record-row="" className="cursor-pointer transition-colors duration-150 hover:bg-secondary" onClick={event=>{if(!(event.target as HTMLElement).closest('button,[role="menu"]'))open(batch.id);}}>
+    {data&&<div data-table-frame="" className="overflow-clip">{!data.batches.length?<EmptyState icon={FileDown} title="No exports yet" action={exportButton}>{waiting?`${reportCount(waiting)} approved and ready.`:'Reports show up here after they are approved and exported.'}</EmptyState>
+      :<RecordTable frame={false} label="Exports" head={<><th>Export</th><th className="max-md:hidden">Created by</th><th className="max-md:hidden">Reports</th><th className="text-right!">Total</th><th className="w-12 text-right!"><span className="sr-only">Files</span></th></>}>
+        {data.batches.map(batch=><tr key={batch.id} data-record-row="" className="cursor-pointer transition-colors duration-150 hover:bg-secondary" onClick={event=>{if(!(event.target as HTMLElement).closest('button,[role="menu"]'))open(batch.id);}}>
             <td><button type="button" className="cursor-pointer text-left font-medium hover:underline" onClick={()=>open(batch.id)}>Export {batch.version}</button><span className="block text-xs text-muted-foreground"><When at={batch.created_at}/></span></td>
             <td className="max-md:hidden"><Person id={batch.created_by_id} name={batch.created_by_name}/></td><td className="max-md:hidden">{reportCount(batch.reports?.length??0)}</td>
             <td className="text-right whitespace-nowrap tabular-nums">{total(batch)}</td>

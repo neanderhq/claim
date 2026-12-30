@@ -9,7 +9,7 @@ import { DropdownMenuItem } from '../components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { GroupAvatar } from '../components/house/group-avatar';
 import { InlineText } from '../components/house/inline-text';
-import { PanelEnter, Shimmer } from '../components/house/motion';
+import { PanelEnter } from '../components/house/motion';
 import { SettingRow, SettingRows } from '../components/house/setting-row';
 import { decimalAmount } from '../lib/expense-money';
 import { accountPages } from './account-ui';
@@ -18,6 +18,7 @@ import { FormDialog, openForm, useOpenForm } from './form-dialog';
 import { keep, recall } from './kept';
 import { CheckField, chosen, Confirm, currencies, EmptyState, formatTime, money, MoneyField, none, Person, RecordTable, roleLabel, RowMenu, SelectField, stateLabel, TextField, Toast, typedMinor, useLast, When } from './parts';
 import { LogoField } from './logo-field';
+import { PageLoader } from './page-loader';
 import { keys } from './preload';
 import { Recovery } from './recovery-ui';
 import { SettingsFrame, settingsLabel, settingsOrder, SettingsPart, settingsSection } from './settings-parts';
@@ -33,10 +34,6 @@ const roles=['admin','finance','manager','employee'].map(value=>({value,label:ro
 // Which record a form in the address is about, such as "edit-<id>".
 const subject=(form:string|null,kind:string)=>form?.startsWith(kind+'-')?form.slice(kind.length+1):null;
 
-function Loading({title}:{title:string}) {
-  return <SettingsPart title={title}><span role="status" className="sr-only">Loading settings…</span><div data-panel="" aria-busy="true"><ul data-panel-list="">{[0,1,2].map(row=><li key={row}><Shimmer className="h-5 w-48 rounded"/></li>)}</ul></div></SettingsPart>;
-}
-
 export function SettingsScreen() {
   const {selected,membership,load:loadWorkspace,setTrail}=useWorkspace(),params=useSearchParams();
   const [settings,setSettings]=useState<Settings|null>(null),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
@@ -47,15 +44,18 @@ export function SettingsScreen() {
   const ready=known??null,admin=(ready?.role??membership?.role)==='admin';
   const section=settingsSection(asked||hash,Boolean(membership),admin),label=settingsLabel(section);
   useEffect(()=>{setTrail(label);},[label,setTrail]);
+  // The first page waits as a whole. After that the menu stays.
+  const [framed,setFramed]=useState(false);
+  if(!framed&&(ready||notice||accountPages[section]))setFramed(true);
   // A message belongs to the section it came from.
   const [shown,setShown]=useState(section);
   if(shown!==section){setShown(section);setNotice('');}
   useEffect(()=>{
-    if(selected&&sessionStorage.getItem('claim-focus-company-settings')===selected){
+    if(framed&&selected&&sessionStorage.getItem('claim-focus-company-settings')===selected){
       sessionStorage.removeItem('claim-focus-company-settings');
       heading.current?.focus();
     }
-  },[selected]);
+  },[selected,framed]);
   const memberId=membership?.id;
   const refresh=useCallback(async()=>{
     const current=++sequence.current;
@@ -91,10 +91,11 @@ export function SettingsScreen() {
   const act=async(body:Record<string,unknown>)=>{const problem=await send(body);if(problem)setNotice(problem);};
   const Own=accountPages[section],team=section==='teams'&&ready?ready.teams?.find(item=>item.id===params.get('team'))??null:null;
   const toast=notice&&<Toast id="settings-notice" message={notice} good={good} close={()=>setNotice('')}/>;
+  if(!framed)return <PageLoader label="Loading settings…"/>;
   return <SettingsFrame current={section} member={Boolean(membership)} admin={admin} headingRef={heading}>
     {!team&&toast}
     <PanelEnter order={settingsOrder(section)}>
-      {Own?<Own/>:!ready?(notice&&!busy?<Button type="button" variant="outline" onClick={()=>{setNotice('');void refresh();}}>Try again</Button>:<Loading title={label}/>)
+      {Own?<Own/>:!ready?(notice&&!busy?<Button type="button" variant="outline" onClick={()=>{setNotice('');void refresh();}}>Try again</Button>:<PageLoader inside label="Loading settings…"/>)
         :section==='general'?<General key={ready.company.id} settings={ready} admin={admin} send={send} reload={async()=>{await Promise.all([refresh(),loadWorkspace(undefined,true)]);}}/>
         :section==='people'?<People settings={ready} send={send} act={act} busy={busy}/>
         :section==='teams'?<Teams settings={ready} open={team} send={send} act={act} busy={busy} notice={toast}/>
