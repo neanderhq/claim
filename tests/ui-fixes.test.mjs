@@ -68,3 +68,11 @@ test('the expense drawer keeps its frame and its buttons free', () => {
   assert.match(fileField, /data-file-field="" className=\{cn\('relative /);
   assert.match(drawer, /\{feedback\}\s*<footer/);
 });
+
+test('a press beside a drawer closes it, but never over unsaved text, a running save or an open menu', async () => {
+  const [windows, shell, settings] = await Promise.all(['components/ui/dialog.tsx', 'components/house/app-shell.tsx', 'app/settings-ui.tsx'].map(read));
+  assert.match(drawer, /onOpenChange=\{next=>\{if\(!next\)leave\(\);\}\}><DialogContent drawer>/);
+  assert.match(drawer, /function leave\(\) \{\s*if\(working\)return;[\s\S]{0,420}setAsking\(true\);\s*else close\(\);/);
+  for (const source of [windows, shell]) assert.match(source, /onPointerDownOutside=\{event => \{ if \(popup\.current\) event\.preventDefault\(\) \}\}/);
+  assert.match(settings, /if\(!next&&!busy\)window\.history\.replaceState\(null,'',teamAddress\(\)\)/);
+});

@@ -5,7 +5,7 @@ import { Badge, type Tone } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '../components/ui/dialog';
 import { decimalAmount } from '../lib/expense-money';
-import { readLineDraft, saveThenClear, writeLineDraft } from '../lib/line-draft-storage';
+import { clearLineDraft, readLineDraft, saveThenClear, writeLineDraft } from '../lib/line-draft-storage';
 import type { Detail, Line, Listing, Named, Receipt, Save } from './claims-api';
 import { DateField } from './date-field';
 import { FileField, fileSize, type Sending } from './file-field';
@@ -18,11 +18,23 @@ import { cn } from '../lib/utils';
 const formId='expense-form';
 const named=(items:Named[])=>items.map(item=>({value:item.id,label:item.name}));
 type Upload=(file:File,locale:string,progress:(percent:number)=>void,signal:AbortSignal)=>Promise<string>;
+const savedValues=(line:Line|undefined,report:Report):Record<string,unknown>=>({merchant:line?.merchant,expenseDate:line?.expense_date?.slice(0,10),amount:line?.original_amount??(line?.original_minor?decimalAmount(line.original_minor,line.original_currency):''),currency:line?.original_currency||report.currency,rate:line?.rate,rateDate:line?.rate_date?.slice(0,10),purpose:line?.purpose,categoryId:line?.category_id,costCenterId:line?.cost_center_id,notes:line?.notes,billable:line?.billable,rateConfirmed:'false'});
+function read(element:HTMLFormElement) {
+  const values:Record<string,unknown>={...Object.fromEntries(new FormData(element))};
+  values.categoryId=chosen(values.categoryId);values.costCenterId=chosen(values.costCenterId);
+  values.billable=(element.elements.namedItem('billable') as HTMLInputElement).checked;
+  return values;
+}
+/** Whether the form holds something that is not saved. The same amount written another way is no change. */
+function differs(element:HTMLFormElement,saved:Record<string,unknown>) {
+  const plain=(value:unknown)=>{const text=String(value||'').trim();return /^\d+(\.\d*)?$/.test(text)?String(Number(text)):text;};
+  return Object.entries(read(element)).some(([name,value])=>name!=='rateConfirmed'&&plain(value)!==plain(saved[name]));
+}
 function LineForm({line,report,admin,categories,centers,save,storageKey}:{line?:Line;report:Report;admin:boolean;categories:Named[];centers:Named[];save:(body:Record<string,unknown>)=>Promise<boolean>;storageKey:string}) {
   const savedCurrency=line?.original_currency,savedRate=line?.rate;
   // What was typed before, in this tab, comes back into the form.
   const [start]=useState(()=>{
-    const saved:Record<string,unknown>={merchant:line?.merchant,expenseDate:line?.expense_date?.slice(0,10),amount:line?.original_amount??(line?.original_minor?decimalAmount(line.original_minor,line.original_currency):''),currency:line?.original_currency||report.currency,rate:line?.rate,rateDate:line?.rate_date?.slice(0,10),purpose:line?.purpose,categoryId:line?.category_id,costCenterId:line?.cost_center_id,notes:line?.notes,billable:line?.billable,rateConfirmed:'false'};
+    const saved=savedValues(line,report);
     try {
       const values=readLineDraft(sessionStorage,storageKey);
       if(values){
@@ -33,12 +45,6 @@ function LineForm({line,report,admin,categories,centers,save,storageKey}:{line?:
     return saved;
   });
   const first=(name:string)=>String(start[name]??'');
-  function read(element:HTMLFormElement) {
-    const values:Record<string,unknown>={...Object.fromEntries(new FormData(element))};
-    values.categoryId=chosen(values.categoryId);values.costCenterId=chosen(values.costCenterId);
-    values.billable=(element.elements.namedItem('billable') as HTMLInputElement).checked;
-    return values;
-  }
   // Only a foreign currency has a rate. The rate of another currency would give a wrong company amount, so each currency starts with its own.
   const [currency,setCurrency]=useState(first('currency')),foreign=currency!==report.currency,rateOf=(name:string)=>currency===start.currency?first(name):'';
   function change(event:FormEvent<HTMLFormElement>) {
@@ -135,7 +141,7 @@ function UploadForm({busy,upload}:{busy:boolean;upload:Upload}) {
 const roomy='(min-width: 980px)';
 const onRoom=(change:()=>void)=>{const media=matchMedia(roomy);media.addEventListener('change',change);return()=>media.removeEventListener('change',change);};
 
-export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,save,busy,upload,receiptAction,storageKey,feedback}:{
+export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,save:store,busy,upload:send,receiptAction,storageKey,feedback}:{
   company:string;admin:boolean;open:boolean;close:()=>void;expense:string|null;detail:Detail;listing:Listing;save:Save;busy:boolean;
   upload:(file:File,locale:string,lineId:string,progress:(percent:number)=>void,signal:AbortSignal)=>Promise<string>;receiptAction:(receipt:Receipt,retry?:boolean)=>void;storageKey:string;feedback:ReactNode;
 }) {
@@ -147,6 +153,17 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
   if(before!==expense){setBefore(expense);setAdded(before==='new'?expense:null);}
   const [shown,setShown]=useState(open);
   if(shown!==open){setShown(open);if(open)setAdded(null);}
+  // While something is on its way to the server the window stays. Unsaved text is given up only after asking.
+  const body=useRef<HTMLDivElement>(null),[working,setWorking]=useState(0),[asking,setAsking]=useState(false),draftKey=storageKey+(line?.id??'new');
+  async function during<T>(work:Promise<T>) {setWorking(count=>count+1);try{return await work;}finally{setWorking(count=>count-1);}}
+  const save:Save=(values,onSaved)=>during(store(values,onSaved)),upload:typeof send=(...file)=>during(send(...file));
+  function leave() {
+    if(working)return;
+    const form=document.getElementById(formId) as HTMLFormElement|null,reasons=[...body.current?.querySelectorAll<HTMLInputElement>('input[name=reason]')??[]];
+    if((form&&differs(form,savedValues(line,report)))||reasons.some(input=>input.value.trim()))setAsking(true);
+    else close();
+  }
+  function discard() {try{clearLineDraft(sessionStorage,draftKey);}catch{/* Without browser storage nothing was kept. */}close();}
   const fresh=Boolean(canEdit&&line&&added===line.id);
   const title=line?`Expense ${index+1} · ${line.merchant||'Incomplete merchant'}`:adding?'Add an expense':'Expense';
   // With room for it, the receipt is beside the expense. Otherwise it opens in its own place in the list.
@@ -169,14 +186,14 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
   }
   const beside=wide?receipts.find(item=>item.id===viewed)??receipts[0]:undefined;
   const name=(items:Named[],id?:string|null)=>items.find(item=>item.id===id)?.name??'—';
-  return <Dialog open={open} onOpenChange={next=>{if(!next)close();}}><DialogContent drawer >
+  return <Dialog open={open} onOpenChange={next=>{if(!next)leave();}}><DialogContent drawer>
     <header className="flex-none px-6 pt-4 pb-2 pr-14"><DialogTitle>{title}</DialogTitle>
       <DialogDescription>{!line?`Saved to ${report.title}. You can add a receipt next.`:line.company_minor===null?'Incomplete: add the amount or the exchange rate.':`${money(line.company_minor,line.company_currency)}${line.rate&&line.original_currency!==line.company_currency?` · rate ${line.rate} from ${formatDay(line.rate_date)}`:''}`}</DialogDescription></header>
     <div className={beside?'grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,520px)] border-t border-(--edge)':'flex min-h-0 flex-1 flex-col'}>
     {beside&&<ReceiptView key={beside.id} receipt={beside} company={company} className="border-r border-(--edge) p-4"/>}
-    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+    <div ref={body} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
       {fresh&&<p role="status" data-content-enter="" className="mx-6 mt-3 mb-1 flex items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm"><CircleCheck aria-hidden="true" data-widget-icon="complete" className="size-4 shrink-0"/>{receipts.length?'Expense and receipt added.':'Expense added. Add a receipt or close.'}</p>}
-      {canEdit?<div className="px-6 pt-3 pb-5" onChange={()=>setAdded(null)}><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={storageKey+(line?.id??'new')}/></div>
+      {canEdit?<div className="px-6 pt-3 pb-5" onChange={()=>setAdded(null)}><LineForm key={(line?.id??'new')+report.version} line={line} report={report} admin={admin} categories={listing.categories} centers={listing.costCenters} save={save} storageKey={draftKey}/></div>
         :line&&<dl className="grid grid-cols-[9rem_minmax(0,1fr)] gap-x-4 gap-y-3 px-6 pt-3 pb-5 text-sm">{[
           ['Expense date',formatDay(line.expense_date)],['Original amount',line.original_amount?`${line.original_currency} ${grouped(line.original_amount)}`:'—'],['Business purpose',line.purpose||'—'],
           ['Category',name(listing.categories,line.category_id)],['Cost center',name(listing.costCenters,line.cost_center_id)],['Billable',line.billable?'Yes':'No'],['Notes',line.notes||'—'],
@@ -192,6 +209,7 @@ export function ExpenseDrawer({company,admin,open,close,expense,detail,listing,s
         {canEdit&&<UploadForm key={receipts.length} busy={busy} upload={(file,locale,progress,signal)=>upload(file,locale,line.id,progress,signal)}/>}</div></Section>}
     </div>
     </div>
+    <Confirm open={asking} onOpenChange={setAsking} cancel="Keep editing" title="Discard what you typed?" description="It has not been saved." action="Discard" onConfirm={discard}/>
     {feedback}
     <footer className="flex flex-none flex-wrap items-center gap-2 border-t border-(--edge) px-6 py-4">
       {canEdit&&line&&<Confirm trigger={<Button type="button" variant="ghost" className="-ml-3 text-destructive" disabled={busy}>Remove expense</Button>} title="Remove this expense?" description="It leaves the report together with its receipts." action="Remove expense" onConfirm={()=>void save({action:'remove_line',lineId:line.id},close)}/>}

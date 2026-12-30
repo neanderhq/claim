@@ -198,7 +198,7 @@ function Teams({settings,open,send,act,busy,notice}:Part&{open:Named|null;notice
           <DropdownMenuItem disabled={busy} onSelect={()=>void act({action:'team',id:row.id,name:row.name,active:!row.active})}>{row.active?'Deactivate':'Restore'}</DropdownMenuItem></RowMenu></td></tr>;})}</RecordTable>
       :<div data-panel=""><EmptyState icon={UsersRound} title="No teams yet" action={add}>{described}</EmptyState></div>}
     <NameForms action="team" one="team" description={described} items={teams} send={send}/>
-    <Dialog open={open!==null} onOpenChange={next=>{if(!next)window.history.replaceState(null,'',teamAddress());}}><DialogContent drawer>{team&&<>
+    <Dialog open={open!==null} onOpenChange={next=>{if(!next&&!busy)window.history.replaceState(null,'',teamAddress());}}><DialogContent drawer>{team&&<>
       <header className="flex flex-none items-center gap-3 px-6 pt-4 pb-4 pr-14"><GroupAvatar id={team.id} name={team.name} icon={UsersRound}/><div className="min-w-0"><DialogTitle>{team.name}</DialogTitle><DialogDescription>{described}</DialogDescription></div></header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t border-(--edge)">
         {list.length?<ul data-panel-list="" aria-label={`People in ${team.name}`}>{list.map(row=>{const name=row.person?.name??'Former member';return <li key={row.member_id}>

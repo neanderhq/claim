@@ -29,12 +29,15 @@ function useOpenerFocus() {
 /** A window in the middle, or with `drawer` the shared panel at the right. motion.css moves both. */
 function DialogContent({ className, children, drawer = false, ...props }: React.ComponentProps<typeof DialogPrimitive.Content> & { drawer?: boolean }) {
   const focus = useOpenerFocus()
+  // A press beside a list, menu or calendar that is open in the window closes only that.
+  const popup = React.useRef(false)
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay data-slot="dialog-overlay" data-motion="overlay" className="fixed inset-0 z-50 bg-black/50" />
+      <DialogPrimitive.Overlay data-slot="dialog-overlay" data-motion="overlay" className="fixed inset-0 z-50 bg-black/50"
+        onPointerDownCapture={() => { popup.current = Boolean(document.querySelector('[data-motion="popup"][data-state="open"]')) }} />
       <DialogPrimitive.Content data-slot="dialog-content" data-drawer={drawer ? "" : undefined} data-motion={drawer ? "drawer" : "dialog"}
         className={cn("fixed z-50 border bg-card text-card-foreground shadow-lg outline-none",
-          !drawer && "inset-0 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-full max-w-[min(32rem,calc(100%-2rem))] gap-5 overflow-y-auto p-6", className)} {...focus} {...props}>
+          !drawer && "inset-0 m-auto grid h-fit max-h-[calc(100dvh-2rem)] w-full max-w-[min(32rem,calc(100%-2rem))] gap-5 overflow-y-auto p-6", className)} onPointerDownOutside={event => { if (popup.current) event.preventDefault() }} {...focus} {...props}>
         {children}
         <DialogPrimitive.Close data-slot="dialog-close" aria-label="Close"
           className="absolute top-4 right-4 grid size-8 cursor-pointer place-items-center rounded-lg text-muted-foreground transition-colors before:absolute before:-inset-1.5 hover:bg-secondary hover:text-foreground">

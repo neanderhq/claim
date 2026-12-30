@@ -3,7 +3,7 @@
 // The house shell: one sidebar, header, collapse and phone menu for every template.
 // Copy unchanged. The app passes its own names, icons, links and sign-out, never its own layout.
 // Styles live in standard.css and the gliding highlight in motion.tsx.
-import { useEffect, useState, useSyncExternalStore, type ComponentType, type ElementType, type MouseEvent, type ReactElement, type ReactNode } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ElementType, type MouseEvent, type ReactElement, type ReactNode } from "react"
 import { Avatar, Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import { ChevronsUpDown, CircleUserRound, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings, Sun, X } from "lucide-react"
 import { avatarInitials, avatarStyle } from "./initials-avatar"
@@ -204,6 +204,8 @@ export function AppShell(props: ShellProps) {
   // Only a click on the toggle moves the panel. Loading and resizing put it in place at once.
   const [ready, setReady] = useState(false)
   const [open, setOpen] = useState(false)
+  // A press beside an open menu of the drawer closes only that menu.
+  const popup = useRef(false)
   useEffect(() => {
     const desktop = matchMedia("(min-width: 901px)")
     const leave = () => { setReady(false); if (desktop.matches) setOpen(false) }
@@ -220,8 +222,9 @@ export function AppShell(props: ShellProps) {
             <Dialog.Root open={open} onOpenChange={setOpen}>
               <Dialog.Trigger asChild><button type="button" data-side-icon="" data-ui="menu-button" aria-label="Open menu"><Menu aria-hidden="true" /></button></Dialog.Trigger>
               <Dialog.Portal>
-                <Dialog.Overlay data-side-overlay="" />
+                <Dialog.Overlay data-side-overlay="" onPointerDownCapture={() => { popup.current = Boolean(document.querySelector('[data-motion="popup"][data-state="open"]')) }} />
                 <Dialog.Content data-side-drawer="" data-ui="drawer" aria-describedby={undefined}
+                  onPointerDownOutside={event => { if (popup.current) event.preventDefault() }}
                   onOpenAutoFocus={event => { event.preventDefault(); (event.currentTarget as HTMLElement).focus() }}>
                   <Dialog.Title className="sr-only">Workspace menu</Dialog.Title>
                   <Sidebar {...props} drawer close={() => setOpen(false)} />
