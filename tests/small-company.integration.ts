@@ -9,10 +9,12 @@ import { POST as upload } from '../app/api/claims/[reportId]/receipts/route';
 import { GET as download } from '../app/api/receipts/[id]/route';
 import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { GET as settingsGET, POST as settingsPOST } from '../app/api/settings/route';
+import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
 import { unseal } from '../server/email';
 
 // Every waiting report must have somebody who can act on it, however small the company is.
 const origin='http://127.0.0.1:3000';
+process.env.BACKUP_SIGNING_KEY??='test-only-backup-signing-key-32-bytes-minimum';
 type Person={id:string;email:string;cookie:string;role:string};
 type Team={company:string;people:Record<string,Person>};
 let count=0;
@@ -219,4 +221,96 @@ test('only a draft that was never sent can be deleted, with everything in it',as
   await view(team,'admin',sent,404);
   assert.equal((await view(team,'employee',sent)).canDelete,false);
   await act(team,'employee',sent,{action:'delete'},409);
+});
+
+type Shot={id:string;filename:string;evidence:boolean};
+const picture=(background:string)=>sharp({create:{width:12,height:16,channels:3,background}}).png().toBuffer();
+async function attach(team:Team,who:string,id:string,bytes:Buffer,filename:string,status=201,at=0) {
+  const {report,lines}=await view(team,who,id);
+  return read(await upload(new Request(`${origin}/api/claims/${id}/receipts?lineId=${lines[at].id}`,{method:'POST',headers:{Origin:origin,cookie:team.people[who].cookie,'x-claim-company':team.company,'x-claim-version':String(report.version),'x-claim-filename':encodeURIComponent(filename),'Content-Type':'image/png'},body:new Uint8Array(bytes)}),{params:Promise.resolve({reportId:id})}),status);
+}
+const flags=async(team:Team,who:string,id:string)=>(await view(team,who,id)).exceptions.map((item:{type:string})=>item.type).sort();
+const stored=async(id:string)=>(await query('SELECT line_id FROM receipts WHERE id=$1',[id])).rows[0];
+
+test('the owner deletes a receipt by mistake while the report can be changed, and every check follows',async()=>{
+  const team=await start('admin','manager','finance','employee','employee2'),bytes=await picture('teal');
+  const id=await draft(team,'employee','20.00'),other=await draft(team,'employee2','30.00');
+  const first=await attach(team,'employee',id,bytes,'first.png');
+  assert.deepEqual(await flags(team,'employee',id),[]);
+  // Twice on one expense: it says so, and deleting one is enough.
+  const twice=await attach(team,'employee',id,bytes,'twice.png');
+  const [here]=(await view(team,'employee',id)).exceptions;
+  assert.deepEqual([here.type,here.here,here.message],['identical_receipt',true,'The same file is on this expense more than once.']);
+  await query("UPDATE receipt_jobs SET status='running',attempts=1,lease_token=$2 WHERE receipt_id=$1",[twice.id,randomUUID()]);
+  const remove={action:'remove_receipt',receiptId:twice.id};
+  for(const who of ['admin','manager','finance','employee2'])assert.equal((await POST(request(team,who,'/api/claims',{...remove,reportId:id,version:1}))).status,404);
+  assert.ok(await stored(twice.id));
+  // A double click and a second window that is behind: each gets a plain answer, and it happens once.
+  const {report:{version}}=await view(team,'employee',id);
+  const answers=await Promise.all([version,version,1].map(async value=>(await POST(request(team,'employee','/api/claims',{...remove,reportId:id,version:value}))).status));
+  assert.deepEqual(answers,[200,200,200]);
+  assert.equal(await stored(twice.id),undefined);
+  assert.equal((await query('SELECT id FROM receipt_jobs WHERE receipt_id=$1',[twice.id])).rowCount,0);
+  const after=await view(team,'employee',id);
+  assert.equal(after.report.version,version+1);
+  assert.deepEqual(after.exceptions,[]);
+  assert.deepEqual(after.receipts.map((item:Shot)=>item.id),[first.id]);
+  assert.deepEqual(after.removedReceipts.map((item:Shot)=>item.filename),['twice.png']);
+  await act(team,'employee',id,{...remove,receiptId:randomUUID()},404);
+  // The same file on two reports: both are marked until one lets go, and a request for a reason ends.
+  await attach(team,'employee2',other,bytes,'colleague.png');
+  assert.deepEqual([await flags(team,'employee',id),await flags(team,'employee2',other)],[['identical_receipt'],['identical_receipt']]);
+  const [elsewhere]=(await view(team,'employee2',other)).exceptions;
+  assert.deepEqual([elsewhere.here,elsewhere.message],[false,'This receipt was already added to another expense in your company.']);
+  await act(team,'employee2',other,{action:'ask_reason'});
+  assert.equal((await view(team,'employee2',other)).reasonAsked,true);
+  await act(team,'employee2',other,{...remove,receiptId:first.id},404);
+  await act(team,'employee',id,{...remove,receiptId:first.id});
+  assert.deepEqual([await flags(team,'employee',id),await flags(team,'employee2',other)],[['missing_receipt'],[]]);
+  assert.equal((await view(team,'employee2',other)).reasonAsked,false);
+  // The same file may be added again.
+  await act(team,'employee2',other,{...remove,receiptId:(await view(team,'employee2',other)).receipts[0].id});
+  await attach(team,'employee',id,bytes,'again.png');
+  assert.deepEqual(await flags(team,'employee',id),[]);
+});
+
+test('a receipt cannot be deleted after sending, and a sent file stays as evidence',async()=>{
+  const team=await start('admin','manager','finance','employee'),id=await draft(team,'employee','20.00'),bytes=await picture('olive');
+  const sent=await attach(team,'employee',id,bytes,'sent.png'),remove={action:'remove_receipt',receiptId:sent.id};
+  await act(team,'employee',id,{action:'submit'});
+  await act(team,'employee',id,remove,403);
+  const [reviewer]=(await view(team,'admin',id)).approvals,manager=Object.entries(team.people).find(([,person])=>person.id===reviewer.approver_id)![0];
+  await act(team,manager,id,{action:'start_review'});
+  for(const who of ['employee',manager,'admin','finance'])await act(team,who,id,remove,403);
+  await act(team,manager,id,{action:'decide',stage:'manager',decision:'changes_requested',reason:'Wrong picture'});
+  await act(team,'employee',id,remove,403);
+  await act(team,'employee',id,{action:'revise'});
+  await act(team,manager,id,remove,403);
+  const frozen=async()=>(await query<{snapshot:{receipts:Shot[]};sha256:string}>('SELECT snapshot,sha256 FROM report_revisions WHERE report_id=$1 ORDER BY revision',[id])).rows,before=await frozen();
+  assert.equal((await view(team,'employee',id)).receipts[0].evidence,true);
+  await act(team,'employee',id,remove);
+  const open=await view(team,'employee',id);
+  assert.deepEqual([open.receipts,open.lines.length,open.totalMinor,open.exceptions.map((item:{type:string})=>item.type)],[[],1,'2000',['missing_receipt']]);
+  assert.ok(await stored(sent.id));
+  assert.deepEqual(await frozen(),before);
+  assert.equal((await download(request(team,'employee','/api/receipts/'+sent.id),{params:Promise.resolve({id:sent.id})})).status,404);
+  // Out of the duplicate check as well; and what the cleanup of the administrator may take stays the same.
+  const right=await attach(team,'employee',id,bytes,'right.png');
+  assert.deepEqual(await flags(team,'employee',id),[]);
+  await read(await settingsPOST(request(team,'admin','/api/settings',{action:'reclaimDraftReceipts',confirm:true})));
+  assert.ok(await stored(sent.id));
+  // A value was taken from this one, so its source stays; the value stays too.
+  const {lines:[line]}=await view(team,'employee',id);
+  await query("INSERT INTO expense_line_edits(id,company_id,line_id,actor_id,values,source,receipt_id,field,confidence,state) SELECT $1,company_id,id,entered_by,'{}','ocr',$2,'amount',95,'ok' FROM expense_lines WHERE id=$3",[randomUUID(),right.id,line.id]);
+  await act(team,'employee',id,{...remove,receiptId:right.id});
+  assert.equal((await stored(right.id)).line_id,(await stored(sent.id)).line_id);
+  assert.equal((await view(team,'employee',id)).totalMinor,'2000');
+  // A backup of all this can be restored.
+  const backup=await backupGET(request(team,'admin','/api/recovery'));
+  assert.equal(backup.status,200);
+  const restored=await read(await restorePOST(new Request(origin+'/api/recovery',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',cookie:team.people.admin.cookie,'x-claim-company':team.company},body:await backup.text()})));
+  assert.equal((await query('SELECT id FROM receipts WHERE company_id=$1',[restored.companyId])).rowCount,2);
+  await attach(team,'employee',id,await picture('navy'),'new.png');
+  await act(team,'employee',id,{action:'submit'});
+  assert.deepEqual((await frozen())[1].snapshot.receipts.map(item=>item.filename),['new.png']);
 });

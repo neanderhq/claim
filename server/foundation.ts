@@ -7,6 +7,7 @@ import { appOrigin } from './config';
 import { settleReasonRequests } from './claims';
 import { queueEmail } from './email';
 import { assertWritable } from './company-writable';
+import { receiptIsEvidence } from './receipt-evidence';
 import { publisherEmail } from './publisher';
 import { assertInvitationCapacity } from './invitation-budget';
 import { transaction } from './transaction';
@@ -18,14 +19,7 @@ function threshold(value: unknown) { if (typeof value !== 'string' || !/^\d{1,15
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 async function audit(client: PoolClient, member: Actor, action: string, target: string) { await client.query('INSERT INTO foundation_audit (id,company_id,actor_id,action,target) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), member.company_id, member.user_id, action, target]); }
 
-const unusedReceipt = `NOT EXISTS (
-  SELECT 1 FROM report_revisions frozen
-  WHERE frozen.company_id=r.company_id AND frozen.report_id=report.id
-    AND frozen.snapshot @> jsonb_build_object('receipts',jsonb_build_array(jsonb_build_object('id',r.id::text)))
-) AND NOT EXISTS (
-  SELECT 1 FROM expense_line_edits edit
-  WHERE edit.company_id=r.company_id AND edit.line_id=r.line_id AND edit.receipt_id=r.id
-) AND (l.removed_at IS NOT NULL OR NOT EXISTS (
+const unusedReceipt = `NOT ${receiptIsEvidence} AND (l.removed_at IS NOT NULL OR NOT EXISTS (
   SELECT 1 FROM receipts matching
   JOIN expense_lines other ON other.company_id=matching.company_id AND other.id=matching.line_id
   WHERE matching.company_id=r.company_id AND matching.id<>r.id AND matching.sha256=r.sha256

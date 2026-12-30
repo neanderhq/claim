@@ -19,7 +19,7 @@ import { keys, listQuery, readList, readReport, startFilters, warmPage, type Fil
 import { ReportsList } from './reports-list';
 import { useWorkspace } from './workspace';
 
-const goodNews=(text:string)=>text==='Saved.'||/^(Receipt saved|Draft deleted|Your reason is saved)\./.test(text)||/exports? created\.$/i.test(text);
+const goodNews=(text:string)=>text==='Saved.'||/^(Receipt saved|Receipt deleted|Draft deleted|Your reason is saved)\./.test(text)||/exports? created\.$/i.test(text);
 
 export function ClaimsScreen() {
   const {selected}=useWorkspace();
@@ -177,7 +177,7 @@ function Reports(){
     go(`/claims?id=${encodeURIComponent(result.id)}`);
    }else{
     // The window of a new expense says so itself, and stays open for its receipt.
-    if(body.action!=='line'||body.lineId)setMessage('Saved.');
+    if(body.action!=='line'||body.lineId)setMessage(body.action==='remove_receipt'?'Receipt deleted.':'Saved.');
     if(body.action==='comment'&&commentsBefore!==null)setCommentPage({context:reportContext,before:null});
     else await refresh();
    }
@@ -229,7 +229,7 @@ function Reports(){
   setBusy(true);
   try{
    await sendFile(`/api/claims/${current.report.id}/receipts?lineId=${lineId}`,file,{'x-claim-company':company,'x-claim-version':String(current.report.version),'x-claim-filename':encodeURIComponent(file.name),'x-claim-locale':locale,'Content-Type':file.type},progress,signal);
-   setMessage('Receipt saved. Its text is being read; you can fill in the fields now.');
+   setMessage('Receipt saved. You can fill in the fields now.');
    await refresh();
    return '';
   }catch(e){

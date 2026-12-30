@@ -1,6 +1,7 @@
 import { randomUUID, createHash, type Hash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { actor, expenseNotes, HttpError, jsonBody, optionalText, text, uuid, sameOrigin, limit, type Actor } from './http';
+import { receiptIsEvidence } from './receipt-evidence';
 import { transaction } from './transaction';
 import { appOrigin, receiptCapacityMultiplier } from './config';
 import { amountMinor, convertExpense, decimalAmount, exponent, rateScaled, calendarDate, normalizeMerchant, stableJson } from '../lib/expense-money';
@@ -62,7 +63,7 @@ function money(body:Row,company:string) {
     return {currency,originalExponent,companyExponent,minor:minor?.toString()??null,originalAmount:minor===null?null:decimalAmount(minor,currency),rate,scaled:scaled?.toString()??null,rateDate,companyMinor:companyMinor?.toString()??null};
   }catch(e){if(e instanceof HttpError)throw e;throw new HttpError(400,(e as Error).message);}
 }
-export type Exception={lineId:string;type:string;severity:'block'|'warning';message:string;evidence:string;overridable:boolean;decision?:Row};
+export type Exception={lineId:string;type:string;severity:'block'|'warning';message:string;evidence:string;overridable:boolean;here?:boolean;decision?:Row};
 async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:Row[],signal?:AbortSignal,decidedOnly=false) {
   const read = <T extends Row>(sql:string,params:unknown[]=[])=>{
     signal?.throwIfAborted();
@@ -118,6 +119,10 @@ async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:R
     FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.id<>own.id
     JOIN expense_lines line ON line.company_id=other.company_id AND line.id=other.line_id AND line.removed_at IS NULL
     WHERE own.company_id=$1 AND own.line_id=ANY($2::uuid[]) ORDER BY own.line_id,other.id`,[a.company_id,lineIds]);
+  const elsewhere=new Set(identicalReceipts.size?(await read<{line_id:string}>(`SELECT DISTINCT own.line_id
+    FROM receipts own JOIN receipts other ON other.company_id=own.company_id AND other.sha256=own.sha256 AND other.line_id<>own.line_id
+    JOIN expense_lines line ON line.company_id=other.company_id AND line.id=other.line_id AND line.removed_at IS NULL
+    WHERE own.company_id=$1 AND own.line_id=ANY($2::uuid[])`,[a.company_id,[...identicalReceipts.keys()]])).rows.map(row=>row.line_id):[]);
   const result:Exception[]=[];
   for(const line of reviewedLines){
     const lineId=String(line.id);
@@ -139,7 +144,11 @@ async function exceptions(c:PoolClient,a:Actor,report:Row,lines:Row[],receipts:R
       }
     }
     const matches=identicalReceipts.get(lineId);
-    if(matches)add('identical_receipt','Identical receipt bytes already exist in this company. Manager or finance review with a reason is required.','block',true,matches);
+    if(matches){
+      const here=!elsewhere.has(lineId);
+      add('identical_receipt',here?'The same file is on this expense more than once.':'This receipt was already added to another expense in your company.','block',true,matches);
+      result.at(-1)!.here=here;
+    }
   }
   return {exceptions:result,history:decisions};
 }
@@ -149,10 +158,10 @@ async function activeExpenseLines(c:PoolClient,companyId:string,reportId:string,
 }
 async function reportReview(c:PoolClient,a:Actor,report:Row,includeReceiptJobs=false){
   const lines=await activeExpenseLines(c,a.company_id,String(report.id));
-  const jobColumns=includeReceiptJobs?',j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale':'';
+  const jobColumns=includeReceiptJobs?`,j.id AS job_id,j.status,j.attempts,j.result,j.last_error,j.locale,${receiptIsEvidence} AS evidence`:'';
   const jobJoin=includeReceiptJobs?'LEFT JOIN receipt_jobs j ON j.company_id=r.company_id AND j.receipt_id=r.id':'';
   const receipts=(await c.query(`SELECT r.id,r.line_id,r.filename,r.mime,r.size,r.sha256${jobColumns}
-    FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id ${jobJoin}
+    FROM receipts r JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id JOIN expense_reports report ON report.company_id=l.company_id AND report.id=l.report_id ${jobJoin}
     WHERE r.company_id=$1 AND l.report_id=$2 AND l.removed_at IS NULL ORDER BY r.created_at`,[a.company_id,report.id])).rows;
   const review=await exceptions(c,a,report,lines,receipts);
   return {lines,receipts,...review};
@@ -180,6 +189,7 @@ async function commentPage(c:PoolClient,a:Actor,report:Row,before:string|null){
 async function details(c:PoolClient,a:Actor,report:Row,before:string|null){
   const {lines,receipts,...review}=await reportReview(c,a,report,true);
   const approvals=(await c.query('SELECT ap.*,m.user_id,m.active,u.name AS approver_name FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id JOIN auth_user u ON u.id=m.user_id WHERE ap.company_id=$1 AND ap.report_id=$2 AND ap.revision=$3 AND ap.decision NOT IN (\'reassigned\',\'revoked\') ORDER BY ap.created_at,ap.stage DESC',[a.company_id,report.id,report.revision])).rows;
+  const removedReceipts=(await c.query("SELECT id,detail AS filename,created_at FROM report_audit_links WHERE company_id=$1 AND report_id=$2 AND action='receipt_removed' ORDER BY created_at DESC,id LIMIT 50",[a.company_id,report.id])).rows;
   const thread=await commentPage(c,a,report,before);
   const can=await reviewRights(c,a,report),reviewing=['admin','manager','finance'].includes(a.role),isOwner=report.owner_id===a.id;
   const pending=approvals.find(x=>x.decision==='pending'),waiting=['submitted','manager_review','finance_review'].includes(String(report.state))&&Boolean(pending);
@@ -193,7 +203,7 @@ async function details(c:PoolClient,a:Actor,report:Row,before:string|null){
   )).rows : [];
   const owner=(await c.query('SELECT u.name FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2',[a.company_id,report.owner_id])).rows[0];
   const reasonsNeeded=review.exceptions.some(item=>item.severity==='block'&&item.overridable&&!item.decision);
-  return {report:{...report,owner_name:owner?.name??''},lines,receipts,approvals,...thread,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner,
+  return {report:{...report,owner_name:owner?.name??''},lines,receipts,removedReceipts,approvals,...thread,financeExports,...review,totalMinor:lines.reduce((n,l)=>n+BigInt(l.company_minor??'0'),0n).toString(),totalIncomplete:lines.some(l=>l.company_minor===null),isOwner,
     canEdit:isOwner&&report.state==='draft',canDelete:isOwner&&report.state==='draft'&&report.revision===0,
     canOverride:reviewing&&(!isOwner||can.alone),reasonAsked:can.asked,canAskReason:isOwner&&report.state==='draft'&&reasonsNeeded&&!can.asked&&!can.alone,
     canStartReview:report.state==='submitted'&&can.manager,canDecide:(report.state==='manager_review'&&can.manager)||can.finance,
@@ -263,7 +273,7 @@ export async function mutateReport(request:Request){
       await c.query('INSERT INTO expense_reports(id,company_id,owner_id,title,currency) VALUES($1,$2,$3,$4,$5)',[id,a.company_id,a.id,text(body.title,'Report title',160),company.currency]);
       await audit(c,a,'report.created',id);return Response.json({id},{status:201});
     }
-    const report=await scopedReport(c,a,uuid(body.reportId),['title','line','remove_line','apply_ocr'].includes(String(body.action)));
+    const report=await scopedReport(c,a,uuid(body.reportId),['title','line','remove_line','remove_receipt','apply_ocr'].includes(String(body.action)));
     await c.query('SELECT id FROM expense_reports WHERE company_id=$1 AND id=$2 FOR UPDATE',[a.company_id,report.id]);
     if(body.action==='comment'){
       const comment=text(body.body,'Comment',4000),commentId=randomUUID();
@@ -322,6 +332,8 @@ export async function mutateReport(request:Request){
       else await c.query('UPDATE report_comments SET removed_at=now() WHERE company_id=$1 AND report_id=$2 AND id=$3',[a.company_id,report.id,commentId]);
       await bump(c,report.id);await audit(c,a,`report.comment.${action}`,commentId);return Response.json({saved:true});
     }
+    // Taking away one named receipt is right whatever else changed in the draft, so a second window needs no reload first.
+    if(body.action==='remove_receipt')return removeReceiptLocked(c,a,report,body);
     version(report,body.version);
     if(body.action==='submit')return submitLocked(c,a,report);
     if(body.action==='start_review')return startReviewLocked(c,a,report,body);
@@ -459,6 +471,32 @@ async function tellReasonsGiven(c:PoolClient,a:Actor,report:Row){
  const owner=(await c.query('SELECT u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE m.company_id=$1 AND m.id=$2 AND m.active',[a.company_id,report.owner_id])).rows[0];
  if(owner)await queueEmail({report:{id:String(report.id),recipientId:String(report.owner_id)},to:String(owner.email),subject:'You can send your report · Neander Expense Management',
   text:`${a.name} gave the reason that your report “${report.title}” needed. Sign in to submit it: ${reportLink(report.id)}`},`report-reason-given:${randomUUID()}`,c,a.company_id);
+}
+/** Takes a receipt off an expense. The file goes too, unless it is evidence: then it stays with a removed line, out of every list, check and total. */
+async function removeReceiptLocked(c:PoolClient,a:Actor,report:Row,body:Row){
+ const id=uuid(body.receiptId);
+ const receipt=(await c.query<{line_id:string;filename:string;evidence:boolean}>(`SELECT r.line_id,r.filename,${receiptIsEvidence} AS evidence FROM receipts r
+  JOIN expense_lines l ON l.company_id=r.company_id AND l.id=r.line_id JOIN expense_reports report ON report.company_id=l.company_id AND report.id=l.report_id
+  WHERE r.company_id=$1 AND report.id=$2 AND r.id=$3 AND l.removed_at IS NULL FOR UPDATE OF r`,[a.company_id,report.id,id])).rows[0];
+ if(!receipt){
+  // A second click, or another window, was first.
+  if((await c.query("SELECT 1 FROM foundation_audit WHERE company_id=$1 AND actor_id=$2 AND action='receipt.removed' AND target=$3",[a.company_id,a.user_id,id])).rowCount)return Response.json({saved:true});
+  throw new HttpError(404,'Receipt not found.');
+ }
+ if(receipt.evidence){
+  const place=(await c.query("SELECT id FROM expense_lines WHERE company_id=$1 AND report_id=$2 AND removed_at IS NOT NULL AND edited_fields->>'removedReceipts'='true' LIMIT 1",[a.company_id,report.id])).rows[0]?.id
+   ??(await c.query(`INSERT INTO expense_lines(id,company_id,report_id,original_currency,original_exponent,company_currency,company_exponent,entered_by,edited_fields,removed_at)
+    SELECT $1,company_id,report_id,original_currency,original_exponent,company_currency,company_exponent,$2,'{"removedReceipts":true}',now() FROM expense_lines WHERE company_id=$3 AND id=$4 RETURNING id`,[randomUUID(),a.user_id,a.company_id,receipt.line_id])).rows[0].id;
+  await c.query('UPDATE receipts SET line_id=$1 WHERE company_id=$2 AND id=$3',[place,a.company_id,id]);
+ }else{
+  // A reader that is still at work finds its job gone and saves nothing.
+  await c.query('DELETE FROM receipt_jobs WHERE company_id=$1 AND receipt_id=$2',[a.company_id,id]);
+  await c.query('DELETE FROM receipts WHERE company_id=$1 AND id=$2',[a.company_id,id]);
+ }
+ await c.query('INSERT INTO report_audit_links(id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) VALUES($1,$2,$3,$4,$4,$5,$6,$7)',[randomUUID(),a.company_id,report.id,report.revision,'receipt_removed',a.user_id,receipt.filename]);
+ // The duplicate can be gone for another report as well.
+ await settleReasonRequests(c,a);
+ await bump(c,String(report.id));await audit(c,a,'receipt.removed',id);return Response.json({saved:true});
 }
 async function deleteDraftLocked(c:PoolClient,a:Actor,report:Row){
  if(report.owner_id!==a.id||report.state!=='draft')throw new HttpError(403,'Only the owner can delete a draft.');

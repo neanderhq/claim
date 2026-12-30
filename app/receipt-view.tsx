@@ -34,6 +34,6 @@ export function ReceiptView({receipt,company,className}:{receipt:Receipt;company
       :mime==='application/pdf'?<iframe src={ready.url} title={`Receipt ${filename}`} className="min-h-[60dvh] w-full flex-1 rounded-lg border bg-white"/>
       // A photo from this browser's memory; there is nothing for an image service to make smaller.
       // eslint-disable-next-line @next/next/no-img-element
-      :<div className="min-h-0 flex-1 overflow-auto rounded-lg border bg-muted p-2"><img src={ready.url} alt={`Receipt ${filename}`} className="mx-auto h-auto max-w-full"/></div>}
+      :<div className="flex min-h-0 flex-1 overflow-auto rounded-lg border bg-muted p-2"><img src={ready.url} alt={`Receipt ${filename}`} className="m-auto h-auto max-w-full shrink-0"/></div>}
   </figure>;
 }

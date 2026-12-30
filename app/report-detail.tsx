@@ -95,7 +95,7 @@ function Comments({detail,save,busy,scope,older,latest,feedback,commentPaged,pag
 
 // What is wrong with an expense, in the fewest words. What its owner can fix comes first.
 const kinds:[string,string][]=[['missing_fields','Incomplete'],['missing_receipt','Receipt missing'],['category_threshold','Above the limit'],['identical_receipt','Receipt used before']];
-const warning=(items:Exception[])=>kinds.find(([type])=>items.some(item=>item.type===type))?.[1]??(items.some(item=>item.severity==='block')?'Needs review':'Possible duplicate');
+const warning=(items:Exception[])=>items.every(item=>item.here)?'Same receipt twice':kinds.find(([type])=>items.some(item=>item.type===type))?.[1]??(items.some(item=>item.severity==='block')?'Needs review':'Possible duplicate');
 
 /** Why a draft cannot be sent yet, and who can change that. */
 function whatIsMissing(detail:Detail) {
@@ -103,6 +103,7 @@ function whatIsMissing(detail:Detail) {
   const open=detail.exceptions.filter(item=>item.severity==='block'&&!item.decision),has=(type:string)=>open.some(item=>item.type===type);
   if(has('missing_fields')||detail.totalIncomplete)return 'Complete the expenses marked “Incomplete” before you submit.';
   if(!open.length)return '';
+  if(open.every(item=>item.here))return 'The same receipt is on an expense more than once. Open the marked expense and delete one.';
   const alone=detail.canOverride;
   if(detail.reasonAsked)return 'A reviewer has been asked for a reason. You get an email as soon as you can submit.';
   if(has('missing_receipt'))return alone?'Add the missing receipt, or open the expense and record why there is none.':'Add the missing receipt. If you have none, ask a reviewer for a reason.';
@@ -132,14 +133,17 @@ function Expenses({detail,listing,open}:{detail:Detail;listing:Listing;open:(id:
 
 function History({detail}:{detail:Detail}) {
   const decided=detail.approvals.filter(approval=>approval.decision!=='pending');
-  if(!decided.length)return null;
+  if(!decided.length&&!detail.removedReceipts.length)return null;
   return <Card><PanelHeading title="Review history"/><ul data-panel-list="" aria-label="Review history">{decided.map(approval=>{const own=approval.decision==='approved'&&approval.approver_id===detail.report.owner_id,told=/^Approved by the owner/.test(approval.reason??'');return <li key={approval.id} className="items-start! py-4!">
     <InitialsAvatar id={approval.approver_id} name={approval.approver_name} size="small"/>
     {/* One below the other at every width, so a badge never squeezes the name. */}
     <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-medium">{approval.approver_name}</p>
       <p className="text-xs text-muted-foreground">{stateLabel(approval.stage)}{approval.decided_at&&<> · <span className="whitespace-nowrap"><When at={approval.decided_at}/></span></>}</p>
       <p className="mt-2 flex"><Badge tone={own?'warning':stateTone(approval.decision)}>{own&&!told?'Approved by the owner':stateLabel(approval.decision)}</Badge></p>
-      {approval.reason&&<p className="mt-2 whitespace-pre-line text-muted-foreground">{approval.reason}</p>}</div></li>;})}</ul></Card>;
+      {approval.reason&&<p className="mt-2 whitespace-pre-line text-muted-foreground">{approval.reason}</p>}</div></li>;})}
+    {detail.removedReceipts.map(item=><li key={item.id} className="items-start! py-4!"><InitialsAvatar id={detail.report.owner_id} name={detail.report.owner_name} size="small"/>
+      <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-medium">{detail.report.owner_name}</p><p className="text-xs text-muted-foreground">Receipt deleted · <span className="whitespace-nowrap"><When at={item.created_at}/></span></p>
+        <p className="mt-2 text-muted-foreground">{item.filename}</p></div></li>)}</ul></Card>;
 }
 
 function PassOn({detail,open,close,busy,save,feedback}:{detail:Detail;open:boolean;close:()=>void;busy:boolean;save:Save;feedback:string}) {

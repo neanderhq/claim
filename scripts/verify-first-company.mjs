@@ -169,9 +169,9 @@ async function signup(page,email,name){
  await form.getByRole('button',{name:'Add expense',exact:true}).click();
  await member.getByRole('heading',{name:/Expense 1 · North Star Coffee/}).waitFor();
  await member.getByLabel('Add a receipt').setInputFiles('tests/fixtures/coffee.png');
- await member.getByRole('button',{name:'Download original',exact:true}).waitFor();
+ await member.getByRole('button',{name:'Download coffee.png',exact:true}).waitFor();
  assert.equal((await ocrHandler(ocrEvent)).ocr,1);
- await member.reload();await member.getByRole('listitem').filter({hasText:'coffee.png'}).getByText('Text read',{exact:true}).waitFor();
+ await member.reload();await member.getByRole('listitem').filter({hasText:'coffee.png'}).getByText('Text read',{exact:true}).filter({visible:true}).waitFor();
  await capture(member,'candidate-receipt-phone');
  await member.getByRole('button',{name:'Close',exact:true}).click();
  await member.getByRole('button',{name:'Submit for approval',exact:true}).focus();
