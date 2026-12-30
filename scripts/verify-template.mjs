@@ -113,7 +113,8 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   await json(await anonymous.post('/api/jobs/tick',{headers:{authorization:'Bearer '+callback.token},data:{}}));
   const invited=aws.inbox.find(mail=>mail.to.includes(invitee));
   assert.ok(invited?.text.includes(origin+'/invitation?token='));
-  const listing=await json(await admin.get('/api/claims'));assert.equal(listing.count,6);assert.equal((await json(await admin.get('/api/settings'))).people.length,6);
+  // A draft that was never sent is private to its owner, also for an administrator.
+  const listing=await json(await admin.get('/api/claims')),sent=reports.filter(report=>report.state!=='draft');assert.deepEqual(listing.reports.map(report=>report.id).sort(),sent.map(report=>report.id).sort());assert.equal(listing.count,sent.length);await json(await admin.get(`/api/claims?id=${reports[0].id}`),404);assert.equal((await admin.get('/api/receipts/'+reports[0].receiptId)).status(),404);assert.equal((await json(await admin.get('/api/settings'))).people.length,6);
   await json(await employee.post('/api/settings',{data:{action:'category',name:'Must fail'}}),403);
   await json(await admin.post('/api/settings',{headers:{origin:'https://other.apps.neander.ai'},data:{action:'category',name:'Must fail'}}),403);
   await json(await employee.get(`/api/claims?id=${reports[1].id}`),404);
@@ -133,11 +134,12 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   const recovered=(await db.query('SELECT status,attempts,last_error FROM receipt_jobs WHERE receipt_id=$1',[reports[0].receiptId])).rows[0];
   assert.deepEqual(recovered,{status:'ok',attempts:1,last_error:null});
   browser=await chromium.launch();const context=await browser.newContext({viewport:{width:1500,height:1000},ignoreHTTPSErrors:true,storageState:await admin.storageState()});const page=await context.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
-  await page.goto(origin+'/claims');await page.getByRole('heading',{name:'Expense reports',exact:true}).waitFor();await page.getByText('6 matching reports',{exact:true}).waitFor();
+  await page.goto(origin+'/claims');await page.getByRole('heading',{name:'Expense reports',exact:true}).waitFor();await page.getByText(`${sent.length} matching reports`,{exact:true}).waitFor();
+  await page.goto(origin+'/');await page.getByRole('link',{name:/^In review 3 reports/}).waitFor();await page.getByRole('link',{name:reports[4].title}).waitFor();
   if(capture){await mkdir(join(capture,'screenshots'),{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:join(capture,'thumbnail.png'),animations:'disabled',fullPage:true});}
-  await page.goto(origin+'/claims?id='+reports[0].id);await page.getByRole('heading',{name:reports[0].title,exact:true}).waitFor();await page.getByRole('button',{name:/^Open expense 1,/}).click();await page.getByRole('button',{name:/^Download /}).first().waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
+  await page.goto(origin+'/claims?id='+reports[5].id);await page.getByRole('heading',{name:reports[5].title,exact:true}).waitFor();await page.getByRole('button',{name:/^Open expense 1,/}).click();await page.getByRole('button',{name:/^Download /}).first().waitFor();await page.waitForFunction(()=>[...document.querySelectorAll('[role=dialog] img')].some(image=>image.complete&&image.naturalWidth>100));if(capture){await page.screenshot({path:join(capture,'screenshots','receipt.png'),animations:'disabled'});}
   await page.goto(origin+'/claims?id='+reports[3].id);await page.getByRole('heading',{name:reports[3].title,exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','review.png'),animations:'disabled'});}
-  await page.goto(origin+'/settings?section=people');await page.getByRole('heading',{name:'People',exact:true}).waitFor();await page.getByText('sam@claim.test',{exact:true}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
+  await page.goto(origin+'/settings?section=people');await page.getByRole('heading',{name:'People',exact:true}).waitFor();await page.getByRole('row',{name:/sam@claim\.test/}).waitFor();if(capture){await page.screenshot({path:join(capture,'screenshots','settings.png'),animations:'disabled'});}
   await page.setViewportSize({width:390,height:844});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));assert.deepEqual(errors,[]);await context.close();await browser.close();browser=undefined;
   const batch=await json(await finance.post('/api/export',{data:{}}));assert.equal(batch.reportCount,1);for(const format of ['csv','pdf']){const exported=await finance.get(`/api/export?id=${batch.id}&format=${format}`);assert.equal(exported.status(),200);assert.ok((await exported.body()).length>100);}
   const financeBrowser=await chromium.launch();
@@ -224,6 +226,7 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
       await db.query('DELETE FROM foundation_audit WHERE company_id=$1',[id]);
       await db.query('DELETE FROM memberships WHERE company_id=$1',[id]);
       await db.query('DELETE FROM company_policy WHERE company_id=$1',[id]);
+      await db.query('DELETE FROM categories WHERE company_id=$1',[id]);
       await db.query('DELETE FROM companies WHERE id=$1',[id]);
       await db.query('COMMIT');
     }catch(error){
@@ -235,6 +238,8 @@ exports.requestPreviewOwner = async () => JSON.parse(await readFile(join(__dirna
   const previewName='Fictional Preview setup '+randomUUID();
   await assertSetupDenied(admin,previewName,403,'Only the verified project owner can set up a company in Preview.');
   await writeFile(previewOwner,JSON.stringify(owner.email));
+  // Docker Desktop shows a changed file in parts for a moment.
+  if(process.platform!=='linux')await delay(1000);
   await assertSetupDenied(employee,previewName,403,'Sign in with the email address you published with in Neander.');
   await removeSetupCompany(await assertSetupAdmin(admin,previewName));
   console.info('PASS: mounted Preview owner grants initial admin and refuses a null owner or a different verified tenant user.');
@@ -269,6 +274,8 @@ exports.requestFirstPublisher = async () => {
   await db.query('INSERT INTO company_policy (company_id) VALUES ($1)',[draftCompany]);
   await db.query("INSERT INTO memberships (id,company_id,user_id,role) VALUES ($1,$2,$3,'employee'),($4,$2,$5,'admin')",[draftOwner.memberId,draftCompany,draftOwner.id,draftReviewer.memberId,draftReviewer.id]);
   await db.query("INSERT INTO expense_reports (id,company_id,owner_id,title,currency) VALUES ($1,$2,$3,'Fictional workshop','EUR'),($4,$2,$3,$5,'EUR')",[draftReport,draftCompany,draftOwner.memberId,otherReport,otherTitle]);
+  // The owner asked this reviewer for a reason, so both of them may open the draft.
+  await db.query("INSERT INTO report_audit_links (id,company_id,report_id,from_revision,to_revision,action,actor_id,detail) SELECT gen_random_uuid(),company_id,id,revision,revision,'reason_requested',$2,$3 FROM expense_reports WHERE id=$1",[draftReport,draftOwner.id,draftReviewer.memberId]);
   const draftPage=await browser.newPage({ignoreHTTPSErrors:true});
   await verifyReportDraftRecovery(draftPage,{
     origin,companyId:draftCompany,otherCompanyId:companyId,owner:draftOwner,reviewer:draftReviewer,

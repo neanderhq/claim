@@ -439,7 +439,7 @@ body [data-inline-field] > textarea, body [data-inline-field] > textarea:focus {
   [data-preview] { padding: 16px; }
 }
 
-/* Numbers in equal columns. Each cell draws its upper and left line, and the outer ones fall outside the panel. summary-numbers.tsx */
+/* Numbers in equal columns. Each cell draws its upper and left line, and the outer ones fall outside the panel. */
 [data-summary] { container-type: inline-size; overflow: clip; }
 [data-summary]:not([data-panel]) { border-top: 1px solid var(--edge); }
 [data-summary] > dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: -1px 0 0 -1px; }

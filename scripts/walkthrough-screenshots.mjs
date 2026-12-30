@@ -96,7 +96,7 @@ try {
   const receiptDensity = 72 + Math.floor(Math.random() * 9000);
   const receipt = await sharp(await readFile(resolve('tests/fixtures/coffee.png'))).withMetadata({ density: receiptDensity }).png().toBuffer();
   await choose(page, page.getByRole('dialog'), 'Date format on receipts', 'Day / month / year');
-  await page.getByLabel('Add a receipt').setInputFiles({ name: 'walkthrough-receipt.png', mimeType: 'image/png', buffer: receipt });
+  await page.locator('input[type="file"][aria-label="Add a receipt"]').setInputFiles({ name: 'walkthrough-receipt.png', mimeType: 'image/png', buffer: receipt });
   await page.getByText('Receipt saved.', { exact: false }).waitFor();
   const submit = page.getByRole('button', { name: 'Submit for approval' });
   await expect(page.getByRole('button', { name: 'Choose a file' })).toBeEnabled();
@@ -135,6 +135,7 @@ try {
   await exported.getByRole('button', { name: /^More for export/ }).click();
   await page.getByRole('menuitem', { name: 'Download CSV' }).click();
   await csvDownload;
+  await expect(page.getByRole('menu')).toHaveCount(0);
   const pdfDownload = page.waitForEvent('download', { predicate: (download) => download.suggestedFilename().endsWith('.pdf') });
   await exported.getByRole('button', { name: /^More for export/ }).click();
   await page.getByRole('menuitem', { name: 'Download PDF' }).click();

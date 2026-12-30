@@ -193,7 +193,7 @@ export function ReportDetail({detail,listing,company,role,busy,save,rename,scope
   facts.push(['Currency',report.currency],['Expenses',String(detail.lines.length)],['Review due',finance?<EditValue label="Edit review due date" value={formatDay(report.due_date)} busy={busy} save={form=>save({action:'dueDate',dueDate:form.get('dueDate')||null})}>
     <DateField bare name="dueDate" label="Review due date" defaultValue={report.due_date?.slice(0,10)||''}/></EditValue>:formatDay(report.due_date)],['Updated',<When key="updated" at={report.updated_at}/>]);
   return <>
-    <div data-page-heading=""><div className="max-w-full"><div data-title-row="">{detail.canEdit?<EditTitle title={report.title} name="Report title" maxLength={160} storageKey={scope+':title'} busy={busy} save={rename}/>:<h1>{report.title}</h1>}<Badge tone={stateTone(state)}>{stateLabel(state)}</Badge></div>
+    <div data-page-heading=""><div className="max-w-full"><div data-title-row="">{detail.canEdit?<EditTitle key={scope} title={report.title} name="Report title" maxLength={160} storageKey={scope+':title'} busy={busy} save={rename}/>:<h1>{report.title}</h1>}<Badge tone={stateTone(state)}>{stateLabel(state)}</Badge></div>
       <p>{detail.isOwner?'Your report':`By ${report.owner_name}`} · Total {money(detail.totalMinor,report.currency)}{detail.totalIncomplete&&' so far'}</p></div>
       {(more.length>0||primary.length>0)&&<div data-heading-actions="">
         {more.length===1&&!more[0].destructive&&<Button type="button" variant="outline" disabled={busy} onClick={more[0].run}>{more[0].label}</Button>}

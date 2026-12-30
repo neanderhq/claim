@@ -114,6 +114,7 @@ async function signup(page,email,name){
  await capture(member,'candidate-entry-phone');
  await admin.getByRole('link',{name:'Create account',exact:true}).click();
  await admin.getByRole('link',{name:'Set up a company',exact:true}).click();
+ await admin.waitForURL(url=>url.searchParams.get('next')==='/setup');
  await signup(admin,publisherEmail,'Lena Sol');
  await admin.getByLabel('Company name').fill(company);
  await admin.getByLabel('Receipt threshold').fill('10.00');
@@ -168,7 +169,7 @@ async function signup(page,email,name){
  await form.getByLabel('Original amount',{exact:true}).fill('18.40');
  await form.getByRole('button',{name:'Add expense',exact:true}).click();
  await member.getByRole('heading',{name:/Expense 1 · North Star Coffee/}).waitFor();
- await member.getByLabel('Add a receipt').setInputFiles('tests/fixtures/coffee.png');
+ await member.locator('input[type="file"][aria-label="Add a receipt"]').setInputFiles('tests/fixtures/coffee.png');
  await member.getByRole('button',{name:'Download coffee.png',exact:true}).waitFor();
  assert.equal((await ocrHandler(ocrEvent)).ocr,1);
  await member.reload();await member.getByRole('listitem').filter({hasText:'coffee.png'}).getByText('Text read',{exact:true}).filter({visible:true}).waitFor();

@@ -9,8 +9,8 @@ function Pair({busy,cancel}:{busy:boolean;cancel:()=>void}) {
   return <span className="flex flex-none gap-1"><Button type="submit" variant="ghost" size="icon-sm" aria-label="Save" disabled={busy}><Check aria-hidden="true"/></Button>
     <Button type="button" variant="ghost" size="icon-sm" aria-label="Cancel" disabled={busy} onClick={cancel}><X aria-hidden="true"/></Button></span>;
 }
-function useEditing(editor:string) {
-  const [editing,setEditing]=useState(false),area=useRef<HTMLDivElement>(null),was=useRef(false);
+function useEditing(editor:string,start=false) {
+  const [editing,setEditing]=useState(start),area=useRef<HTMLDivElement>(null),was=useRef(start);
   // The focus goes into the value, and back to the pencil.
   useLayoutEffect(()=>{
     if(editing===was.current)return;
@@ -24,9 +24,9 @@ function useEditing(editor:string) {
 const PencilButton=({label,busy,edit}:{label:string;busy:boolean;edit:()=>void})=>
   <Button type="button" data-edit="" variant="ghost" size="icon-sm" className="-my-1 text-muted-foreground" aria-label={label} disabled={busy} onClick={edit}><Pencil aria-hidden="true"/></Button>;
 
-/** The page title, changed where it stands. Typed text waits in this tab until it is saved or cancelled. */
+/** The page title, changed where it stands. Typed text waits in this tab until it is saved or cancelled, and shows again when the page comes back. */
 export function EditTitle({title,name,maxLength,storageKey,busy,save}:{title:string;name:string;maxLength:number;storageKey:string;busy:boolean;save:(value:string)=>Promise<string>}) {
-  const {editing,setEditing,area}=useEditing('input'),[text,setText]=useState(title),[error,setError]=useState('');
+  const [kept]=useState(()=>stored(storageKey)),{editing,setEditing,area}=useEditing('input',kept!==null&&kept.trim()!==title),[text,setText]=useState(kept??title),[error,setError]=useState('');
   function edit() {setText(stored(storageKey)??title);setError('');setEditing(true);}
   function close() {store(storageKey,null);setEditing(false);}
   async function submit(event:FormEvent) {

@@ -6,6 +6,14 @@ export async function verifyReportDraftRecovery(page, {
 }) {
   const title = page.getByLabel('Report title', { exact: true });
   const comment = page.getByLabel('Add a comment', { exact: true });
+  // The title is edited where it stands: the field shows after the pencil, or when unsaved text comes back.
+  const editTitle = page.getByRole('button', { name: 'Edit report title', exact: true });
+  const saveTitle = page.getByRole('button', { name: 'Save', exact: true });
+  const titleProblem = page.locator('#title-problem');
+  const startTitle = async text => {
+    await editTitle.click();
+    await title.fill(text);
+  };
   const company = page.getByRole('button', { name: /^Switch workspace, now / });
   const companyNames = new Map();
   const expectCompany = async (id, options) => {
@@ -98,7 +106,7 @@ export async function verifyReportDraftRecovery(page, {
   await page.goto(origin + '/claims');
   await chooseCompany(companyId);
   await page.goto(origin + targetPath);
-  await title.fill(draftTitle);
+  await startTitle(draftTitle);
   await comment.fill(draftComment);
 
   await checkDetailFailure(route => route.abort('timedout'), async () => {
@@ -207,18 +215,18 @@ export async function verifyReportDraftRecovery(page, {
   const companyDenial = page.waitForResponse(response => ownerDetail(response.request()) && response.status() === 403);
   await page.context().addCookies(outsiderCookies);
   expect((await (await companyDenial).json()).access).toBe('company');
-  await expectCompany(otherCompanyId, { timeout: 12000 });
-  await company.click();
-  await expect(page.getByRole('menuitemradio')).toHaveCount(1);
-  await page.keyboard.press('Escape');
+  // This account has one company, so its name shows and there is nothing to switch to.
+  await expectPoll(page.locator('[data-side-home]').first()).toContainText(companyNames.get(otherCompanyId));
+  await expect(company).toHaveCount(0);
   await expectPoll(readNotice).toHaveText(missingReport);
   await expectEditorsClosed();
   await expect(page).toHaveURL(origin + targetPath);
-  console.info('PASS: an account outside the selected company gets its own picker without reloading. GET /api/claims 403');
+  console.info('PASS: an account outside the selected company gets its own company without reloading. GET /api/claims 403');
 
   await expect(await signIn()).toBeOK();
   await page.goto(origin + reportPath(otherReportId));
-  await expect(title).toHaveValue(otherTitle);
+  await expect(page.getByRole('heading', { name: otherTitle, exact: true })).toBeVisible();
+  await expect(title).toHaveCount(0);
   await expect(comment).toHaveValue('');
 
   await chooseCompany(otherCompanyId);
@@ -238,20 +246,19 @@ export async function verifyReportDraftRecovery(page, {
   await expectDraftsRestored();
   console.info('PASS: drafts are isolated by report and company, and denied access leaves both editors closed.');
 
-  const rename = page.getByRole('button', { name: 'Rename report', exact: true });
   const waitForListRefresh = () => page.waitForResponse(response =>
     matchesRead(response.request(), null, owner.memberId) && response.ok());
 
   await title.fill('');
-  await rename.click();
-  await expect(actionNotice).toContainText('Report title is required');
+  await saveTitle.click();
+  await expect(titleProblem).toHaveText('Enter a title.');
   await waitForListRefresh();
-  await expect(actionNotice).toContainText('Report title is required');
+  await expect(titleProblem).toHaveText('Enter a title.');
   await expect(title).toHaveValue('');
   console.info('PASS: save validation feedback and the unsaved input survive a successful poll.');
 
   await title.fill(draftTitle);
-  await Promise.all([waitForListRefresh(), rename.click()]);
+  await Promise.all([waitForListRefresh(), saveTitle.click()]);
   await expect(page.getByRole('heading', { name: draftTitle.trim(), exact: true })).toBeVisible();
   await waitForListRefresh();
   await expect(actionNotice).toHaveText('Saved.');
@@ -260,7 +267,8 @@ export async function verifyReportDraftRecovery(page, {
   await page.getByRole('button', { name: 'Post comment', exact: true }).click();
   await expect(page.getByRole('region', { name: 'Comments' }).locator('p').filter({ hasText: draftComment })).toBeVisible();
   await page.reload();
-  await expect(title).toHaveValue(draftTitle.trim());
+  await expect(page.getByRole('heading', { name: draftTitle.trim(), exact: true })).toBeVisible();
+  await expect(title).toHaveCount(0);
   await expect(comment).toHaveValue('');
   console.info('PASS: successful saves clear both drafts after reload.');
 
@@ -274,11 +282,11 @@ export async function verifyReportDraftRecovery(page, {
   await expect(page.getByRole('heading', { name: newTitle, exact: true })).toBeVisible();
   await expect(actionNotice).toHaveText('Saved.');
   const createdId = new URL(page.url()).searchParams.get('id');
-  await title.fill(attemptedTitle);
+  await startTitle(attemptedTitle);
   const failRename = route => route.request().method() === 'POST' ? route.abort('failed') : route.fallback();
   await page.route(endpoint, failRename);
   try {
-    await rename.click();
+    await saveTitle.click();
     await expect(actionNotice).toHaveText(unconfirmedSave);
     await waitForListRefresh();
     await expect(actionNotice).toHaveText(unconfirmedSave);
@@ -292,7 +300,7 @@ export async function verifyReportDraftRecovery(page, {
   const failDetail = route => createdDetail(route.request()) ? route.abort('failed') : route.fallback();
   await page.route(endpoint, failDetail);
   try {
-    await rename.click();
+    await saveTitle.click();
     await expect(actionNotice).toHaveText('Saved.');
     await expectPoll(readNotice).toHaveText(connectionError);
     await expect(actionNotice).toHaveText('Saved.');
@@ -313,12 +321,12 @@ export async function verifyReportDraftRecovery(page, {
     // The browser may already have cancelled this request at its deadline.
     await route.abort('failed').catch(() => {});
   };
-  await title.fill(slowTitle);
+  await startTitle(slowTitle);
   await page.route(endpoint, holdRenameResponse);
   try {
-    await rename.click();
+    await saveTitle.click();
     await expect(actionNotice).toHaveText(unconfirmedSave, { timeout: 22000 });
-    await expect(rename).toBeEnabled();
+    await expect(saveTitle).toBeEnabled();
     await expectPoll(page.getByRole('heading', { name: slowTitle.trim(), exact: true })).toBeVisible();
     await expect(title).toHaveValue(slowTitle);
     await expect(actionNotice).toHaveText(unconfirmedSave);

@@ -2,7 +2,7 @@
 
 Use the Node/pnpm versions in `mise.toml` and the public Python virtualenv setup in README for `test:policy` (PyYAML6.0.3). `pnpm verify` runs types, lint, all application tests, the public repository check and the production build. Supply `TEST_DATABASE_URL` pointing to an owned disposable loopback PostgreSQL service. The test wrapper creates a uniquely named `claim_test_*` database, runs the original database suites, and drops only that database in cleanup. It never resets the configured application database.
 
-`pnpm test:unit` runs the 15 pure unit checks. `pnpm test:database` runs the 7 foundation and 25 claims database checks, including authentication through the official Firebase Auth emulator, tenant and role refusals, uploads, OCR, approval revisions, exact exports, imports and backup restoration. The large fictional performance seed runs only against an explicit disposable `claim_test_*` database.
+`pnpm test:unit` runs the unit checks without a database. `pnpm test:database` runs the foundation, claims and small-company database checks, including authentication through the official Firebase Auth emulator, tenant and role refusals, uploads, OCR, approval revisions, exact exports, imports and backup restoration. The large fictional performance seed runs only against an explicit disposable `claim_test_*` database.
 
 `pnpm test:mobile-input-size` checks existing routes at 390px against the built standalone app. `pnpm test:production` checks the actual Docker image's public shell, static files and restart behavior.
 

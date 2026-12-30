@@ -22,7 +22,7 @@ async function mockWorkspaceApis(page) {
     };
     else if (url.pathname === '/api/claims' && url.searchParams.has('id')) body = {
       report, lines: [{ id: 'line-1', merchant: 'Train', expense_date: '2026-01-02', category_id: 'category-1', purpose: 'Client visit', billable: false, cost_center_id: 'center-1', notes: '', original_amount: '25.00', original_minor: '2500', original_currency: 'EUR', company_minor: '2500', company_currency: 'EUR', rate: '1', rate_date: null, rounding: 'half_even', entered_by: 'member-1' }], receipts: [], comments: [{ id: 'comment-1', author: 'Browser Tester', author_id: 'member-1', body: 'Draft note', removed_at: null, created_at: '2026-01-01T12:00:00.000Z', canManage: true, edited: false }],
-      approvals: [], exceptions: [], totalMinor: '0', totalIncomplete: false, isOwner: true, canEdit: true, canOverride: true, canDecide: false, canStartReview: false, canExport: false, canCorrect: false, canArchive: false, canRestore: false,
+      removedReceipts: [], olderCommentsBefore: null, reviewers: [], canDelete: false, reasonAsked: false, canAskReason: false, canReassign: false, approvals: [], exceptions: [], totalMinor: '0', totalIncomplete: false, isOwner: true, canEdit: true, canOverride: true, canDecide: false, canStartReview: false, canExport: false, canCorrect: false, canArchive: false, canRestore: false,
     };
     else if (url.pathname === '/api/claims') body = {
       reports: [report], categories: [{ id: 'category-1', name: 'Travel' }], costCenters: [{ id: 'center-1', name: 'HQ' }],
@@ -61,6 +61,8 @@ export async function auditMobileInputs(page, origin) {
           const type = (el.getAttribute('type') || '').toLowerCase();
           if (el instanceof HTMLInputElement && ['checkbox', 'radio', 'file', 'hidden'].includes(type)) return false;
           const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+          // A choice list keeps its value in a hidden field of one pixel that nobody can reach.
+          if (el.getAttribute('aria-hidden') === 'true' && el.tabIndex === -1 && rect.width <= 1 && rect.height <= 1) return false;
           return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
         });
         return {

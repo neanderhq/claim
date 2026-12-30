@@ -64,11 +64,13 @@ Admin membership updates, removal, deactivation and role changes lock/check comp
 | Employee | Create/edit own drafts, upload/read own receipts, submit/resubmit own reports, view own history and comments. No access to peers, company configuration or exports. |
 | Manager | Employee capabilities for own reports; view and review reports assigned through their managed teams. No unrelated team/company access. |
 | Finance | View all reports/receipts within the active company, review finance queue and approved revisions, reasoned policy/duplicate overrides and exports. No cross-company access. |
-| Admin | Manage company settings, memberships, teams/policies and invitations; company-wide oversight and finance export capability. Can pass a waiting review on to another eligible person. Administration never bypasses the immutable-revision rules. |
+| Admin | Manage company settings and logo, memberships, teams/policies and invitations; company-wide oversight and finance export capability. Can pass a waiting review on to another eligible person. Administration never bypasses the immutable-revision rules. |
 
 Derive identity, active company membership, role and assignments from the validated session and server records. Never trust `x-claim-role`, client company IDs, owner IDs, UI switches or caller-supplied export rows as authority. Resolve each requested object within the authorized company and actor scope before reading or writing; return consistent not-found/forbidden responses without leaking existence. Apply this to pages, route handlers, server actions, downloads, OCR status, export status and worker payload resolution. Only health and the deliberately public auth/setup entry points are unauthenticated, with their own input/rate protections.
 
 A person belonging to two companies must explicitly select an authorized active company; selection cannot cross-link data. Managers are scoped to assigned team reports, employees to their own, finance/admin to their company. Recheck assignment and membership at mutation time.
+
+The home page counts the reports a person may open, by status, with their amounts. Every currency keeps its own sum, and each number opens the matching list. A company logo is a square picture made from the chosen file, without the file's hidden details. It is part of the company's signed backup, and shows on the public sign-in page only while the installation has one company.
 
 Reviewers follow one order, so every waiting report has somebody who can act on it. The manager step goes to the owner's team manager, then an administrator, then another manager, then finance. The finance step goes to finance, then an administrator, then a manager; the first approver decides it only when nobody else can. An owner decides on their own report only while they are the company's one active reviewer. That decision is marked "approved by the owner" in the history, the CSV and the PDF. Nothing is approved automatically.
 
