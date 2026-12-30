@@ -58,13 +58,30 @@ try {
   assert.equal(await lineForm.locator('[name="rateDate"]').inputValue(), '');
   await choose(page, lineForm, 'Original currency', 'EUR');
   assert.equal(await lineForm.getByLabel('Exchange rate').count(), 0, 'the company currency needs no rate');
+
+  // Back while another page is still on its way, to another address of the same page: the loading logo leaves.
+  await page.goto(`${origin}/settings?section=profile`);
+  await page.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name: 'Appearance' }).click();
+  await page.waitForURL(url => url.searchParams.get('section') === 'appearance');
+  await page.getByRole('heading', { name: 'Appearance' }).waitFor();
+  const held = url => url.pathname === '/claims' && url.searchParams.has('_rsc');
+  await page.route(held, async route => { await delay(3000); await route.continue().catch(() => {}); });
+  await page.locator('#app-sidebar').getByRole('link', { name: 'Expense reports', exact: true }).click();
+  await page.locator('[data-page-loader]').waitFor();
+  await page.goBack();
+  await page.waitForURL(url => url.searchParams.get('section') === 'profile');
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  await delay(3500);
+  assert.equal(await page.locator('[data-page-loader]').count(), 0, 'the loading logo stayed after Back');
+  await page.unroute(held);
+
   await page.goto(`${origin}/claims?id=report-other-company`);
   await page.getByRole('status').getByText('Report not found or you do not have access to it.').waitFor();
 
   signedIn = false;
   await page.goto(`${origin}/claims?id=report-visible`);
   await page.waitForURL(url => url.pathname === '/sign-in' && url.searchParams.get('next') === '/claims?id=report-visible');
-  console.log('Browser flows passed: invitation sign-up/sign-in return, report deep link, cross-company denial and signed-out return.');
+  console.log('Browser flows passed: invitation sign-up/sign-in return, report deep link, cross-company denial, Back during a slow page and signed-out return.');
 } finally {
   await browser?.close();
   server.kill('SIGTERM');
