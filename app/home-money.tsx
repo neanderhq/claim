@@ -1,6 +1,5 @@
 import { CircleCheck, FilePenLine, Hourglass, MessageSquareWarning, type LucideIcon } from 'lucide-react';
 import { PanelHeading } from '../components/house/app-shell';
-import { Shimmer } from '../components/house/motion';
 import { Card } from '../components/ui/card';
 import type { Amount, Step } from '../lib/home-totals';
 import { AppLink } from './link';
@@ -35,7 +34,3 @@ export function MoneySplit({currency,steps}:{currency:string;steps:Step[]}) {
         <span className="min-w-0"><span className="text-muted-foreground">{label}</span> <span className="font-medium tabular-nums [overflow-wrap:anywhere]">{sum(amount)}</span></span></li>)}</ul></div></Card>;
 }
 
-/** The place of the cards and the table while the numbers are on their way. */
-export function HomeShape() {
-  return <div className="grid gap-4"><div className="@container"><div className={row}>{[0,1,2,3].map(item=><Shimmer key={item} className="h-[138px] rounded-[14px]"/>)}</div></div><Shimmer className="h-72 rounded-[14px]"/></div>;
-}

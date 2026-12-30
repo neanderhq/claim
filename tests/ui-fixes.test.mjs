@@ -8,7 +8,7 @@ const [workspace, auth, home, claims, detail, drawer, styles, layout, fileField]
   ['app/workspace.tsx', 'app/auth-screen.tsx', 'app/home.tsx', 'app/claims-ui.tsx', 'app/report-detail.tsx', 'app/expense-drawer.tsx', 'app/claim.css', 'app/layout.tsx', 'app/file-field.tsx'].map(read));
 
 test('the workspace waits for the session before it shows the sign-in form', () => {
-  const loading = workspace.indexOf('if(!loaded)return <AppLoader'), signedOut = workspace.indexOf('if(!user)return <AuthScreen mode="sign-in"');
+  const loading = workspace.indexOf('if(!loaded)return <OpeningLoader'), signedOut = workspace.indexOf('if(!user)return <AuthScreen mode="sign-in"');
   assert.ok(loading > 0 && signedOut > loading);
   // A link to one report keeps its address through sign-in.
   assert.match(workspace, /loaded&&!user&&id\)router\.replace\(`\/sign-in\?\$\{new URLSearchParams\(\{next:/);

@@ -3,7 +3,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, FileDown, House, ReceiptText, Settings as SettingsIcon } from 'lucide-react';
 import { AppShell } from '../components/house/app-shell';
-import { AppLoader, PageEnter } from '../components/house/motion';
+import { PageEnter } from '../components/house/motion';
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuRadioGroup, DropdownMenuRadioItem } from '../components/ui/dropdown-menu';
 import { logoAddress } from '../lib/logo';
 import type { PublicCompany } from '../server/logo';
@@ -13,6 +13,7 @@ import { api, ApiError } from './api-client';
 import { forgetAll } from './kept';
 import { AppLink } from './link';
 import { PageFallback } from './page-fallback';
+import { OpeningLoader } from './page-loader';
 import { PageTitle } from './page-title';
 import { setPreloadScope } from './preload';
 import { BrandMark } from './brand';
@@ -69,7 +70,7 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
   const [pending,setPending]=useState<string|null>(null);
   const [shownPath,setShownPath]=useState(pathname);
   if(shownPath!==pathname){setShownPath(pathname);setPending(null);}
-  // A page that is ready opens at once. A slow one shows its title and shape, together with its place in the menu.
+  // A page that is ready opens at once. A slow one shows the logo, together with its place in the menu.
   const waiting=useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(()=>()=>clearTimeout(waiting.current),[pathname]);
   const [signingOut,setSigningOut]=useState(false),[signOutError,setSignOutError]=useState('');
@@ -92,7 +93,7 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
     if(loaded&&!user&&id)router.replace(`/sign-in?${new URLSearchParams({next:`/claims?${new URLSearchParams({id})}`})}`);
   },[loaded,user,pathname,router]);
 
-  if(!loaded)return <AppLoader mark={<BrandMark size={32}/>} label="Loading your workspace…"/>;
+  if(!loaded)return <OpeningLoader/>;
   if(!user)return <AuthScreen mode="sign-in" inline company={state.visited} initialMessage={state.message} onSignedIn={()=>load()}/>;
 
   async function signOut() {

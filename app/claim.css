@@ -48,3 +48,10 @@ a[href][data-step-card][class]:focus-visible { outline: 2px solid var(--focus-so
 /* A full bar of parts needs no track behind it. */
 [data-split-bar][data-split-bar] { background: none; box-shadow: none; }
 [data-split-bar] > span { flex-basis: 0; }
+
+/* The logo with a heartbeat stands in the middle of the page below the header, or of the window while the app opens. */
+:root { --heart-color: var(--product-mark); }
+.dark { --heart-color: #d4d4d4; }
+[data-page-loader] { display: grid; place-items: center; min-height: calc(100dvh - 120px); }
+[data-page-loader="inside"] { min-height: 320px; }
+[data-page-loader][data-opening] { position: fixed; inset: 0; min-height: 0; pointer-events: none; }

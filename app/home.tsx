@@ -5,11 +5,11 @@ import { Building2, Clock, Plus, ReceiptText } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { PageHeading, PanelHeading } from '../components/house/app-shell';
-import { PageSkeleton } from '../components/house/motion';
 import { homeSteps } from '../lib/home-totals';
 import { claimsApi, ClaimApiError, isConnectionError } from './claims-api';
 import { leaveForm, openForm } from './form-dialog';
-import { HomeShape, MoneySplit, StepCards } from './home-money';
+import { MoneySplit, StepCards } from './home-money';
+import { PageLoader } from './page-loader';
 import { keep, recall } from './kept';
 import { AppLink, useGo } from './link';
 import { keys, readHome, type HomeData } from './preload';
@@ -47,16 +47,17 @@ function Dashboard({company,memberId,role,name}:{company:string;memberId:string;
   },[company,memberId,loadWorkspace]);
   useEffect(()=>{void Promise.resolve().then(load);},[load]);
   const {currency,steps}=homeSteps(data?.recent.statusTotals??[],data?.recent.company.currency??'');
+  const newReport=<NewReportForm create={async title=>{
+    try {const result=await claimsApi(company,memberId,'',{action:'create',title});leaveForm();go(`/claims?id=${encodeURIComponent(result.id)}`);return '';}
+    catch(problem) {return (problem as Error).message;}
+  }}/>;
+  if(!data&&!error)return <><PageLoader label="Loading your reports…"/>{newReport}</>;
   return <>
     <PageHeading title={`Hello, ${name}`} description={covers[role]??covers.employee}>
       <Button type="button" onClick={()=>openForm('report')}><Plus aria-hidden="true"/>New report</Button>
     </PageHeading>
-    <NewReportForm create={async title=>{
-      try {const result=await claimsApi(company,memberId,'',{action:'create',title});leaveForm();go(`/claims?id=${encodeURIComponent(result.id)}`);return '';}
-      catch(problem) {return (problem as Error).message;}
-    }}/>
+    {newReport}
     {error&&<div className="mb-4 flex flex-wrap items-center gap-3"><Notice message={error} className="flex-1"/><Button type="button" variant="outline" onClick={()=>void load()}>Try again</Button></div>}
-    {!data&&!error&&<PageSkeleton label="Loading your reports…"><HomeShape/></PageSkeleton>}
     {data&&<div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       {Boolean(data.queue.reports.length)&&<Card>
         <PanelHeading title={<span className="flex items-center gap-2"><Clock size={16} data-widget-icon="attention" aria-hidden="true"/>Waiting for you</span>}><Button asChild variant="link"><AppLink href="/claims?queue=mine">Open all {data.recent.waitingForMeCount}</AppLink></Button></PanelHeading>
