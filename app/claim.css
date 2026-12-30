@@ -15,14 +15,14 @@
 [data-record-row]:focus-within { background: var(--secondary); }
 
 /* The list of settings pages: beside the page on a wide window, one scrolling row above it on a phone. */
-.claim-sections, .claim-sections > div { display: flex; gap: 4px; min-width: 0; }
+.claim-sections, .claim-sections > div { display: flex; gap: 2px; min-width: 0; }
 .claim-sections p { margin: 0; padding: 4px 12px; color: var(--muted-foreground); font-size: 12px; line-height: 16px; font-weight: 500; }
 .claim-sections a { display: flex; align-items: center; gap: 10px; flex: none; min-height: 36px; padding: 0 12px; border-radius: 8px; color: var(--muted-foreground); font-size: 14px; line-height: 20px; font-weight: 500; white-space: nowrap; transition: color 200ms, background 200ms; }
-.claim-sections a > svg { width: 18px; height: 18px; flex: none; }
+.claim-sections a > svg { width: 16px; height: 16px; flex: none; }
 .claim-sections a:hover { background: var(--secondary); color: var(--foreground); }
 .claim-sections a[aria-current="page"] { background: var(--nav-active); color: var(--foreground); }
 .claim-sections > [data-slide-mark] { border-radius: 8px; background: var(--nav-active); }
-@media (min-width: 901px) { .claim-sections, .claim-sections > div { flex-direction: column; } .claim-sections { gap: 16px; width: 208px; flex: none; } }
+@media (min-width: 901px) { .claim-sections, .claim-sections > div { flex-direction: column; } .claim-sections { gap: 16px; width: 206px; flex: none; } }
 @media (max-width: 900px) { .claim-sections[data-stick] { position: relative; top: auto; align-self: stretch; margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; } .claim-sections > div { flex: none; } .claim-sections p { display: none; } .claim-sections a { min-height: 44px; } }
 
 /* Account pages have taller fields. */

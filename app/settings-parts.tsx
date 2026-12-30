@@ -1,13 +1,13 @@
 'use client';
 import { useEffect, useRef, type ReactNode, type Ref } from 'react';
-import { ChartPie, CircleUserRound, Database, KeyRound, Mail, MonitorSmartphone, SlidersHorizontal, SunMoon, Tags, Users, UsersRound, type LucideIcon } from 'lucide-react';
+import { ChartPie, CircleUserRound, Database, KeyRound, Mail, MonitorSmartphone, Settings2, SunMoon, Tags, Users, UsersRound, type LucideIcon } from 'lucide-react';
 import { SlideMark } from '../components/house/motion';
 import { AppLink } from './link';
 
 type Entry=readonly [id:string,label:string,icon:LucideIcon];
 const you=[['profile','Profile',CircleUserRound],['password','Password',KeyRound],['devices','Devices',MonitorSmartphone],['appearance','Appearance',SunMoon]] as const satisfies readonly Entry[];
 const company=[
-  ['general','General',SlidersHorizontal],['people','People',Users],['teams','Teams',UsersRound],['categories','Categories',Tags],
+  ['general','General',Settings2],['people','People',Users],['teams','Teams',UsersRound],['categories','Categories',Tags],
   ['cost-centers','Cost centers',ChartPie],['email','Email delivery',Mail],['storage','Storage & backup',Database],
 ] as const satisfies readonly Entry[];
 const entries=[...you,...company];
