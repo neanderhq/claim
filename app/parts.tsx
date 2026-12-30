@@ -86,7 +86,7 @@ export function CheckField({label,...props}:ComponentProps<'input'>&{label:strin
 
 /** A person wherever they are named: their picture beside the name, with `note` as a quiet second line. */
 export function Person({id,name,note}:{id?:string|null;name?:string|null;note?:ReactNode}) {
-  return <span className="flex min-w-0 items-center gap-2"><InitialsAvatar id={id} name={name} size={note?'small':'tiny'}/>
+  return <span className={`flex min-w-0 gap-2 ${note?'items-center':'items-start'}`}><InitialsAvatar id={id} name={name} size={note?'small':'tiny'}/>
     <span className="min-w-0 [overflow-wrap:anywhere]"><span className={note?'block font-medium':undefined}>{name}</span>{note&&<span className="block text-xs text-muted-foreground">{note}</span>}</span></span>;
 }
 

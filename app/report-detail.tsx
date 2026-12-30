@@ -8,7 +8,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../components/ui/dropdown-menu';
 import { Textarea } from '../components/ui/textarea';
 import { PanelHeading } from '../components/house/app-shell';
-import { avatarInitials, avatarStyle } from '../components/house/initials-avatar';
+import { avatarInitials, avatarStyle, InitialsAvatar } from '../components/house/initials-avatar';
 import type { Comment, Detail, Exception, FinanceExport, Listing, Save } from './claims-api';
 import { DateField } from './date-field';
 import { EditTitle, EditValue } from './edit-in-place';
@@ -133,10 +133,13 @@ function Expenses({detail,listing,open}:{detail:Detail;listing:Listing;open:(id:
 function History({detail}:{detail:Detail}) {
   const decided=detail.approvals.filter(approval=>approval.decision!=='pending');
   if(!decided.length)return null;
-  return <Card><PanelHeading title="Review history"/><ul data-panel-list="">{decided.map(approval=>{const own=approval.decision==='approved'&&approval.approver_id===detail.report.owner_id,told=/^Approved by the owner/.test(approval.reason??'');return <li key={approval.id} className="flex-wrap">
-    <span className="min-w-0 flex-1"><Person id={approval.approver_id} name={approval.approver_name} note={<>{stateLabel(approval.stage)}{approval.decided_at&&<> · <When at={approval.decided_at}/></>}</>}/></span>
-    <Badge tone={own?'warning':stateTone(approval.decision)}>{own&&!told?'Approved by the owner':stateLabel(approval.decision)}</Badge>
-    {approval.reason&&<p className="w-full text-muted-foreground [overflow-wrap:anywhere]">{approval.reason}</p>}</li>;})}</ul></Card>;
+  return <Card><PanelHeading title="Review history"/><ul data-panel-list="" aria-label="Review history">{decided.map(approval=>{const own=approval.decision==='approved'&&approval.approver_id===detail.report.owner_id,told=/^Approved by the owner/.test(approval.reason??'');return <li key={approval.id} className="items-start! py-4!">
+    <InitialsAvatar id={approval.approver_id} name={approval.approver_name} size="small"/>
+    {/* One below the other at every width, so a badge never squeezes the name. */}
+    <div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><p className="font-medium">{approval.approver_name}</p>
+      <p className="text-xs text-muted-foreground">{stateLabel(approval.stage)}{approval.decided_at&&<> · <span className="whitespace-nowrap"><When at={approval.decided_at}/></span></>}</p>
+      <p className="mt-2 flex"><Badge tone={own?'warning':stateTone(approval.decision)}>{own&&!told?'Approved by the owner':stateLabel(approval.decision)}</Badge></p>
+      {approval.reason&&<p className="mt-2 whitespace-pre-line text-muted-foreground">{approval.reason}</p>}</div></li>;})}</ul></Card>;
 }
 
 function PassOn({detail,open,close,busy,save,feedback}:{detail:Detail;open:boolean;close:()=>void;busy:boolean;save:Save;feedback:string}) {

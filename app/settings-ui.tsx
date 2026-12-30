@@ -202,7 +202,7 @@ function Teams({settings,open,send,act,busy,notice}:Part&{open:Named|null;notice
       <header className="flex flex-none items-center gap-3 px-6 pt-4 pb-4 pr-14"><GroupAvatar id={team.id} name={team.name} icon={UsersRound}/><div className="min-w-0"><DialogTitle>{team.name}</DialogTitle><DialogDescription>{described}</DialogDescription></div></header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t border-(--edge)">
         {list.length?<ul data-panel-list="" aria-label={`People in ${team.name}`}>{list.map(row=>{const name=row.person?.name??'Former member';return <li key={row.member_id}>
-          <span className="min-w-0 flex-1"><Person id={row.member_id} name={name} note={row.person?.email??'No longer here'}/></span>{row.manager&&<span className="text-muted-foreground">Manager</span>}
+          <span className="min-w-0 flex-1"><Person id={row.member_id} name={name} note={<>{row.person?.email??'No longer here'}{row.manager&&<span className="md:hidden"> · Manager</span>}</>}/></span>{row.manager&&<span className="text-muted-foreground max-md:hidden">Manager</span>}
           <RowMenu label={`More for ${name}`} disabled={busy}>
             {(row.manager||['admin','manager'].includes(row.person?.role??''))&&<DropdownMenuItem onSelect={()=>void act({action:'assignment',teamId:team.id,memberId:row.member_id,manager:!row.manager})}>{row.manager?'Stop managing this team':'Make team manager'}</DropdownMenuItem>}
             <DropdownMenuItem destructive onSelect={()=>void act({action:'assignment',teamId:team.id,memberId:row.member_id,manager:false,remove:true})}>Remove from team</DropdownMenuItem></RowMenu></li>;})}</ul>
