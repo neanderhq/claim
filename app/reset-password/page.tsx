@@ -1,3 +1,4 @@
 import { AuthScreen } from '../auth-screen';
-export const metadata = { title:'New password' };
+import { authTitles } from '../../lib/page-titles';
+export const metadata = { title:authTitles['reset-password'] };
 export default function Page() { return <AuthScreen mode="reset-password"/>; }

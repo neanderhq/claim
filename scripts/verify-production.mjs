@@ -17,7 +17,7 @@ try {
   browser=await chromium.launch({headless:true});const page=await browser.newPage();const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   await page.goto(origin,{waitUntil:'networkidle'});
-  assert.equal(await page.title(),'Workspace · Neander Expense Management');await page.getByRole('heading',{name:'Welcome to Neander Expense Management'}).waitFor();
+  assert.equal(await page.title(),'Sign in · Neander Expense Management');await page.getByRole('heading',{name:'Welcome to Neander Expense Management'}).waitFor();
   const assets=await page.locator('script[src]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('src')));
   assert.ok(assets.some(s=>s.startsWith('/_next/static/')));
   for(const asset of assets){const r=await fetch(new URL(asset,origin));assert.equal(r.status,200);}

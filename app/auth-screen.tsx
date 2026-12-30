@@ -5,7 +5,9 @@ import { Suspense, useEffect, useRef, useState, type ComponentProps, type FormEv
 import { Eye, EyeOff } from 'lucide-react';
 import { api, ApiError } from './api-client';
 import { BrandMark } from './brand';
+import { appName, authTitles } from '../lib/page-titles';
 import { safeNextPath } from './next-path';
+import { PageTitle } from './page-title';
 import { currencies, SelectField, typedMinor } from './parts';
 import '../components/house/auth.css';
 
@@ -17,11 +19,12 @@ const descriptions:Record<Mode,string>={
   setup:'Use the email address you published with in Neander to set up your company.',
 };
 
-function AuthFrame({title,description,options,footer,children}:{title:string;description:string;options?:ReactNode;footer:ReactNode;children:ReactNode}) {
+/** The page around one card, for signing in and for pages that stand alone. */
+export function AuthFrame({title,description,options,footer,children}:{title:string;description:string;options?:ReactNode;footer?:ReactNode;children:ReactNode}) {
   return <main data-auth-page=""><div data-auth-column="" data-content-enter="">
-    <div data-ui="auth-brand"><span data-ui="brand-mark"><BrandMark size={44}/></span><span data-ui="brand-name">Neander Expense Management</span></div>
+    <div data-ui="auth-brand"><span data-ui="brand-mark"><BrandMark size={44}/></span><span data-ui="brand-name">{appName}</span></div>
     <section data-auth-card=""><header data-auth-heading=""><h1 tabIndex={-1}>{title}</h1><p>{description}</p></header>{children}{options&&<div data-auth-options="">{options}</div>}</section>
-    <p data-auth-footer="">{footer}</p>
+    {footer&&<p data-auth-footer="">{footer}</p>}
   </div></main>;
 }
 function AuthField({label,id,children,...input}:ComponentProps<'input'>&{label:string;id:string}) {
@@ -91,7 +94,7 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
   const options=mode==='sign-in'?<Link data-action="secondary" href={authHref('/sign-up')}>Create account</Link>
     :mode==='sign-up'&&!enrollmentToken&&!authNext?<Link data-action="secondary" href="/sign-up?next=%2Fsetup" onClick={()=>{setMessage('');setSubmitFailed(false);}}>Set up a company</Link>:null;
   const footer=mode==='sign-in'?'Invited to a company? Open the link in your invitation email.':mode==='invitation'?'Your company’s expenses and approvals in one place.':<>Already have an account? <Link href={authHref('/sign-in')}>Sign in</Link></>;
-  return <AuthFrame title={titles[mode]} description={settingUp?descriptions.setup:enrollmentToken?'Add your name and a password of at least 12 characters.':descriptions[mode]} options={options} footer={footer}>
+  return <><PageTitle page={authTitles[mode]}/><AuthFrame title={titles[mode]} description={settingUp?descriptions.setup:enrollmentToken?'Add your name and a password of at least 12 characters.':descriptions[mode]} options={options} footer={footer}>
     <form ref={form} method="post" onSubmit={submit} data-auth-form="">
       {enrollmentToken&&<AuthField id="name" label="Your name" autoComplete="name" maxLength={120}/>}
       {['sign-in','sign-up','forgot-password'].includes(mode)&&<AuthField id="email" label="Email address" type="email" autoComplete={mode==='sign-in'?'username':'email'} aria-invalid={enrollmentEmailError||undefined} aria-describedby={enrollmentEmailError?'auth-message':undefined}/>}
@@ -104,6 +107,6 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
       {signedOutInvitation?<><Link data-action="primary" href={authHref('/sign-in')}>Sign in</Link><Link data-action="secondary" href={authHref('/sign-up')}>Create account</Link></>
         :<button type="submit" data-action="primary" disabled={busy||(mode==='invitation'&&invitationSession!==true)} aria-busy={busy}>{actions[mode][busy?1:0]}</button>}
     </form>
-  </AuthFrame>;
+  </AuthFrame></>;
 }
 export function AuthScreen(props:ComponentProps<typeof AuthScreenContent>) { return <Suspense fallback={<main data-auth-page=""/>}><AuthScreenContent {...props}/></Suspense>; }

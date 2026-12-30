@@ -7,6 +7,7 @@ import "../components/house/motion.css";
 import "../components/house/actions-and-data.css";
 import "../components/house/standard.css";
 import type { ReactNode } from "react";
+import { appName, pages, pageTitle } from "../lib/page-titles";
 import { themeScript } from "../components/house/theme";
 export const metadata = {
   icons: {
@@ -16,7 +17,7 @@ export const metadata = {
     ],
     apple: [{url: "/brand-180.png", type: "image/png", sizes: "180x180"}]
   },
- title: { default: 'Workspace · Neander Expense Management', template: '%s · Neander Expense Management' } };
+ title: { default: pageTitle(pages['/']), template: `%s · ${appName}` } };
 export default function Layout({ children }: { children: ReactNode }) {
   return <html lang="en" suppressHydrationWarning><head><script dangerouslySetInnerHTML={{__html:themeScript}}/></head><body>{children}</body></html>;
 }

@@ -5,11 +5,13 @@ import { Check, FileDown, House, ReceiptText, Settings as SettingsIcon } from 'l
 import { AppShell, HeaderSettings } from '../components/house/app-shell';
 import { AppLoader, PageEnter } from '../components/house/motion';
 import { DropdownMenuContent, DropdownMenuItemIndicator, DropdownMenuRadioGroup, DropdownMenuRadioItem } from '../components/ui/dropdown-menu';
+import { appName, pages } from '../lib/page-titles';
 import { AuthScreen } from './auth-screen';
 import { api, ApiError } from './api-client';
 import { forgetAll } from './kept';
 import { AppLink } from './link';
 import { PageFallback } from './page-fallback';
+import { PageTitle } from './page-title';
 import { setPreloadScope } from './preload';
 import { BrandMark } from './brand';
 import { roleLabel } from './parts';
@@ -50,8 +52,6 @@ export function useWorkspace() {
   if(!state)throw new Error('This page needs the workspace layout.');
   return state;
 }
-
-const pages:Record<string,string>={'/':'Home','/claims':'Expense reports','/exports':'Exports','/settings':'Settings'};
 
 /** The signed-in frame around every page. It stays in place while the pages change. */
 export function WorkspaceShell({children}:{children:ReactNode}) {
@@ -108,8 +108,9 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
     else setPending(null);
   }
   return <WorkspaceContext.Provider value={{...state,choose,setTrail}}>
+    <PageTitle page={steps[0]??label}/>
     <AppShell
-      brand={{name:'Neander Expense Management',href:'/',mark:<BrandMark/>}}
+      brand={{name:appName,href:'/',mark:<BrandMark/>}}
       workspace={membership?{name:membership.name,menu:companies.length>1?<DropdownMenuContent align="start" className="w-64">
         <DropdownMenuRadioGroup value={selected} onValueChange={choose}>{companies.map(company=>
           <DropdownMenuRadioItem key={company.company_id} value={company.company_id} textValue={company.name}>

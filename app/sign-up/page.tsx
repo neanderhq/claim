@@ -1,3 +1,4 @@
 import { AuthScreen } from '../auth-screen';
-export const metadata = { title:'Create account' };
+import { authTitles } from '../../lib/page-titles';
+export const metadata = { title:authTitles['sign-up'] };
 export default function Page() { return <AuthScreen mode="sign-up"/>; }

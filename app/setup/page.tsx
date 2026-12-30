@@ -1,3 +1,4 @@
 import { AuthScreen } from '../auth-screen';
-export const metadata = { title:'Company setup' };
+import { authTitles } from '../../lib/page-titles';
+export const metadata = { title:authTitles.setup };
 export default function Page() { return <AuthScreen mode="setup"/>; }
