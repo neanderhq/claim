@@ -82,14 +82,16 @@ export function LogoField({name,version,company,admin,saved}:{name:string;versio
     } catch(problem) {setError(problem instanceof ApiError?problem.message:'The server can’t be reached. Check your connection and try again.');}
     setBusy(null);
   }
+  function drop() {next.current=choose;setPicked(null);setError('');}
+  // Every picture on show can be removed: a saved one on the server, a new one that is not saved yet just here.
   return <SettingRow id="company-logo" label="Company logo" help={help} error={error} status={status}>
     <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-3 max-md:justify-start">
       <Tile name={name} logo={picked??current} alt={picked?'Preview of the new logo':'Current logo'}/>
       <div className="flex flex-wrap gap-2">{picked
         ?<><Button ref={save} type="button" disabled={busy!==null} onClick={()=>void send('save')}><PendingLabel busy={busy==='save'} label="Save logo" pending="Saving…"/></Button>
-          <Button type="button" variant="outline" disabled={busy!==null} onClick={()=>{next.current=choose;setPicked(null);setError('');}}>Cancel</Button></>
-        :<><Button ref={choose} type="button" variant="outline" disabled={busy!==null} onClick={()=>input.current?.click()}><PendingLabel busy={busy==='open'} label={current?'Replace':'Upload logo'} pending="Opening…"/></Button>
-          {current&&<Button type="button" variant="ghost" disabled={busy!==null} onClick={()=>void send('remove')}><PendingLabel busy={busy==='remove'} label="Remove" pending="Removing…"/></Button>}</>}</div>
+          {current&&<Button type="button" variant="outline" disabled={busy!==null} onClick={drop}>Cancel</Button>}</>
+        :<Button ref={choose} type="button" variant="outline" disabled={busy!==null} onClick={()=>input.current?.click()}><PendingLabel busy={busy==='open'} label={current?'Replace':'Upload logo'} pending="Opening…"/></Button>}
+        {(picked||current)&&<Button type="button" variant="ghost" disabled={busy!==null} onClick={()=>current?void send('remove'):drop()}><PendingLabel busy={busy==='remove'} label="Remove" pending="Removing…"/></Button>}</div>
       <input ref={input} type="file" accept="image/png,image/jpeg,image/webp" aria-label="Logo file" tabIndex={-1} className="sr-only" onChange={event=>{void open(event.target.files?.[0]);event.target.value='';}}/>
     </div>
   </SettingRow>;

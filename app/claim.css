@@ -33,6 +33,3 @@
 
 /* A single number takes the whole panel. */
 [data-summary] > dl[data-count="1"] { grid-template-columns: minmax(0, 1fr); }
-
-/* The unfilled part of a bar stays visible on a dark card. */
-html.dark [data-progress-track] { background: #383838; }

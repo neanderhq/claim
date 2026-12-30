@@ -129,7 +129,7 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 [data-side-search] > kbd { flex: none; max-width: 24px; overflow: hidden; font: inherit; font-size: 12px; transition: max-width var(--side-time) var(--side-ease), opacity var(--side-time) var(--side-ease); }
 [data-side-search] > kbd + kbd { margin-inline-start: -8px; }
 
-[data-side-account] { display: grid; grid-template-columns: minmax(0, 1fr) 32px; align-items: center; gap: 5px; padding: 12px 4px 12px 0; }
+[data-side-account] { display: grid; grid-template-columns: minmax(0, 1fr); padding-block: 12px; }
 [data-side-base] { position: sticky; bottom: 0; z-index: 1; flex: none; margin-top: auto; background: var(--card); }
 [data-side-foot] > nav + [data-side-base] { margin-top: 0; }
 /* The product signs the panel below a line, as large as a name on top. It stands under the person and does not move when the panel closes. */
@@ -158,12 +158,11 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 [data-side-icon]:hover { background: var(--secondary); }
 [data-side-icon]:disabled { opacity: .5; cursor: default; }
 [data-side-icon] svg { width: 18px; height: 18px; }
-[data-side-account] [data-side-icon] svg { width: 16px; height: 16px; }
 
 /* One hint at a time: it goes at once, and only the first of a row fades in. */
 [data-side-hint] { z-index: 60; padding: 6px 12px; border-radius: 8px; background: var(--foreground); color: var(--background); font-size: 12px; line-height: 16px; }
 
-[data-side-menu] { z-index: 60; box-sizing: border-box; width: 224px; padding: 4px; border: 1px solid var(--border); border-radius: 10px; background: var(--popover); color: var(--popover-foreground); box-shadow: 0 8px 24px rgb(0 0 0 / 10%); transform-origin: var(--radix-dropdown-menu-content-transform-origin); }
+[data-side-menu] { z-index: 60; box-sizing: border-box; width: max(224px, var(--radix-dropdown-menu-trigger-width, 0px)); padding: 4px; border: 1px solid var(--border); border-radius: 10px; background: var(--popover); color: var(--popover-foreground); box-shadow: 0 8px 24px rgb(0 0 0 / 10%); transform-origin: var(--radix-dropdown-menu-content-transform-origin); }
 [data-side-menu] [data-account-email] { padding: 6px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 20px; color: var(--muted-foreground); }
 [data-side-menu] [role="separator"] { height: 1px; margin: 4px -4px; background: var(--border); }
 [data-side-menu] [role="menuitem"] { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 8px; border-radius: 6px; outline: none; color: inherit; font-size: 14px; line-height: 20px; text-decoration: none; cursor: pointer; }
@@ -195,9 +194,9 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 [data-rail="true"] :is([data-ui="destination"], [data-side-search]) { gap: 0; }
 [data-rail="true"] [data-side-search] > kbd { max-width: 0; margin: 0; opacity: 0; }
 [data-rail="true"] [data-side-caption] { max-height: 0; margin-bottom: 0; opacity: 0; }
-[data-rail="true"] [data-side-account] { gap: 0; }
-[data-rail="true"] [data-side-person] { grid-template-columns: 0 minmax(0, 1fr) 0; gap: 0; padding-inline: 0; }
-[data-rail="true"] [data-side-person] > :is([data-ui="avatar"], svg) { width: 0; opacity: 0; }
+/* Collapsed, the picture stays and opens the same menu. */
+[data-rail="true"] [data-side-person] { grid-template-columns: 36px minmax(0, 1fr) 0; gap: 0; padding-inline: 3px; }
+[data-rail="true"] [data-side-person] > svg { width: 0; opacity: 0; }
 [data-rail="true"] [data-side-person] > [data-identity] { opacity: 0; transform: translateX(-6px); }
 
 [data-ui="shell-header"] {
@@ -226,7 +225,6 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
   [data-app-main] { transition: none; }
   [data-ui="menu-button"] { display: grid; margin-left: -12px; }
   [data-ui="shell-header"] [data-side-icon], [data-side-drawer] [data-side-icon] { width: 44px; height: 44px; }
-  [data-side-account] { grid-template-columns: minmax(0, 1fr) 44px; }
   [data-app-sidebar] :is([data-ui="destination"], [data-side-search]) { height: 44px; }
   [data-side-drawer] [data-side-close] { top: 6px; }
   /* Taller links would lift the "/" out of line, and the short words before the page are never cut. */

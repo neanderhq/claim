@@ -98,7 +98,7 @@ export function WorkspaceShell({children}:{children:ReactNode}) {
   async function signOut() {
     setSigningOut(true);setSignOutError('');
     try {await api('/api/auth/sign-out',{});forgetAll();router.push('/sign-in');}
-    catch(error) {setSignOutError((error as Error).message);setSigningOut(false);}
+    catch(error) {setSignOutError(error instanceof ApiError?error.message:'The server can’t be reached. Check your connection and try again.');setSigningOut(false);}
   }
   function choose(value:string) {
     if(value===selected)return;

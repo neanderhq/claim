@@ -136,7 +136,7 @@ input:is([type="checkbox"], [type="radio"]) { accent-color: #2563eb; }
   }
 }
 /* Keep the deepest blue stop distinguishable from the unfilled track. */
-.dark [data-progress-track] { background: #171717; }
+.dark [data-progress-track] { background: #171717; box-shadow: inset 0 0 0 1px var(--border); }
 
 /* Status labels only. Unknown states inherit the neutral pair. */
 [data-status-badge] {
