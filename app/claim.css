@@ -1,6 +1,9 @@
 /* What only this app needs. The house look comes from components/house. */
 :root { --product-mark: #0c6b53; }
 
+/* The logo is a circle, so the box around it is one too, wherever it appears. */
+:root :is([data-ui="brand-mark"], [data-brand-mark]):is(span) { border-radius: 50%; }
+
 /* A label above its control. */
 .claim-field { display: grid; gap: 8px; min-width: 0; font-size: 14px; line-height: 20px; font-weight: 500; }
 .claim-field > :is(input, select, textarea) { font-weight: 400; }
