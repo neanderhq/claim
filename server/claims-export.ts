@@ -11,7 +11,7 @@ const sha=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 type JsonRow=Record<string,unknown>;
 type ExportLine={report:JsonRow;revision:JsonRow;line:JsonRow;receipts:JsonRow[];approvals:JsonRow[];owner:JsonRow;previousBatch:JsonRow|null};
 
-async function pdfPacket(items:ExportLine[],currency:string,grand:bigint,batchId:string,version:number){
+async function pdfPacket(items:ExportLine[],currency:string,grand:bigint,batchId:string,version:number,company:{name:string;logo:Buffer|null}){
  const pdf=await PDFDocument.create(),font=await pdf.embedFont(StandardFonts.Helvetica),bold=await pdf.embedFont(StandardFonts.HelveticaBold);let page=pdf.addPage(),y=page.getHeight()-48;
  const newPage=()=>{page=pdf.addPage();y=page.getHeight()-48;};
  const write=(value:string,size=9,strong=false)=>{
@@ -29,6 +29,7 @@ async function pdfPacket(items:ExportLine[],currency:string,grand:bigint,batchId
   }
   if(line)draw(line);
  };
+ if(company.logo){page.drawImage(await pdf.embedPng(company.logo),{x:42,y:y-28,width:40,height:40});const name=pdfText(company.name);let end=name.length;while(bold.widthOfTextAtSize(name.slice(0,end),12)>450)end--;page.drawText(name.slice(0,end),{x:94,y:y-12,size:12,font:bold,color:rgb(.12,.16,.22)});y-=60;}
  write(`Neander Expense Management finance packet - Batch ${batchId} v${version}`,16,true);write('Expense reports approved for export; export does not indicate payment.',9);y-=8;
  let check=0n;
  for(const item of items){
@@ -68,10 +69,11 @@ export async function createFinanceExport(actor:Actor){
    const lines=(snapshot.lines as JsonRow[]).map((line):JsonRow=>({...line,expense_date:storedDay(line.expense_date),rate_date:line.rate_date?storedDay(line.rate_date):null})),receiptRows=snapshot.receipts as JsonRow[];
    for(const line of lines){const receipts=receiptRows.filter(r=>r.line_id===line.id);items.push({report:{id:row.report_id,title:row.title,currency},revision:{id:row.revision_id,revision:row.revision,sha256:row.sha256,supersedes_id:row.supersedes_id,supersedes_revision:row.supersedes_revision},line,receipts,approvals:approvalRows,owner:snapshot.owner as JsonRow,previousBatch});total+=BigInt(String(line.company_minor??'0'));}
   }
+  const company=(await c.query<{name:string;logo:Buffer|null}>('SELECT name,logo FROM companies WHERE id=$1',[actor.company_id])).rows[0];
   const batchId=randomUUID(),version=Number((await c.query('SELECT COALESCE(max(version),0)+1 AS version FROM export_batches WHERE company_id=$1',[actor.company_id])).rows[0].version);
   const columns=['report_id','revision_id','revision','line_id','merchant','expense_date','original_amount','original_currency','rate','rate_date','company_minor','company_amount','company_currency','supersedes_revision_id','previous_export_batch','previous_export_revision_id','employee_name','employee_email','category','cost_center','billable','purpose','receipt_references','approval_history','report_title'];
   const rows=[columns,...items.map(i=>[i.report.id,i.revision.id,i.revision.revision,i.line.id,i.line.merchant,i.line.expense_date,i.line.original_amount,i.line.original_currency,i.line.rate??'1',i.line.rate_date??'',String(i.line.company_minor??'0'),decimalAmount(String(i.line.company_minor??'0'),currency),currency,i.revision.supersedes_id??'',i.previousBatch?`${i.previousBatch.id} v${i.previousBatch.version}`:'',i.previousBatch?.revisionId??'',i.owner.name,i.owner.email,i.line.category_name??'',i.line.cost_center_name??'',i.line.billable?'true':'false',i.line.purpose,i.receipts.map(r=>`${r.filename}:${r.sha256}`).join('; '),i.approvals.map(a=>`${a.stage}:${a.decision}:${a.name||a.approver_id}:${a.decided_at?new Date(String(a.decided_at)).toISOString():'pending'}${a.by_owner?':approved by the owner':''}`).join('; '),i.report.title]),['TOTAL','','','','','','','','','',total.toString(),decimalAmount(total,currency),currency,'','','','','','','','','','','','']];
-  const csv=Buffer.from('\uFEFF'+rows.map(r=>r.map(csvCell).join(',')).join('\r\n'),'utf8'),pdf=await pdfPacket(items,currency,total,batchId,version),revisionIds=selected.map(r=>({reportId:r.report_id,revisionId:r.revision_id,revision:r.revision,sha256:r.sha256}));
+  const csv=Buffer.from('\uFEFF'+rows.map(r=>r.map(csvCell).join(',')).join('\r\n'),'utf8'),pdf=await pdfPacket(items,currency,total,batchId,version,company),revisionIds=selected.map(r=>({reportId:r.report_id,revisionId:r.revision_id,revision:r.revision,sha256:r.sha256}));
   if(items.reduce((sum,item)=>sum+BigInt(String(item.line.company_minor??'0')),0n)!==total)throw new Error('Export totals failed exact reconciliation.');
   await c.query('INSERT INTO export_batches(id,company_id,version,created_by,report_revision_ids,csv_sha256,pdf_sha256,csv_bytes,pdf_bytes) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9)',[batchId,actor.company_id,version,actor.user_id,JSON.stringify(revisionIds),sha(csv),sha(pdf),csv,pdf]);
   await c.query("UPDATE expense_reports SET state='exported',version=version+1,updated_at=now() WHERE company_id=$1 AND id=ANY($2::uuid[])",[actor.company_id,selected.map(r=>r.report_id)]);

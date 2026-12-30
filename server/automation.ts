@@ -10,6 +10,7 @@ import {
   overdueApprovalReceipt, queueEmail, remainingApprovalNoticeCapacity, seal, sealRequest, unseal, unsealRequest,
   unsentApprovalNotice, type Message,
 } from './email';
+import { emailLogo } from './logo';
 import { renderEmail } from './email-template';
 import { HttpError } from './http';
 import { runOcrJobs } from './ocr';
@@ -22,7 +23,7 @@ import { refreshSignupPublisher } from './signup-publisher';
 type Phase = 'prepared' | 'unknown' | 'receipted';
 type Delivery = {status:string; detail:string; providerId?:string; phase?:Phase; releaseReservation?:boolean; retryAfterSeconds?:number};
 type Job = {
-  id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; created_at_exact:string;
+  id:string; company_id:string|null; event_key:string; payload:string; company_name:string|null; logo_version:string|null; created_at_exact:string;
   prior_status:string; claim_until:string; attempts:number; managed_request:string|null; managed_phase:Phase|null;
   comment_notice_receipt_only:boolean;
 };
@@ -298,7 +299,7 @@ async function deliver(job: Job, transport: typeof fetch): Promise<Delivery | nu
   if (!lookup && message) {
     if (job.managed_request) body = unsealRequest(job.managed_request);
     else {
-      const rendered=renderEmail({...message,kind:emailKindForEvent(message,job.event_key),company:job.company_name??undefined});
+      const rendered=renderEmail({...message,kind:emailKindForEvent(message,job.event_key),company:job.company_name??undefined,logo:emailLogo(job.logo_version)});
       body=JSON.stringify({to:[message.to],subject:message.subject,...rendered});
     }
     // Save the exact request and reserve one attempt before touching the gateway.
@@ -513,7 +514,8 @@ export async function runJobs(transport: typeof fetch=fetch, max=20, first:Deliv
         )
       FROM due WHERE j.id=due.id
       RETURNING j.*,due.status AS prior_status,j.next_at::text AS claim_until,j.created_at::text AS created_at_exact,
-        (SELECT name FROM companies WHERE id=j.company_id) AS company_name
+        (SELECT name FROM companies WHERE id=j.company_id) AS company_name,
+        (SELECT logo_version FROM companies WHERE id=j.company_id) AS logo_version
     `,[preference])).rows[0]);
     if (!job) break;
     let result: Delivery | null;
@@ -568,9 +570,9 @@ async function queueDueReminders(max:number) {
       AND j.provider_id IS NULL AND j.status IN ('pending','retry','failed','cancelled','disabled','not_configured')`;
     const restored=await client.query<{
       id:string;payload:string;title:string;report_id:string;due_date:string;
-      event_key:string;company_name:string;managed_phase:Phase|null;
+      event_key:string;company_name:string;logo_version:string|null;managed_phase:Phase|null;
     }>(`
-        SELECT j.id,j.payload,j.event_key,j.managed_phase,c.name AS company_name,r.title,r.id AS report_id,r.due_date::text
+        SELECT j.id,j.payload,j.event_key,j.managed_phase,c.name AS company_name,c.logo_version,r.title,r.id AS report_id,r.due_date::text
         FROM delivery_jobs j
         JOIN expense_reports r ON r.company_id=j.company_id AND r.id::text=split_part(j.event_key,':',2)
         JOIN companies c ON c.id=r.company_id AND c.restored_from IS NULL
@@ -592,7 +594,7 @@ async function queueDueReminders(max:number) {
       const updated={...message,text:reminderText(job.title,job.due_date,job.report_id)};
       const prepared=job.managed_phase==='prepared' ? sealRequest(JSON.stringify({
         to:[updated.to],subject:updated.subject,
-        ...renderEmail({...updated,kind:emailKindForEvent(updated,job.event_key),company:job.company_name}),
+        ...renderEmail({...updated,kind:emailKindForEvent(updated,job.event_key),company:job.company_name,logo:emailLogo(job.logo_version)}),
       })) : null;
       await client.query(`UPDATE delivery_jobs
         SET status='pending',next_at=now(),last_error=NULL,payload=$2,managed_request=$3

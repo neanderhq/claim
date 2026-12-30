@@ -20,6 +20,9 @@ import { POST as retry } from '../app/api/receipts/[id]/ocr/route';
 import { GET as exportGET, POST as exportPOST } from '../app/api/export/route';
 import { POST as importPOST } from '../app/api/import/route';
 import { GET as backupGET, POST as restorePOST } from '../app/api/recovery/route';
+import { GET as logoGET, POST as logoPOST } from '../app/api/logo/route';
+import { GET as companyGET } from '../app/api/company/route';
+import { publicCompany } from '../server/logo';
 import { GET as settingsGET, POST as settingsPOST } from '../app/api/settings/route';
 import { runJobs, runTick } from '../server/automation';
 import { runOcrJobs } from '../server/ocr';
@@ -1890,7 +1893,7 @@ test('reminder queue survives overdue backlog, approval queue and date filters s
 });
 
 test('migrated relational names match the generated Drizzle snapshot',async()=>{
- const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0017_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
+ const snapshot=JSON.parse(await readFile(new URL('../drizzle/meta/0019_snapshot.json',import.meta.url),'utf8')) as {tables:Record<string,{indexes:Record<string,unknown>;foreignKeys:Record<string,unknown>;compositePrimaryKeys:Record<string,unknown>;uniqueConstraints:Record<string,unknown>;checkConstraints:Record<string,unknown>;columns:Record<string,{primaryKey:boolean}>}>};
  for(const tableName of ['companies','csv_import_batches','report_comments','report_comment_history','report_due_reminders']){const table=snapshot.tables[`public.${tableName}`];assert.ok(table,`snapshot missing ${tableName}`);const expectedConstraints=[...Object.keys(table.foreignKeys),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...Object.keys(table.checkConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualConstraints=(await query<{name:string}>('SELECT conname AS name FROM pg_constraint WHERE conrelid=$1::regclass ORDER BY conname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualConstraints,expectedConstraints,`${tableName} constraints`);const expectedIndexes=[...Object.keys(table.indexes),...Object.keys(table.compositePrimaryKeys),...Object.keys(table.uniqueConstraints),...(Object.values(table.columns).some(column=>column.primaryKey)?[`${tableName}_pkey`]:[])].sort();const actualIndexes=(await query<{name:string}>('SELECT indexname AS name FROM pg_indexes WHERE schemaname=current_schema() AND tablename=$1 ORDER BY indexname',[tableName])).rows.map(row=>row.name).sort();assert.deepEqual(actualIndexes,expectedIndexes,`${tableName} indexes`);}
 });
 
@@ -1904,6 +1907,43 @@ test('fallback administrator can override, receives finance assignment, and corr
  try{
   const id=await create();await add(id,{amount:'20.00'});let v=await view(id);const missing=v.exceptions.find((e:{type:string})=>e.type==='missing_receipt');assert.ok(missing);await ask(id);await mutate({action:'override',reportId:id,version:v.report.version,lineId:missing.lineId,type:missing.type,evidence:missing.evidence,reason:'Fallback administrator reviewed the missing receipt'},'admin');v=await view(id);assert.ok(v.exceptions.find((e:{type:string;decision?:unknown})=>e.type==='missing_receipt')?.decision);await mutate({action:'submit',reportId:id,version:v.report.version},'owner');const approval=(await query("SELECT id,approver_id FROM report_approvals WHERE report_id=$1 AND revision=1 AND stage='manager'",[id])).rows[0],manager=approval.approver_id===people.admin.id?'admin':'adminPeer';v=await view(id,manager);await mutate({action:'start_review',reportId:id,version:v.report.version,revision:1},manager);v=await view(id,manager);await mutate({action:'decide',reportId:id,version:v.report.version,revision:1,stage:'manager',decision:'approved'},manager);const finance=(await query("SELECT ap.id,m.id AS member_id FROM report_approvals ap JOIN memberships m ON m.company_id=ap.company_id AND m.id=ap.approver_id WHERE ap.report_id=$1 AND ap.revision=1 AND ap.stage='finance'",[id])).rows[0],financeActor=finance.member_id===people.admin.id?'admin':'adminPeer',financeEmail=await query<{payload:string}>('SELECT payload FROM delivery_jobs WHERE company_id=$1 AND event_key=$2',[company,`approval:${finance.id}`]);assert.equal(financeEmail.rowCount,1);assert.equal(unseal(financeEmail.rows[0].payload).to,financeActor==='admin'?'batch-b-admin@example.test':'batch-b-adminpeer@example.test');v=await view(id,financeActor);await mutate({action:'decide',reportId:id,version:v.report.version,revision:1,stage:'finance',decision:'approved'},financeActor);await result(await exportPOST(request('/api/export',financeActor,{})));await query('UPDATE company_policy SET receipt_threshold_minor=1500,version=version+1 WHERE company_id=$1',[company]);v=await view(id,financeActor);assert.ok(v.exceptions.some((e:{type:string;decision?:unknown})=>e.type==='missing_receipt'&&!e.decision));assert.equal((await POST(request('/api/claims',financeActor,{action:'correct',reportId:id,version:v.report.version}))).status,200);
  }finally{await query('UPDATE memberships SET active=true WHERE id=ANY($1::uuid[])',[[people.manager.id,people.unassigned.id,people.finance.id,people.financePeer.id]]);}
+});
+
+test('only administrators change the company logo, only clean pictures are kept, and backups bring it back',async()=>{
+ const draw=(color:string,width=80,height=40)=>sharp({create:{width,height,channels:4,background:color}});
+ const send=(image:string|null,who='admin',extra={})=>logoPOST(request('/api/logo',who,{image},extra));
+ const png=(await draw('#0a7f6f').withExif({IFD0:{Copyright:'Hidden note'}}).png().toBuffer());
+ assert.ok(png.includes('Hidden note'));
+ for(const who of ['owner','manager','finance'])assert.equal((await send(png.toString('base64'),who)).status,403);
+ assert.equal((await send(png.toString('base64'),'admin',{cookie:''})).status,401);
+ assert.equal((await send(png.toString('base64'),'admin',{'x-claim-company':people.foreignAdmin.company})).status,403);
+ const svg=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><script>alert(1)</script></svg>'),jpeg=await draw('#0a7f6f').jpeg().toBuffer();
+ for(const bad of [svg,jpeg,png.subarray(0,60),await draw('#0a7f6f',513,20).png().toBuffer()])assert.equal((await send(bad.toString('base64'))).status,400);
+ for(const bad of ['','not base64!',7,undefined])assert.equal((await logoPOST(request('/api/logo','admin',{image:bad}))).status,400);
+ assert.equal((await send(Buffer.alloc(700_000).toString('base64'))).status,413);
+ assert.equal((await query('SELECT logo_version FROM companies WHERE id=$1',[company])).rows[0].logo_version,null);
+
+ const {version}=await result(await send(png.toString('base64'))),read=(v:string)=>logoGET(new Request(origin+'/api/logo?v='+v));
+ const shown=await read(version),bytes=Buffer.from(await shown.arrayBuffer()),kept=await sharp(bytes).metadata();
+ assert.equal(shown.headers.get('content-type'),'image/png');assert.equal(shown.headers.get('x-content-type-options'),'nosniff');
+ assert.deepEqual([kept.format,kept.width,kept.height,kept.exif],['png',80,80,undefined]);assert.equal(bytes.includes('Hidden note'),false);
+ for(const who of ['owner','admin'])assert.equal((await result(await settingsGET(request('/api/settings',who)))).company.logo_version,version);
+ assert.equal((await result(await settingsGET(request('/api/settings','foreignAdmin')))).company.logo_version,null);
+ // With several companies the sign-in page tells nothing. An open invitation tells its own company.
+ assert.deepEqual(await result(await companyGET()),{company:null});
+ const token=randomUUID(),hash=createHash('sha256').update(token).digest('hex'),id=randomUUID();
+ await query("INSERT INTO invitations(id,company_id,email,role,token_hash,invited_by,expires_at) VALUES($1,$2,'logo@example.invalid','employee',$3,$4,now()+interval '1 day')",[id,company,hash,people.admin.id]);
+ assert.equal((await publicCompany(token))?.logo,'/api/logo?v='+version);assert.equal(await publicCompany('wrong'),null);
+ await query('UPDATE invitations SET revoked_at=now() WHERE id=$1',[id]);assert.equal(await publicCompany(token),null);await query('DELETE FROM invitations WHERE id=$1',[id]);
+
+ const backup=await result(await backupGET(request('/api/recovery','admin'))),restored=await result(await restorePOST(request('/api/recovery','admin',backup)));
+ const copy=(await query('SELECT logo,logo_version FROM companies WHERE id=$1',[restored.companyId])).rows[0];
+ assert.deepEqual(copy.logo,bytes);assert.notEqual(copy.logo_version,version);
+ const older=structuredClone(backup);delete older.company.logo;delete older.company.logo_version;
+ const plain=await result(await restorePOST(request('/api/recovery','admin',signBackup(older))));assert.equal((await query('SELECT logo FROM companies WHERE id=$1',[plain.companyId])).rows[0].logo,null);
+
+ const replaced=await result(await send((await draw('#c2410c').png().toBuffer()).toString('base64')));assert.notEqual(replaced.version,version);assert.equal((await read(version)).status,404);
+ await result(await send(null));assert.equal((await read(replaced.version)).status,404);
 });
 
 test('foreign company, role and object denials preserve tenant boundaries',async()=>{

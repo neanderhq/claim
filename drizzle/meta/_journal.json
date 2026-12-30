@@ -134,6 +134,13 @@
       "when": 1797995105084,
       "tag": "0018_approval_receipt_window",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798594664222,
+      "tag": "0019_company_logo",
+      "breakpoints": true
     }
   ]
 }

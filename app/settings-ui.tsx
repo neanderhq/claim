@@ -17,6 +17,7 @@ import { api, ApiError } from './api-client';
 import { FormDialog, openForm, useOpenForm } from './form-dialog';
 import { keep, recall } from './kept';
 import { CheckField, chosen, Confirm, currencies, EmptyState, formatTime, money, MoneyField, none, Person, RecordTable, roleLabel, RowMenu, SelectField, stateLabel, TextField, Toast, typedMinor, useLast, When } from './parts';
+import { LogoField } from './logo-field';
 import { keys } from './preload';
 import { Recovery } from './recovery-ui';
 import { SettingsFrame, settingsLabel, settingsOrder, SettingsPart, settingsSection } from './settings-parts';
@@ -25,7 +26,7 @@ import { useWorkspace } from './workspace';
 type Member = { id:string; name:string; email:string; role:string; active:boolean; version:number };
 type Named = { id:string; name:string; active:boolean; threshold_minor?:string|null };
 type Invitation = { id:string; email:string; role:string; expires_at:string; accepted_at:string|null; revoked_at:string|null };
-type Settings = { deliveries?:{id:string;status:string;attempts:number;last_error:string|null;retryable:boolean;created_at:string}[]; role:string; company:{ id:string; name:string; currency:string; version:number; receipt_threshold_minor:string }; people?:Member[]; teams?:Named[]; categories?:Named[]; costCenters?:Named[]; assignments?:{ team_id:string; member_id:string; manager:boolean }[]; invitations?:Invitation[]; emailDelivery?:{ configured:boolean; pending:string; retrying:string }; inactiveDrafts?:{id:string;title:string;owner:string;receipts:number}[] };
+type Settings = { deliveries?:{id:string;status:string;attempts:number;last_error:string|null;retryable:boolean;created_at:string}[]; role:string; company:{ id:string; name:string; currency:string; logo_version:string|null; version:number; receipt_threshold_minor:string }; people?:Member[]; teams?:Named[]; categories?:Named[]; costCenters?:Named[]; assignments?:{ team_id:string; member_id:string; manager:boolean }[]; invitations?:Invitation[]; emailDelivery?:{ configured:boolean; pending:string; retrying:string }; inactiveDrafts?:{id:string;title:string;owner:string;receipts:number}[] };
 type Send=(body:Record<string,unknown>)=>Promise<string>;
 
 const roles=['admin','finance','manager','employee'].map(value=>({value,label:roleLabel(value)}));
@@ -94,7 +95,7 @@ export function SettingsScreen() {
     {!team&&toast}
     <PanelEnter order={settingsOrder(section)}>
       {Own?<Own/>:!ready?(notice&&!busy?<Button type="button" variant="outline" onClick={()=>{setNotice('');void refresh();}}>Try again</Button>:<Loading title={label}/>)
-        :section==='general'?<General settings={ready} admin={admin} send={send}/>
+        :section==='general'?<General key={ready.company.id} settings={ready} admin={admin} send={send} reload={async()=>{await Promise.all([refresh(),loadWorkspace(undefined,true)]);}}/>
         :section==='people'?<People settings={ready} send={send} act={act} busy={busy}/>
         :section==='teams'?<Teams settings={ready} open={team} send={send} act={act} busy={busy} notice={toast}/>
         :section==='categories'?<Categories settings={ready} send={send} act={act} busy={busy}/>
@@ -111,7 +112,7 @@ const quiet='max-md:hidden';
 const actions=<th className="w-12 text-right!"><span className="sr-only">Actions</span></th>;
 const Active=({on}:{on:boolean})=><Badge tone={on?'success':'neutral'}>{on?'Active':'Inactive'}</Badge>;
 
-function General({settings,admin,send}:{settings:Settings;admin:boolean;send:Send}) {
+function General({settings,admin,send,reload}:{settings:Settings;admin:boolean;send:Send;reload:()=>Promise<void>}) {
   const {company}=settings,{name,currency,version,receipt_threshold_minor:threshold}=company;
   const [next,setNext]=useState(''),[problem,setProblem]=useState(''),[saved,setSaved]=useState(false);
   const save=async(change:Record<string,string>)=>send({action:'policy',name,currency,receiptThresholdMinor:threshold,version,...change});
@@ -128,6 +129,7 @@ function General({settings,admin,send}:{settings:Settings;admin:boolean;send:Sen
   }
   const help={name:'Shown at the top of the side panel.',currency:'For reports you create from now on. Existing reports keep theirs.',threshold:'An expense of this amount or more needs a receipt. With 0, every expense needs one.'};
   return <SettingsPart title="General" description={admin?'What applies to everyone in this company.':'An administrator manages these settings.'}><SettingRows>
+    <LogoField name={name} version={company.logo_version} company={company.id} admin={admin} saved={reload}/>
     {admin?<><InlineText id="company-name" label="Company name" help={help.name} value={name} maxLength={120} onSave={text=>change({name:text})}/>
       <SettingRow id="company-currency" label="Company currency" help={help.currency} error={problem} status={saved?'Company currency saved.':''}>
         <Select value={next||currency} disabled={Boolean(next)} onValueChange={value=>void choose(value)}><SelectTrigger aria-labelledby="company-currency-label" aria-describedby="company-currency-help" className="md:w-32"><SelectValue/></SelectTrigger>

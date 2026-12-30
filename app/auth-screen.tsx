@@ -6,12 +6,13 @@ import { Eye, EyeOff } from 'lucide-react';
 import { api, ApiError } from './api-client';
 import { BrandMark } from './brand';
 import { appName, authTitles } from '../lib/page-titles';
+import type { PublicCompany } from '../server/logo';
 import { safeNextPath } from './next-path';
 import { PageTitle } from './page-title';
 import { currencies, SelectField, typedMinor } from './parts';
 import '../components/house/auth.css';
 
-type Mode='sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup';
+export type Mode='sign-in'|'sign-up'|'forgot-password'|'reset-password'|'invitation'|'setup';
 const titles:Record<Mode,string>={ 'sign-in':'Welcome back', 'sign-up':'Create your account', 'forgot-password':'Reset your password', 'reset-password':'Choose a new password', invitation:'Join your company',setup:'Set up your company' };
 const descriptions:Record<Mode,string>={
   'sign-in':'Sign in to your expenses and approvals.','sign-up':'We’ll email you a link to finish creating it.','forgot-password':'We’ll email you a link to choose a new one.',
@@ -20,10 +21,12 @@ const descriptions:Record<Mode,string>={
 };
 
 /** The page around one card, for signing in and for pages that stand alone. */
-export function AuthFrame({title,description,options,footer,children}:{title:string;description:string;options?:ReactNode;footer?:ReactNode;children:ReactNode}) {
+export function AuthFrame({title,description,options,footer,company,children}:{title:string;description:string;options?:ReactNode;footer?:ReactNode;company?:PublicCompany|null;children:ReactNode}) {
   return <main data-auth-page=""><div data-auth-column="" data-content-enter="">
     <div data-ui="auth-brand"><span data-ui="brand-mark"><BrandMark size={44}/></span><span data-ui="brand-name">{appName}</span></div>
-    <section data-auth-card=""><header data-auth-heading=""><h1 tabIndex={-1}>{title}</h1><p>{description}</p></header>{children}{options&&<div data-auth-options="">{options}</div>}</section>
+    <section data-auth-card="">{company&&<div className="flex min-w-0 items-center gap-3">
+      {/* eslint-disable-next-line @next/next/no-img-element -- served by this app, already at its size */}
+      <img src={company.logo} alt="" className="size-10 flex-none rounded-lg object-contain"/><span className="min-w-0 font-semibold [overflow-wrap:anywhere]">{company.name}</span></div>}<header data-auth-heading=""><h1 tabIndex={-1}>{title}</h1><p>{description}</p></header>{children}{options&&<div data-auth-options="">{options}</div>}</section>
     {footer&&<p data-auth-footer="">{footer}</p>}
   </div></main>;
 }
@@ -38,7 +41,7 @@ function PasswordField({label,children,...input}:Omit<ComponentProps<'input'>,'t
     {children}</div>;
 }
 
-function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mode:Mode;inline?:boolean;initialMessage?:string;onSignedIn?:()=>Promise<void>}) {
+function AuthScreenContent({mode,inline=false,initialMessage='',company=null,onSignedIn}:{mode:Mode;inline?:boolean;company?:PublicCompany|null;initialMessage?:string;onSignedIn?:()=>Promise<void>}) {
   const router=useRouter();
   const pathname=usePathname(),searchParams=useSearchParams();
   const [message,setMessage]=useState(initialMessage),[busy,setBusy]=useState(false);
@@ -94,7 +97,7 @@ function AuthScreenContent({mode,inline=false,initialMessage='',onSignedIn}:{mod
   const options=mode==='sign-in'?<Link data-action="secondary" href={authHref('/sign-up')}>Create account</Link>
     :mode==='sign-up'&&!enrollmentToken&&!authNext?<Link data-action="secondary" href="/sign-up?next=%2Fsetup" onClick={()=>{setMessage('');setSubmitFailed(false);}}>Set up a company</Link>:null;
   const footer=mode==='sign-in'?'Invited to a company? Open the link in your invitation email.':mode==='invitation'?'Your company’s expenses and approvals in one place.':<>Already have an account? <Link href={authHref('/sign-in')}>Sign in</Link></>;
-  return <><PageTitle page={authTitles[mode]}/><AuthFrame title={titles[mode]} description={settingUp?descriptions.setup:enrollmentToken?'Add your name and a password of at least 12 characters.':descriptions[mode]} options={options} footer={footer}>
+  return <><PageTitle page={authTitles[mode]}/><AuthFrame title={titles[mode]} description={settingUp?descriptions.setup:enrollmentToken?'Add your name and a password of at least 12 characters.':descriptions[mode]} options={options} footer={footer} company={company}>
     <form ref={form} method="post" onSubmit={submit} data-auth-form="">
       {enrollmentToken&&<AuthField id="name" label="Your name" autoComplete="name" maxLength={120}/>}
       {['sign-in','sign-up','forgot-password'].includes(mode)&&<AuthField id="email" label="Email address" type="email" autoComplete={mode==='sign-in'?'username':'email'} aria-invalid={enrollmentEmailError||undefined} aria-describedby={enrollmentEmailError?'auth-message':undefined}/>}

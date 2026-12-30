@@ -84,12 +84,12 @@ export async function bootstrap(request: Request) {
 }
 export async function memberships(request: Request) {
   const session = await identity(request);
-  const result = await query('SELECT m.id,m.company_id,m.role,c.name,c.currency FROM memberships m JOIN companies c ON c.id=m.company_id WHERE m.user_id=$1 AND m.active=true ORDER BY c.name',[session.user.id]);
+  const result = await query('SELECT m.id,m.company_id,m.role,c.name,c.currency,c.logo_version FROM memberships m JOIN companies c ON c.id=m.company_id WHERE m.user_id=$1 AND m.active=true ORDER BY c.name',[session.user.id]);
   return Response.json({ user: { name:session.user.name,email:session.user.email,emailVerified:session.user.emailVerified }, companies:result.rows });
 }
 export async function settings(request: Request) {
   const member = await actor(request);
-  const company = await query('SELECT c.id,c.name,c.currency,p.version,p.receipt_threshold_minor FROM companies c JOIN company_policy p ON p.company_id=c.id WHERE c.id=$1',[member.company_id]);
+  const company = await query('SELECT c.id,c.name,c.currency,c.logo_version,p.version,p.receipt_threshold_minor FROM companies c JOIN company_policy p ON p.company_id=c.id WHERE c.id=$1',[member.company_id]);
   if (member.role !== 'admin') return Response.json({ company:company.rows[0], role:member.role });
   const [people, teams, assignments, categories, centers, invitations, mail, deliveries, inactiveDrafts] = await Promise.all([
     query('SELECT m.id,m.role,m.active,m.version,u.name,u.email FROM memberships m JOIN auth_user u ON u.id=m.user_id WHERE company_id=$1 ORDER BY u.name',[member.company_id]),

@@ -33,6 +33,12 @@ test('every queued email kind gets matching copy and only verification says Veri
   }
 });
 
+test('the company logo shows in emails only from a safe address', () => {
+  const base = { kind: 'approved', subject: 'Approved', text: `Your report was approved: ${reportUrl}`, company: 'Acme <Ltd>' };
+  assert.match(renderEmail({ ...base, logo: 'https://claim.example/api/logo?v=ab' }).html, /<img src="https:\/\/claim\.example\/api\/logo\?v=ab" alt="Acme &lt;Ltd&gt;"/);
+  for (const logo of [null, undefined, 'javascript:alert(1)', 'http://claim.example/api/logo?v=ab']) assert.doesNotMatch(renderEmail({ ...base, logo }).html, /<img/);
+});
+
 test('report links stay on Claim and long user copy remains text', () => {
   const kind = 'comment', templateOrigin = 'https://claim.example';
   const source = 'Mira <img src=x> & Río updated “https://evil.example and 会議”. Sign in to view it';
